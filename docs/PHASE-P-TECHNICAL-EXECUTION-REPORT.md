@@ -225,7 +225,20 @@ should inform the next plan revision or the real (non-agent) continuation of Pha
   half needs either true Rust/production scale or reconsidering the claim itself — not another
   same-shape Python run.
 
-**Note on `v0-engine`:** initial v0 scaffolding (workspace, licence gate, GraphBLAS FFI) has
-started on the `v0-engine` branch **before** the above gaps closed — an explicit owner override
-of the plan's own funding gate, recorded plainly rather than implied to be compliant with it.
-See `docs/V0-SCAFFOLD-STATUS.md` (on `v0-engine`) once merged.
+**Note on `v0-engine`:** initial v0 scaffolding — T-001 (7-crate workspace), T-002
+(`cargo-deny`/`cargo-about` licence gate, its CC-BY-NC acceptance test independently
+re-verified), T-010/T-011 (real vendored-submodule GraphBLAS 10.5.1 FFI via bindgen, not
+the system-library fallback — the clone/build turned out fast enough that vendoring was
+practical), and T-012 (safe `Context`/`Matrix<T>`/`Vector<T>`/`Scalar<T>` wrappers, with a
+real integration test cross-checking `nvals()` against a raw FFI call on the same handle)
+— is real, builds (`cargo build --workspace`), and passes its tests
+(`cargo test --workspace`), independently confirmed in this session, not merely reported.
+It started on the `v0-engine` branch (off `main`) **before** the gaps above closed — an
+**explicit owner override** of the plan's own funding gate, recorded plainly in that
+branch's own first commit and in `docs/V0-SCAFFOLD-STATUS.md` rather than implied to be
+compliant with it. One real limitation surfaced building it: this environment has no
+OpenMP toolchain, so the vendored build used `GRAPHBLAS_USE_OPENMP=OFF` — per GraphBLAS's
+own documentation this shifts `GrB_wait`'s thread-safety assumptions onto the caller,
+which matters for any real concurrency work (T-015's Rust-side re-run, v1) and needs
+resolving on real target platforms, not silently carried forward. T-013 onward (`mxm`/
+`vxm`/`mxv` wrappers, D-33'' read-only container publication, CI) is not started.

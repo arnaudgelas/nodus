@@ -12,7 +12,7 @@ Python first.
 
 | Phase | What it is | Status |
 |---|---|---|
-| **v0 — engine** | In-memory Rust engine + Python package. A library, not a database. | **Not funded.** Conditional on Phase P's exit criteria — see `docs/PLAN.md` Part 0. Don't expect Rust code until those are met. |
+| **v0 — engine** | In-memory Rust engine + Python package. A library, not a database. | **Not funded — scaffolding started anyway, by explicit owner override.** Phase P's exit criteria (`docs/PLAN.md` Part 0) are not all met (no external users yet). Initial scaffolding (workspace, licence gate, vendored GraphBLAS FFI, safe core wrappers — real, builds, tests pass) lives on `v0-engine`; see `docs/V0-SCAFFOLD-STATUS.md` there. |
 | **v1 — database** | Durable, concurrent, on evidence from v0. | Design only (`docs/design/06-concurrency-v1.md`), unfunded. |
 
 ## Branches
@@ -22,6 +22,9 @@ Python first.
 - **`phase-p-prototype`** (branched from `main`) — the actual Phase P code: the Python
   prototype (`prototype/`) and the T-015-P C harness (`harness/`). Explicitly throwaway
   per the plan's own framing; don't build on it expecting it to become v0.
+- **`v0-engine`** (branched from `main`) — the real (not throwaway) Rust engine scaffold.
+  Started before Phase P's exit criteria were fully met, per explicit owner override —
+  see `docs/V0-SCAFFOLD-STATUS.md` on that branch before assuming the gate was satisfied.
 
 ## Start here
 
