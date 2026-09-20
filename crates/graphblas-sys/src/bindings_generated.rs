@@ -2012,3 +2012,31 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn GxB_Container_free(object: *mut GxB_Container) -> GrB_Info;
 }
+unsafe extern "C" {
+    pub fn GxB_Context_set_INT32(
+        arg1: GxB_Context,
+        arg2: ::std::os::raw::c_int,
+        arg3: i32,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GxB_Context_set_FP64(
+        arg1: GxB_Context,
+        arg2: ::std::os::raw::c_int,
+        arg3: f64,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GxB_Context_get_INT32(
+        arg1: GxB_Context,
+        arg2: ::std::os::raw::c_int,
+        arg3: *mut i32,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GxB_Context_get_FP64(
+        arg1: GxB_Context,
+        arg2: ::std::os::raw::c_int,
+        arg3: *mut f64,
+    ) -> GrB_Info;
+}

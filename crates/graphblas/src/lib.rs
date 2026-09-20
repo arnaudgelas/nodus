@@ -14,6 +14,7 @@ use std::sync::Once;
 use graphblas_sys as ffi;
 
 pub mod container;
+pub mod context_thread;
 pub mod descriptor;
 pub mod ops;
 

@@ -35,7 +35,7 @@ A 7-crate Cargo workspace under `crates/`, matching
 | Crate | Status |
 |---|---|
 | `graphblas-sys` | Real: bindgen'd FFI over vendored SuiteSparse:GraphBLAS 10.5.1. See §3. |
-| `graphblas` | Real: `Context`, `Matrix<T>`/`Vector<T>`/`Scalar<T>` for `bool`/`f64`/`i64`/`i32`; `mxm`/`mxv`/`vxm`, element-wise, `apply`/`select`/`reduce`, `assign`/`extract`/`transpose`, `build`/`extractTuples`/`resize`/`dup`/`clear` (T-013, §6); the D-33'' read-only container publication mechanism (T-019'', §8) and the bulk I/O it doubles as (T-014, §7). Descriptors (T-013) and sparsity control (T-019'') are covered; per-thread `GxB_Context` tuning (D-18) and a lazy/cached transpose (D-08) are not — see §9. |
+| `graphblas` | Real: `Context`, `Matrix<T>`/`Vector<T>`/`Scalar<T>` for `bool`/`f64`/`i64`/`i32`; `mxm`/`mxv`/`vxm`, element-wise, `apply`/`select`/`reduce`, `assign`/`extract`/`transpose`, `build`/`extractTuples`/`resize`/`dup`/`clear` (T-013, §6); the D-33'' read-only container publication mechanism (T-019'', §8) and the bulk I/O it doubles as (T-014, §7); a per-thread `GxB_Context` wrapper (`GxbContext`, T-016, §12). Descriptors (T-013) and sparsity control (T-019'') are covered; a lazy/cached transpose (D-08) is not — see §9. |
 | `nodus-core` | Real (as of T-020, §11): generation-tagged ids + slot allocator (D-05). No longer a placeholder. |
 | `nodus-store`, `nodus-algo`, `nodus`, `nodus-py` | Stubs: a `Cargo.toml` + a documented `lib.rs` with one placeholder public function each, so the workspace is real and `cargo build --workspace` succeeds. No actual logic — that's later tasks, out of scope here. |
 
@@ -406,9 +406,12 @@ not a reliable reproduction of this branch's "passing" state.
   `transpose`/`nvec`/`nnz` as one interface) are not built. `CsrArena::rows` and
   `PublishedMatrix::as_raw`/`nrows`/`ncols` are the pieces `TopologyRead` would be built
   from, not the trait itself.
-- **No `GxB_Context`/per-thread `NTHREADS`/`CHUNK` tuning** (D-18) — `Context` is still
-  just the T-012 process-init guarantee; `GxB_Context_new`/`engage`/`disengage` are
-  allow-listed and bound in `graphblas-sys` but have no safe wrapper.
+- ~~No `GxB_Context`/per-thread `NTHREADS`/`CHUNK` tuning (D-18)~~ — **done, see §12.**
+  `GxbContext` (not `Context`, which remains the T-012 process-init guarantee) wraps
+  `GxB_Context_new`/`engage`/`disengage`/`free` plus `NTHREADS`/`CHUNK` get/set. What §12
+  does *not* establish: whether `NTHREADS` has any observable effect in this OpenMP-less
+  build (it doesn't appear to — see §12's OpenMP finding) or true multi-threaded safety
+  (the next bullet, unchanged, still applies).
 - **`GrB_ALL`/full-range `assign`/`extract`** is not exposed (only explicit index lists);
   relation storage that needs "assign into every row" will need this added.
 - **Iso-matrix awareness is present but minimal**: `publish`/`unpublish` correctly
@@ -679,3 +682,153 @@ no dependencies at all (pure `std`).
   workspace `cargo build`/`cargo test` runs above confirm nothing there regressed —
   consistent with the parallel task working in those crates on this same branch in a
   different worktree.
+
+## 12. Per-thread `GxB_Context` wrapper (T-016, D-18)
+
+`crates/graphblas/src/context_thread.rs` (new module; deliberately **not** named/placed
+inside `Context` in `lib.rs` — that type remains the T-012 process-level
+`GrB_init`-once guarantee and has nothing to do with per-thread resource budgets, see its
+own doc comment, restated at the top of `context_thread.rs` so the distinction isn't lost
+again later):
+
+- **`GxbContext`**: an owned wrapper over `GxB_Context_new`/`_free`, constructed from
+  `&Context` (same pattern as `container::publish(ctx, ...)`) so it can't be built before
+  `GrB_init` has run.
+- **`NTHREADS`/`CHUNK` get/set**: verified against the real 10.5.1 header
+  (`vendor/GraphBLAS/Include/GraphBLAS.h`) and its own test (`Test/GB_mex_test11.c`), not
+  assumed from the plan's prose. Two real API generations exist:
+  - The **type-specific** functions this wrapper actually uses —
+    `GxB_Context_set_INT32(context, field, value)` / `get_INT32`, and
+    `GxB_Context_set_FP64(context, field, value)` / `get_FP64` — field before value,
+    matching every other `_set_TYPE`/`_get_TYPE` call site already in this crate
+    (`Matrix::set_sparsity_control` uses the identical pattern on `GrB_Matrix`).
+  - A newer, **differently-ordered** generic pair, `GxB_Context_set_INT(context, value,
+    field)` / `get_INT` (value before field — the header's own comment calls this
+    "irregular," caused by the historical `_INT32` name already being taken), which is
+    what `GrB_set`/`GrB_get`'s C `_Generic` macro dispatches to for a `GxB_Context`. Not
+    usable from Rust anyway (no `_Generic`), and inconsistent with this crate's existing
+    convention, so not used here — worth knowing about only so nobody "fixes" the
+    argument order later by copying the wrong header line.
+  - `GxB_CONTEXT_NTHREADS`/`GxB_CONTEXT_CHUNK` are `#define`d as exactly
+    `GxB_NTHREADS`/`GxB_CHUNK` (already allow-listed, used elsewhere for
+    `GxB_Global_Option_*`), so no new field-id constants were needed in the allow-list —
+    only the four `GxB_Context_{set,get}_{INT32,FP64}` functions were added (see below).
+- **Engage/disengage semantics — checked against the real source, not assumed**:
+  read `vendor/GraphBLAS/Source/context/GxB_Context_engage.c` and `..._disengage.c`
+  directly (comments quoted in `context_thread.rs`'s module doc):
+  - **Engaging a new context does not require an explicit prior disengage.** "Any prior
+    Context for this user thread is superseded by the new Context (the prior one is not
+    freed)." Confirmed by `context_thread::tests::engaging_a_second_context_supersedes_the_first_without_explicit_disengage`,
+    which engages two different `GxbContext`s back-to-back on the same thread with no
+    disengage in between and asserts both engages return success.
+  - **Disengage only succeeds for the currently-engaged context, or `NULL`.**
+    `GxB_Context_disengage(some_context)` returns `GrB_INVALID_VALUE` if `some_context`
+    isn't the one currently engaged for the calling thread; `GxB_Context_disengage(NULL)`
+    (or `GxB_CONTEXT_WORLD`) always succeeds and reverts the thread to the World context
+    regardless of what was engaged. `GB_mex_test11.c` exercises exactly this
+    (`GxB_Context_disengage(context2)` while `context1` is engaged → error).
+  - **Design choice this drove**: `EngageGuard::drop` (the RAII guard `GxbContext::engage`
+    returns) always calls `GxB_Context_disengage(NULL)`, never
+    `GxB_Context_disengage(<the specific context that was engaged>)`. This is simpler and
+    is the documented can't-fail way to end "this guard's scope." The one sharp edge,
+    recorded in a test rather than swept under the rug
+    (`engaging_a_second_context_supersedes_the_first_without_explicit_disengage`): if guard
+    A is still alive when context B is engaged (superseding A on that thread), dropping
+    guard A later still disengages *whatever is current* (B, at that point), not
+    specifically A. v0 has no code that engages two contexts on one thread without
+    dropping the first guard first, so this isn't exercised as a bug today — it's exactly
+    the kind of RAII-guard-ordering footgun worth flagging for whoever writes the next
+    caller of this module.
+- **Allow-list widened** (`crates/graphblas-sys/build.rs`): added
+  `GxB_Context_set_INT32`, `GxB_Context_get_INT32`, `GxB_Context_set_FP64`,
+  `GxB_Context_get_FP64` to the function allow-list (`GxB_Context_new`/`free`/`engage`/
+  `disengage` and the `GxB_NTHREADS`/`GxB_CHUNK` var constants were already allow-listed
+  per §9's note — confirmed true, they needed no changes). Bindings regenerated via
+  `GRAPHBLAS_SYS_UPDATE_BINDINGS=1 cargo build -p graphblas-sys` and the diff test rerun
+  (see below).
+
+### The OpenMP interaction — stated plainly, not glossed over
+
+This vendored build has `GRAPHBLAS_USE_OPENMP=OFF` (§3/§10, unchanged). What was actually
+checked for T-016, specifically:
+
+- **`NTHREADS`/`CHUNK` set/get is not a no-op at the API level.** Setting `NTHREADS=33`
+  and `CHUNK=1234.0` on a `GxbContext` and reading them back returns exactly those values
+  (`context_thread::tests::nthreads_and_chunk_set_get_roundtrip`) — the object genuinely
+  stores what it's told, no silent clamping or ignoring observed at this layer.
+- **Whether `NTHREADS` changes actual execution behavior could not be confirmed, and is
+  not claimed.** Without an OpenMP (or any other parallel) backend compiled into this
+  build, there is no thread pool for `NTHREADS` to size — SuiteSparse:GraphBLAS runs
+  single-threaded regardless of the value stored on the engaged context. This wasn't
+  inferred from documentation; it follows directly from §3's already-established fact that
+  this build has `GRAPHBLAS_USE_OPENMP=OFF`, and no code path in the vendored library can
+  spawn threads it wasn't compiled to spawn.
+- **The achievable test, and the one actually run**: engage a `GxbContext` with
+  `NTHREADS=1`, then run a real `mxm` (T-013's `PLUS_TIMES_FP64` 2x2 matmul, same
+  hand-computed expected values as §6's test) and confirm the result is exactly correct
+  (`context_thread::tests::mxm_completes_correctly_with_nthreads_constrained_to_one`,
+  passing). **This confirms "the engage/disengage plumbing doesn't corrupt or bypass
+  computation under a constrained thread count," and nothing stronger.** It is not evidence
+  that `NTHREADS > 1` would run faster, or that `NTHREADS` is honored by the compute
+  kernels at all in this build — there is no way to observe that without an OpenMP (or
+  pthreads) backend, which this environment doesn't have (§3: no OpenMP toolchain
+  available on this machine). Do not read "the test passed" as "threading tuning works" —
+  it demonstrates only that the wrapper's API surface is correct and safe to call, under
+  the one thread-count value (1) that's guaranteed meaningful even with no parallel
+  backend.
+
+### Tests actually run
+
+```
+$ cargo test -p graphblas -- --test-threads=1
+...
+test context_thread::tests::new_context_starts_disengaged_with_world_defaults ... ok
+test context_thread::tests::nthreads_and_chunk_set_get_roundtrip ... ok
+test context_thread::tests::engage_then_drop_disengages_without_error ... ok
+test context_thread::tests::engaging_a_second_context_supersedes_the_first_without_explicit_disengage ... ok
+test context_thread::tests::mxm_completes_correctly_with_nthreads_constrained_to_one ... ok
+...
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+```
+$ GRAPHBLAS_SYS_UPDATE_BINDINGS=1 cargo build -p graphblas-sys
+$ cargo test -p graphblas-sys -- --test-threads=1
+...
+test generated_bindings_match_committed_snapshot ... ok
+```
+
+```
+$ cargo build --workspace
+...
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 02s
+```
+
+```
+$ cargo test --workspace -- --test-threads=1
+...
+test result: ok. 33 passed; 0 failed  (graphblas)
+test result: ok. 1 passed; 0 failed   (graphblas-sys bindings_up_to_date.rs)
+... (all other crates: 0 tests, ok — unchanged stubs)
+```
+
+```
+$ cargo deny check
+...
+advisories ok, bans ok, licenses ok, sources ok
+```
+(Same pre-existing `shlex` duplicate-version and license-not-encountered informational
+warnings as §2/§8 already document — nothing new from this branch's changes.)
+
+### What T-016 does not establish (leave for whoever picks up real concurrency work)
+
+- No evidence `NTHREADS`/`CHUNK` do anything observable in *this* build (see above) — that
+  requires an OpenMP-enabled build to test meaningfully, which is out of scope here.
+- No test engages different `GxbContext`s from genuinely different OS threads
+  simultaneously (only sequential engage/disengage on one thread is exercised). Given §8/§10's
+  already-documented finding that this environment's GraphBLAS is not safe to call
+  concurrently from independent Rust threads without external synchronization (hence
+  `--test-threads=1` everywhere), a multi-thread `GxbContext` test would need that same
+  synchronization discipline to be meaningful, and wasn't attempted.
+- `GxbContext` is `Send` (by the same "uniquely-owned opaque handle" reasoning as
+  `Matrix`/`Vector`/`Scalar`) but not `Sync`, and nothing in this module claims otherwise.
