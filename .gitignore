@@ -7,3 +7,10 @@ harness/t015p/*.dSYM/
 harness/t015p/*.o
 *.dylib
 *.swp
+
+# Rust workspace (T-001)
+/target
+**/target
+Cargo.lock.bak
+*.log
+.DS_Store

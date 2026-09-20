@@ -1,0 +1,15 @@
+[package]
+name = "graphblas"
+description = "Safe wrapper over SuiteSparse:GraphBLAS 10.5.1 (Context, Matrix<T>, Vector<T>, Scalar<T>)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+graphblas-sys = { path = "../graphblas-sys" }
+
+[dev-dependencies]
+
+[lints]
+workspace = true
