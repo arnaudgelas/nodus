@@ -1,0 +1,22 @@
+# T-002: feeds NOTICE / third-party-licenses generation (`cargo about generate`).
+# Kept in sync with deny.toml's [licenses] allow list (D-01).
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "ISC",
+    "MPL-2.0",
+    "OLDAP-2.8",
+    "Unlicense",
+    "Unicode-3.0",
+]
+
+# Vendored C sources (vendor/GraphBLAS submodule, Apache-2.0) are not a Cargo
+# dependency and so are not covered by `cargo about`'s crate-graph scan;
+# their notice is carried separately (see docs/V0-SCAFFOLD-STATUS.md and the
+# submodule's own LICENSE file) until T-0xx wires a combined NOTICE
+# generator.
+ignore-build-dependencies = false
+ignore-dev-dependencies = true
