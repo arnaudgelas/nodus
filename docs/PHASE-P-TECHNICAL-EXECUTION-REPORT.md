@@ -1,10 +1,15 @@
 # Phase P — technical execution report (partial)
 
-**Date:** 2026-09-20. **Branch:** `phase-p-prototype` (uncommitted working tree).
+**Date:** 2026-09-20, updated same day with a larger-scale follow-up for S-02/S-04-lite.
+**Where the evidence lives:** this report and the full decision-record write-ups are on
+`main` (`docs/phase-p-decision-records/`) as permanent artifacts; the throwaway code, raw
+CSVs, and TSan logs that produced them are on `phase-p-prototype` only, per the plan's own
+"throwaway code, decision records are permanent" framing (`docs/PLAN.md` Part 0 preamble).
 **Scope:** the four *technically executable* Phase P work items from `docs/PLAN.md` Part 0
 — P-002/P-003 (data model + operators), P-004's four experiments (S-02, S-03, S-05,
-S-04-lite), T-015-P (TSan harness), and a P-001 literature scan. Run by four agents against
-real, installed software; every number below came from an actual timed run, not an estimate.
+S-04-lite), T-015-P (TSan harness), and a P-001 literature scan. Run by five agent tasks
+against real, installed software; every number below came from an actual timed run, not an
+estimate.
 
 **Not done, and not attempted:** P-005 (≥5 external users) and Q-01 (the licence decision) are
 excluded by construction — no agent can be an external practitioner or make the owner's licence
@@ -14,14 +19,16 @@ call, and simulating either would produce a fraudulent validation record.
 
 ## 1. What was built and verified
 
-| Deliverable | Location | Verified independently |
-|---|---|---|
-| Data model + operators (P-002/P-003) | `prototype/nodus_proto/` | Reran `pytest prototype/tests -q` myself: **32 passed**. |
-| Golden queries incl. role intersection & co-membership guard | `prototype/tests/` | Included in the 32. |
-| Benchmarks (S-02/S-03/S-05/S-04-lite) | `prototype/experiments/` | Confirmed 4 scripts + 4 result CSVs + `DECISION-RECORDS.md` exist with real timings. |
-| T-015-P TSan harness | `harness/t015p/` | Confirmed logs contain no `WARNING: ThreadSanitizer` / data-race string; binary builds. |
+| Deliverable | Decision record (on `main`) | Code / raw data (on `phase-p-prototype` only) | Verified independently |
+|---|---|---|---|
+| Data model + operators (P-002/P-003) | `docs/phase-p-decision-records/P002-P003-REPORT.md` | `prototype/nodus_proto/`, `prototype/tests/` | Reran `pytest prototype/tests -q` myself: **32 passed**, both before and after the S-0x follow-up changes. |
+| Benchmarks (S-02/S-03/S-05/S-04-lite + larger-scale follow-up) | `docs/phase-p-decision-records/S-experiments-DECISION-RECORDS.md` | `prototype/experiments/` | Confirmed scripts + result CSVs (original and follow-up rows, both preserved) exist with real timings; read the full follow-up write-ups before summarizing below. |
+| T-015-P TSan harness | `docs/phase-p-decision-records/T015P-REPORT.md` | `harness/t015p/` (binary/`.dSYM` gitignored, rebuild via `build.sh`) | Confirmed logs contain no `WARNING: ThreadSanitizer` / data-race string; binary builds. |
 
-All work is on an isolated branch (`phase-p-prototype`) and **nothing has been committed**.
+Both branches are committed. `main` holds the plan, design docs, and every decision record;
+`phase-p-prototype` (branched from `main`) additionally holds the throwaway code and raw
+data that produced them — nothing has been merged back, by design, so `main` stays free of
+experimental Python/C.
 
 ---
 
@@ -44,33 +51,60 @@ the rebuild to the first reverse query instead of paying it on every write batch
 cost tracked total `nnz`, not batch size. **The plan's D-08 preference is supported without
 qualification.**
 
-### D-10 / S-02 — dimension policy: **inconclusive at this scale, and one result cuts against the plan's default**
+### D-10 / S-02 — dimension policy: **disconfirmed at every scale reached, with a structural reason more scale won't fix it**
 
-Insert throughput was a statistical tie. Candidate B (doubling capacity) was **faster on
-traversal (2–24× on `vxm`, ~2× on `mxm` chains) and used ~30% less memory** than candidate A
-(fixed 2³¹−1 hypersparse) at 5k–100k vertices, because it stays in SuiteSparse's plain
-`sparse` format instead of being forced into `hypersparse`. Doubling events cost
-sub-millisecond at this scale — nowhere near the plan's cited 10–25 s/10⁸-edges stop-the-world
-figure, so this run neither confirms nor refutes that claim. 32-bit index retention holds for
-both. **This is a real, if scale-limited, disconfirming result for D-10's stated preference**
-for candidate A; the crossover point where hypersparse's O(nvec) advantage should start
-winning was evidently not reached. Needs a 10⁷–10⁸-vertex run (Rust-scale, per the plan's own
-framing) before D-10 can be considered validated rather than assumed.
+Small-scale run (5k–100k vertices): insert throughput a statistical tie; candidate B
+(doubling capacity) faster on traversal (2–24× `vxm`, ~2× `mxm` chains) and ~30% less memory
+than candidate A (fixed 2³¹−1 hypersparse).
 
-### D-16 / S-04-lite — v1 fold-policy viability: **O(nnz) supported for hypersparse — a problem for D-16 as stated**
+**Follow-up at 1M–2M vertices (20–40× larger, largest clean run before real swapping began):**
+B still wins decisively — `vxm` 1.2–1.7×, `mxm` chains 1.7–2.1×, ~35% less memory — essentially
+the same ratios as the small run. The hypothesized crossover (hypersparse's O(nvec) advantage
+overtaking `sparse`'s fast paths as scale grows) **did not appear**, and the reason is
+structural, not a matter of trying yet another scale: candidate A's `sparsity_status` is
+`hypersparse` at *every* scale tested, 5k through 2M, because SuiteSparse picks hypersparse
+based on `nnz` relative to `nrows` — and A's `nrows` is pinned at ~2.1 billion by the fixed
+dimension, regardless of how many vertices actually exist. Candidate B only becomes
+hypersparse-eligible once its own (much smaller) doubled capacity is similarly huge relative to
+its `nnz`, which never happens at reachable scale. **The crossover D-10's rationale expects
+cannot be exercised by growing `|V|` on a single machine at all — it requires `|V|` itself to
+approach the billions.** Doubling-event cost stays sub-millisecond throughout, nowhere near the
+plan's cited 10–25 s/10⁸-edges figure, for the same structural reason (B's matrix, correctly
+sized to actual `|V|`, is never the enormous thing that figure describes.) 32-bit index
+retention holds for both, at every scale.
 
-Wait cost tracks total `nnz` after merge (log-log slope 0.77–0.91 vs `nnz`; roughly flat vs
-`k` until `k` approaches baseline `nnz`, then rises) for **hypersparse** matrices — the
-default format under D-10. For `sparse`, measurements (0.9–1.9 ms) were dominated by
-fixed per-call overhead; the experiment cannot distinguish O(k) from O(nnz) there at this
-scale. **This is the most consequential finding of the run**: D-16's `Base+Δ` fold policy
-assumes folding a small delta into a large, mostly-static `Base` is cheap in `k`. The
-measured O(nnz) behavior for hypersparse says a fold's cost scales with the *whole relation*,
-not the delta — close to the worst case the plan's own risk note already flagged
-("`GrB_wait`'s merge cost … is undocumented"). This doesn't kill D-16 (a 3–4× wait every N
-writes can still be amortized), but it means the "fold in place when unreferenced" story in
-`docs/design/06-concurrency-v1.md` §2 needs a real cost model, not an assumption, before v1 is
-designed further. A 10⁶–10⁸-`nnz` sweep is needed to get a usable slope for `sparse`.
+**Recommendation:** if D-10's case for candidate A is specifically "never resize as `|V|` grows
+unboundedly," nothing here contradicts that (A never resizes, by construction). If it is also
+"candidate A wins on current traversal/memory once graphs get large" — as the decision's own
+framing implies — two runs 40× apart now say the opposite, with a mechanism for why. The plan's
+D-10 write-up should separate these two claims rather than being validated by yet another
+same-shape Python run; only a true Rust-scale (10⁸+) or genuinely different dimension-sizing
+strategy could still vindicate the "wins on traversal" half.
+
+### D-16 / S-04-lite — v1 fold-policy viability: **original finding retracted after a wider sweep; the real constraint is a k≈nnz threshold effect**
+
+Small-scale run (5k/100k baseline `nnz`, `k` up to 10,000): apparent O(nnz) behavior for
+hypersparse (log-log slope 0.77–0.91), `sparse` inconclusive (measurements dominated by fixed
+per-call overhead).
+
+**Follow-up at 1M–10M baseline `nnz` (100× larger) resolved `sparse` and reversed the
+hypersparse reading.** Recomputed over the full four-point, 2000×-wide sweep (5k → 10M, not
+just the original two points 20× apart): hypersparse's slope is **0.25–0.44**, clearly
+sub-linear and far below O(nnz)=1.0 — the earlier 0.77–0.91 estimate was an artifact of too
+narrow a range. `sparse` is now measurable too, and weakly sub-linear in the same range
+(0.09–0.23). **This is a genuine retraction, not a refinement**: the original "O(nnz), a real
+problem for D-16" headline does not hold up. What *does* reproduce at every scale tested, for
+both formats: wait cost jumps 3–5× once pending `k` approaches roughly 10% or more of the
+baseline `nnz` — this sweep wasn't fine-grained enough near that boundary to characterize its
+exact shape, only that it exists and is real.
+
+**Recommendation for D-16:** folding a small delta (`k` in the tens-to-thousands) into a much
+larger base relation (`nnz` in the millions, i.e. `k` ≪ `nnz`) is cheaper than the original run
+implied — single-digit milliseconds even at `nnz`=10⁷. The fold policy in
+`docs/design/06-concurrency-v1.md` §2 does not need a fundamentally different cost model, but it
+does need to keep unfolded deltas from growing to a large fraction of the base relation's size,
+since that is reliably where cost jumps. The open item is narrower than before: characterize the
+k≈nnz jump's exact shape, not "is `GrB_wait` O(k) or O(nnz)."
 
 ### D-32'' / D-33'' / T-015-P — read-only container mechanism: **confirmed sound; doc wording needs a correction**
 
@@ -114,18 +148,29 @@ Nothing here changes a decision on its own — that's not this report's job, and
 authoritative. But three things are now evidenced findings, not just review commentary, and
 should inform the next plan revision or the real (non-agent) continuation of Phase P:
 
-1. **D-10's preference for fixed hypersparse over doubling is not yet supported by data** —
-   the one prototype run available shows the opposite at small scale. This is squarely what
-   S-02 exists to resolve, and it isn't resolved yet.
-2. **D-16 (v1 fold policy) has a real, measured problem to design around** for hypersparse
-   relations, not just an "undocumented cost" to flag.
+1. **D-10's preference for fixed hypersparse over doubling is disconfirmed at every scale
+   reached (up to 2M vertices, 40× the initial run), with a structural explanation for why
+   more same-shape testing won't resolve it** (candidate A's fixed dimension forces
+   hypersparse regardless of realized `|V|`). The plan's D-10 write-up should separate "never
+   resizes" from "wins on current traversal/memory" — only the first claim survives untouched.
+2. **D-16 (v1 fold policy) does *not* have the O(nnz) problem the first-pass benchmark
+   suggested** — a wider sweep retracted that reading. The real, reproduced constraint is
+   narrower: a 3–5× cost jump once pending updates approach the base relation's size, not a
+   fundamental cost-model problem.
 3. **`docs/design/03-topology-storage.md`'s API description of `GxB_IS_READONLY`/
    `GxB_HYPER_HASH` should be corrected** to match the real 10.5.1 header (locations noted
    above); the mechanism itself needs no design change.
+
+This list itself is a reminder of why Phase P exists before v0: the first S-04-lite pass would
+have sent a mistaken "real problem" finding into v0's design if it had been trusted after one
+run at one scale.
 
 ## 4. What Phase P still needs before v0 can be funded
 
 - P-005: real external users — cannot be simulated, full stop.
 - Q-01: the licence decision — owner's call.
-- S-02 and S-04-lite re-run at 10⁶–10⁸ scale (Rust or a larger Python run) before their
-  results can be trusted at the scale v0 actually targets.
+- D-16's remaining open question (the exact shape of the k≈nnz cost jump) is narrow enough to
+  leave for v1 design rather than blocking anything now.
+- D-10 remains an open, evidence-contradicted assumption; resolving the "wins on traversal"
+  half needs either true Rust/production scale or reconsidering the claim itself — not another
+  same-shape Python run.
