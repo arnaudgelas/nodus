@@ -43,16 +43,31 @@ Both keep 32-bit indices (dims and nvals < 2³¹). Slot-adjacent Rust structures
 (`slot → gen`, label vectors, column chunks) are sized by the highest slot in use and
 allocated lazily, so neither candidate has an O(dimension) cost outside GraphBLAS.
 
-## 3. Relations: binary edges (D-06) — P-decides (S-05)
+## 3. Relations: binary edges (D-06) — Decided: keep both kinds; multi-edge scheme corrected
 
-A relation `R` is one matrix per edge type. Two kinds are designed; S-05 chooses
-whether the second survives.
+S-05 found **no clean winner** between the two kinds below (`Identified` 4–9× faster on
+traversal in 3 of 4 datasets, incidence 1.3–2× faster on gather with flatter memory) — both
+are kept, not one replacing the other (see `docs/design/decision-log.md` D-06).
 
 | Kind | Matrix | Edge identity | Multi-edges |
 |---|---|---|---|
 | `Structural` | `A_R : BOOL`, iso | none | collapsed |
-| `Identified` | `A_R : UINT64` = `EdgeId` | yes | tag bit 63 → side tables keyed `(R,s,t)` and `(R,t,s)` |
-| *(S-05 alternative)* | 2-role incidence `H_{R,src}`, `H_{R,dst}` | yes (column = edge) | native |
+| `Identified` | `A_R : UINT64` = `EdgeId` | yes | side tables keyed `(R,s,t)` and `(R,t,s)`; see correction below |
+| 2-role incidence `H_{R,src}`, `H_{R,dst}` (kept alongside, not a replacement) | | yes (column = edge) | native |
+
+**Correction found building T-021 (2026-09-20): the "tag bit 63" multi-edge scheme this
+section originally specified does not work and was never implementable as written.** D-05's
+`EdgeId` packing already spends bit 63 as the top bit of the 24-bit generation field
+(`gen:u24 << 40`, occupying bits 40–63 inclusive) — any real `EdgeId` whose generation is
+`≥ 2^23` has bit 63 set *as part of its own identity*. Reserving that bit as a multi-edge
+flag on the stored value would silently corrupt such ids; the two schemes collide by
+construction, not by an edge case. **Actual scheme, as implemented:** the matrix cell stores
+a plain, untagged `EdgeId::to_raw()` (one representative parallel edge); multiplicity is
+tracked entirely in the side tables' entry count per key, not in the matrix value at all.
+Functionally equivalent for every read path defined so far (the matrix is only ever
+consulted for "does an edge exist, give me *an* `EdgeId` for it"), but anything built later
+that assumes a literal tag bit in the stored value is building on a scheme that was never
+actually implementable — this replaces that scheme, it doesn't sit alongside it.
 
 Rules that hold for either outcome:
 
