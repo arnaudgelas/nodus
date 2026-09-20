@@ -203,6 +203,24 @@ impl HyperRelation {
         })
     }
 
+    /// A deep, independent copy of this hyper-relation: every role's matrix is duplicated via
+    /// real `GrB_Matrix_dup` (`Matrix<T>` isn't `Clone` -- it owns a raw GraphBLAS handle), and
+    /// `role_order` (a plain `Vec<String>`) is cloned normally. See
+    /// [`crate::relation::StructuralRelation::try_clone`]'s doc comment for why this exists
+    /// (D-14's `snapshot.rs`).
+    pub fn try_clone(&self, ctx: &Context) -> Result<Self> {
+        let mut role_matrices = HashMap::with_capacity(self.role_matrices.len());
+        for (role, matrix) in &self.role_matrices {
+            role_matrices.insert(role.clone(), matrix.dup(ctx)?);
+        }
+        Ok(Self {
+            role_matrices,
+            role_order: self.role_order.clone(),
+            vertex_capacity: self.vertex_capacity,
+            edge_capacity: self.edge_capacity,
+        })
+    }
+
     /// This type's declared role names, in declaration order.
     pub fn roles(&self) -> impl Iterator<Item = &str> {
         self.role_order.iter().map(String::as_str)

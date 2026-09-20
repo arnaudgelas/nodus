@@ -150,6 +150,20 @@ impl StructuralRelation {
         })
     }
 
+    /// A deep, independent copy of this relation (real `GrB_Matrix_dup` under the hood, not
+    /// a pointer/reference clone) -- `Matrix<T>` deliberately isn't `Clone` (it owns a raw
+    /// GraphBLAS handle), so this is the explicit "yes, I actually want a full copy" entry
+    /// point. Added for D-14 (`snapshot.rs`): a naive, no-delta MVCC snapshot commits by
+    /// duplicating every relation's current state, applying the commit's mutations to the
+    /// copy, and publishing that as the new snapshot -- see `snapshot.rs`'s module doc for
+    /// why this is the deliberately paid-for cost of the naive form.
+    pub fn try_clone(&self, ctx: &Context) -> Result<Self> {
+        Ok(Self {
+            matrix: self.matrix.dup(ctx)?,
+            capacity: self.capacity,
+        })
+    }
+
     /// The matrix's current dimension (both rows and columns; relations are square over the
     /// vertex dimension).
     pub fn capacity(&self) -> u64 {
@@ -391,6 +405,19 @@ impl IdentifiedRelation {
             capacity: INITIAL_CAPACITY,
             by_st: HashMap::new(),
             by_ts: HashMap::new(),
+        })
+    }
+
+    /// A deep, independent copy of this relation (real `GrB_Matrix_dup` for `matrix`, a
+    /// genuine `HashMap`/`Vec` clone for the side tables) -- see
+    /// [`StructuralRelation::try_clone`]'s doc comment for why this exists (D-14's
+    /// `snapshot.rs`).
+    pub fn try_clone(&self, ctx: &Context) -> Result<Self> {
+        Ok(Self {
+            matrix: self.matrix.dup(ctx)?,
+            capacity: self.capacity,
+            by_st: self.by_st.clone(),
+            by_ts: self.by_ts.clone(),
         })
     }
 

@@ -3,13 +3,15 @@
 //! D-05) — see [`id`] — binary-edge relation storage built on top of it (T-021, D-06/D-10') —
 //! see [`relation`] — role-typed hypergraph storage (T-023, D-11/D-12) — see
 //! [`hyper_relation`] — traversal primitives built on top of relation storage (T-024,
-//! D-29''/D-13'') — see [`traversal`] — and the property column store, orthogonal to
-//! topology (T-030, D-19–D-22) — see [`columns`].
+//! D-29''/D-13'') — see [`traversal`] — the property column store, orthogonal to
+//! topology (T-030, D-19–D-22) — see [`columns`] — and single-writer/many-reader MVCC
+//! snapshots via `Arc`-swap (D-14's naive form) — see [`snapshot`].
 
 pub mod columns;
 pub mod hyper_relation;
 pub mod id;
 pub mod relation;
+pub mod snapshot;
 pub mod traversal;
 
 pub use columns::{Column, ColumnKind, Value};
@@ -19,6 +21,7 @@ pub use id::{
     VertexKind, VertexSlotAllocator, MAX_GEN, MAX_SLOT,
 };
 pub use relation::{IdentifiedRelation, RelationError, StructuralRelation};
+pub use snapshot::{Database, Snapshot, SnapshotError};
 pub use traversal::{
     k_hop, reach, two_hop_via_mxm, Direction, MaxHops, StructuralExpand, TraversalError,
 };

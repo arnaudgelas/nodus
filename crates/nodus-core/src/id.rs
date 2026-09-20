@@ -276,6 +276,21 @@ impl<K> Default for SlotAllocator<K> {
     }
 }
 
+// Manual `Clone`, for the same reason as `Id<K>`'s manual impls above: `K` is a phantom
+// marker that is never actually stored or required to be `Clone` itself, but
+// `#[derive(Clone)]` would (incorrectly) add a `K: Clone` bound. Added for D-14's
+// `snapshot.rs`, which needs to duplicate an allocator's bookkeeping (`gens`/`free`, both
+// plain `Vec`s) as part of building a new, complete snapshot.
+impl<K> Clone for SlotAllocator<K> {
+    fn clone(&self) -> Self {
+        Self {
+            gens: self.gens.clone(),
+            free: self.free.clone(),
+            _kind: PhantomData,
+        }
+    }
+}
+
 impl<K> SlotAllocator<K> {
     /// An allocator with no slots allocated yet.
     pub fn new() -> Self {
