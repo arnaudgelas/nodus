@@ -17,12 +17,12 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 | Id | Decision | Status | Doc |
 |---|---|---|---|
 | D-05 | Generation-tagged ids (`gen:u24 \| slot:u40`), `Vec<u32>` slot→gen, no hash maps; v0 immediate slot reuse; v1 epoch retirement | Decided | 02 §1, 06 §3 |
-| D-06 | Relation kinds `Structural` (BOOL) / `Identified` (UINT64 EdgeId + tag-bit side tables); structural semirings only on `A_R` | **P-decides** (S-05 may replace `Identified` with 2-role incidence) | 02 §3 |
-| D-08 | Transposes lazy, cached per state, invalidated by writes | **P-decides** (S-03) | 03 §5 |
+| D-06 | Relation kinds `Structural` (BOOL) / `Identified` (UINT64 EdgeId + tag-bit side tables); structural semirings only on `A_R` | S-05 complete: **no clean winner** (Identified 4-9x faster on traversal in 3/4 datasets, incidence 1.3-2x faster on gather with flatter memory) -- keep both, plan's "S-05 may replace Identified" not supported by data | 02 §3 |
+| D-08 | Transposes lazy, cached per state, invalidated by writes | S-03 complete: **confirmed as designed**, no qualification -- NONE is 55-135x slower on reverse traversal; lazy and eager tie on steady-state, lazy defers rebuild cost to first actual reverse query | 03 §5 |
 | D-09 | One BOOL vector per label + `alive` | Decided | 02 §5 |
-| D-10 | Dimension: (A) fixed 2³¹−1 hypersparse, never resize — default; (B) doubling capacity | **P-decides** (S-02); default (A) | 02 §2 |
-| D-32'' | Hyper-hash never built lazily on a published object: disable via `GxB_HYPER_HASH` or pre-build at publication | **P-decides** (T-015-P) | 03 §4 |
-| D-33'' | Rust-owned `Ap/Ah/Ai/Ax` loaded with `GxB_IS_READONLY` via containers; sparsity pinned HYPERSPARSE+SPARSE; publish = wait → unload → read-only reload (O(1)) | Decided (supersedes D-33 iterator-shim CSR view) | 03 §1–2 |
+| D-10 | Dimension: (A) fixed 2³¹−1 hypersparse, never resize — default; (B) doubling capacity | S-02 complete: **disconfirmed at every scale tested (5k-2M vertices, 40x range)** -- B wins traversal/memory at every point, and a structural reason found for why no single-machine rerun will show the expected crossover (A is forced hypersparse by its fixed dimension regardless of realized \|V\|). "Never resizes" claim stands; "wins on current traversal" claim does not | 02 §2 |
+| D-32'' | Hyper-hash never built lazily on a published object: disable via `GxB_HYPER_HASH` or pre-build at publication | Decided — T-015-P complete, clean TSan, mechanism confirmed as designed | 03 §4 |
+| D-33'' | Rust-owned `Ap/Ah/Ai/Ax` loaded with `GxB_IS_READONLY` via containers; sparsity pinned HYPERSPARSE+SPARSE; publish = wait → unload → read-only reload (O(1)) | Decided — T-015-P confirmed sound; two API-location corrections applied (supersedes D-33 iterator-shim CSR view) | 03 §1–2 |
 | D-34 | All set operators read through `TopologyRead`; v0 = immutable snapshot, v1 = `Base+Δ` | Decided (new in v5) | 03 §3 |
 
 ## Hypergraph model

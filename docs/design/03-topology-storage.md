@@ -15,19 +15,32 @@ Ai : Vec<u32|u64>   indices                       (nnz)
 Ax : Vec<T>         values                        (nnz, or 1 when iso)
 ```
 
-Assembly:
+Assembly (corrected against the real 10.5.1 header by T-015-P; see
+`docs/phase-p-decision-records/T015P-REPORT.md` — no assumed API name turned out not to
+exist, but two are more specific than the plan first assumed):
 
-1. Load each array into a `GrB_Vector` container field with
-   `GxB_Vector_load(..., GxB_IS_READONLY)`. The array stays user-owned.
-2. `GxB_load_Matrix_from_Container` assembles the matrix. O(1): no copy.
+1. For each array, create a fresh `GrB_Vector` and load it with
+   `GxB_Vector_load(v, &raw_ptr, type, n, memsize, handling, desc)`, passing
+   `handling = GxB_IS_READONLY`. **`GxB_IS_READONLY` is the `handling` *function
+   parameter* of `GxB_Vector_load`/`GxB_Vector_unload`** — not a `GxB_Container` struct
+   field and not a `GrB_Descriptor` setting. (The same symbol is separately a get-only
+   `GrB_Matrix`/`GrB_Vector` enum field for *querying* readonly state after the fact —
+   two roles, one name; see step 3 below.) The array stays user-owned.
+2. `GxB_load_Matrix_from_Container` assembles the matrix from those vectors. O(1): no
+   copy. The container struct itself carries no per-component readonly boolean — the
+   property is intrinsic to each component vector, set in step 1.
 3. Set `GxB_SPARSITY_CONTROL = GxB_HYPERSPARSE + GxB_SPARSE` on relation and incidence
    matrices, so the format can never flip to bitmap/full behind Rust's back.
 
-Guarantees the library gives for such an object (User Guide, SuiteSparse 10.5.1):
+Guarantees the library gives for such an object (User Guide, SuiteSparse 10.5.1;
+confirmed empirically by T-015-P):
 
 - It "can be used as an input to any GraphBLAS method, but it cannot be modified"; a
-  method that would modify it returns **`GxB_OUTPUT_IS_READONLY`**.
-- The state is queryable: `GrB_get(A, &v, GxB_IS_READONLY)`.
+  method that would modify it returns **`GxB_OUTPUT_IS_READONLY`** (`GrB_Info = -7003`).
+  T-015-P confirmed this for both an obvious mutator (`setElement`) and a less obvious
+  one (`GxB_unpack_HyperHash`, which detaches the hyper-hash — also refused).
+- The state is queryable via `GrB_Matrix_get_INT32(A, &flag, GxB_IS_READONLY)` (dispatched
+  by the `GrB_get` `_Generic` macro for an `int32_t` result).
 - Read-only objects cannot be jumbled and cannot carry pending work.
 - `unload` is O(1) and hands back the **same pointers**.
 
@@ -89,7 +102,7 @@ trait TopologyRead {
   still changes set-operator inner loops (≈ 3–4 weeks, budgeted in Part II); the trait
   keeps the *callers* stable, not the kernels.
 
-## 4. Hyper-hash (D-32'') — P-decides (T-015-P)
+## 4. Hyper-hash (D-32'') — Decided (T-015-P complete)
 
 Hypersparse matrices may carry a hyper-hash (`A->Y`) built lazily "when needed" (nvec >
 1024 by default). A lazy build on a *published* object would be a hidden mutation of a
@@ -102,11 +115,26 @@ Policy: **never built lazily on a published object.** Either
   ≈ log₂(nvec) ≤ 31 comparisons; or
 - **pre-build** at publication → O(nvec) at fold time, which already costs O(nnz).
 
-Both costs are bounded and small. T-015-P (C harness, Phase P) confirms whether a
-read-only input ever triggers the build and picks the option by measurement; the Rust
-side re-runs the TSan test (0.5 w) in v0. If T-015-P finds mutation despite everything,
-the fallback is a **per-relation reader mutex** in v1 (readers of one relation
-serialised); v0 is unaffected because it has one mutator.
+`GxB_HYPER_HASH` is **not** a plain `int32_t`/global flag: it is a `GrB_Global` /
+`GrB_Matrix` get/set option carrying a global **`int64`** value or a per-matrix **`bool`**.
+Because `GrB_get`/`GrB_set`'s generic macros don't wire up a direct `int64` case, setting
+it actually requires the `GrB_Scalar` path: build a `GrB_INT64` scalar, then
+`GrB_Global_set_Scalar(GrB_GLOBAL, scalar, GxB_HYPER_HASH)`.
+
+Both costs are bounded and small. **T-015-P (C harness, Phase P) is complete**: zero TSan
+races across sparse/hypersparse × 4/8/16 threads × hash-enabled/disabled, including the
+specific scenario this section worries about (a published read-only matrix stressed
+concurrently on the hash-lookup path). It also found the mechanical reason the worry is
+legitimate in principle: the hyper-hash **is** built eagerly on the owned matrix right
+after `wait(MATERIALIZE)`, but publication (§1–2) only carries `Ap/Ah/Ai/Ax` across, so
+the republished read-only matrix starts with no hash at all — exactly the lazy-rebuild
+shape this policy exists to prevent. No race was observed stressing that path, but the
+one introspection call that could confirm what happens internally
+(`GxB_unpack_HyperHash`) is itself refused as a mutation on a read-only object — so this
+is "no race observed under stress," not proof of absence. **Decision: keep the
+conservative pre-build-or-disable policy rather than relying on an unverifiable internal
+guarantee.** No trigger for the v1 reader-mutex fallback (readers of one relation
+serialised) described below; v0 is unaffected regardless, since it has one mutator.
 
 ## 5. Transposes (D-08) — P-decides (S-03)
 
@@ -135,7 +163,9 @@ read-only flag. Fork safety (`GxB_atfork_*`, Python `multiprocessing` `spawn`) i
 
 ## 8. Assertions at publication (T-019'')
 
-- `GrB_get(A, GxB_IS_READONLY) == true` for each container vector and the matrix.
+- `GrB_Matrix_get_INT32(A, &flag, GxB_IS_READONLY) == 1` for each container vector and
+  the matrix (see §1 — this is a query of the get-only enum field, distinct from the
+  `handling` parameter used to set it at load time).
 - `GxB_WILL_WAIT == false`.
 - `GxB_SPARSITY_STATUS ∈ {HYPERSPARSE, SPARSE}`.
 - Hyper-hash state matches the D-32'' policy.
