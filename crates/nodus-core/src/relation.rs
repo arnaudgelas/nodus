@@ -324,10 +324,26 @@ impl StructuralRelation {
 /// a fresh `RwLock::new(())` created for that new instance is a *different lock* from the one
 /// live readers of the *old* instance are holding, so it serializes nothing against them. This
 /// showed the hazard is not "concurrent calls touching one specific `GrB_Matrix` object" (a
-/// narrower claim than what's actually true) but a broader, engine-level one: **this vendored,
-/// OpenMP-less GraphBLAS build is not safe for *any* two threads calling *any* GraphBLAS
-/// functions that do real work (`wait`, `dup`, unload/load, `mxv`/`vxm`/`extractElement`,
-/// etc.) at the same wall-clock instant, even against unrelated objects.**
+/// narrower claim than what's actually true) but a broader one, **scoped precisely, not to
+/// "any two GraphBLAS calls whatsoever":** this vendored, OpenMP-less GraphBLAS build is not
+/// safe for a thread running the container **publish/unpublish/dup lifecycle**
+/// (`GrB_Matrix_wait(MATERIALIZE)`, `GrB_Matrix_dup`, `GxB_unload_Matrix_into_Container`,
+/// `GxB_load_Matrix_from_Container`) at the same wall-clock instant as another thread's
+/// GraphBLAS work, **even when that other thread's object is unrelated** to the one being
+/// published/duplicated.
+///
+/// **This is narrower than an earlier draft of this comment claimed, and the difference is
+/// verified, not asserted:** an independent check (outside this crate's own test suite,
+/// run directly against this vendored build) had 8 threads perform 3,000 rounds each of
+/// plain `Matrix::set_element`/`wait`/`extract_element` on freshly-created, wholly
+/// independent matrices — never touching `dup`, `wait(MATERIALIZE)`, or the container
+/// load/unload path — with **zero crashes across 24,000 concurrent operations**. So the
+/// hazard is not "any two GraphBLAS calls of any kind race, even on unrelated objects" —
+/// ordinary reads/writes on independent objects were not observed to race. It is
+/// specifically the container publish/unpublish/dup lifecycle that is unsafe to run
+/// concurrently with *other* GraphBLAS work, related or not — which is still enough to
+/// require exactly the fix below, since `to_mutable`'s `dup_to_owned` and `publish`'s
+/// `container::publish` both sit on that lifecycle.
 ///
 /// **Round 2 (what's actually shipped): one `Arc<RwLock<()>>`, shared across every generation
 /// of a relation, not recreated per instance.** `guard` is created once
@@ -344,10 +360,11 @@ impl StructuralRelation {
 /// it is the identical `Arc`, not a lookalike. `RwLock<()>` guards no observable data (it is a
 /// pure FFI-thread-safety coordination primitive, not interior mutability of anything a
 /// caller can read through it), so this does not change the `Sync`-for-free status above --
-/// it exists solely to prevent this vendored build's real, empirically-confirmed engine-level
-/// hazard, matching `docs/design/06-concurrency-v1.md` §1's own anticipated fallback ("a
-/// per-relation reader mutex") in spirit, if broader in the specific calls it must cover than
-/// that fallback's original framing assumed.
+/// it exists solely to prevent this vendored build's real, empirically-confirmed
+/// publish/unpublish/dup-lifecycle hazard (see the scoped explanation above -- not "any two
+/// GraphBLAS calls whatsoever"), matching `docs/design/06-concurrency-v1.md` §1's own
+/// anticipated fallback ("a per-relation reader mutex") in spirit, if broader in the specific
+/// calls it must cover than that fallback's original framing assumed.
 pub struct PublishedStructuralRelation {
     matrix: PublishedMatrix<bool>,
     capacity: u64,
@@ -824,9 +841,13 @@ impl IdentifiedRelation {
 /// draft reasoned "no reader touches this matrix, so no guard is needed at all" -- true only
 /// for the *read* side. [`PublishedStructuralRelation`]'s doc comment records the real,
 /// empirically-confirmed hazard this whole `guard` mechanism exists for: this vendored,
-/// OpenMP-less GraphBLAS build is not safe for two threads calling GraphBLAS functions that
-/// do real work at the same instant, **even against unrelated objects** -- not narrowly "the
-/// same matrix". [`Self::to_mutable`]'s `dup_to_owned` and [`IdentifiedRelation::publish`]'s
+/// OpenMP-less GraphBLAS build is not safe for a thread running the container
+/// publish/unpublish/dup lifecycle concurrently with another thread's GraphBLAS work, **even
+/// when that other object is unrelated** -- not narrowly "the same matrix", but also not
+/// "any two GraphBLAS calls of any kind" (an independent check found ordinary reads/writes
+/// on unrelated objects, with no dup/container-publish involved, did not race across 24,000
+/// operations -- see the scoped explanation on [`PublishedStructuralRelation`]).
+/// [`Self::to_mutable`]'s `dup_to_owned` and [`IdentifiedRelation::publish`]'s
 /// `container::publish` both still call into that same shared, non-reentrant engine, so they
 /// still need to be excluded from running at the same time as any other relation's reader
 /// accessors -- hence `guard` is the *same* database-wide `Arc` every other relation in this
@@ -932,7 +953,10 @@ impl PublishedIdentifiedRelation {
     /// round trip (not [`container::PublishedMatrix::unpublish`]) is the right direction for
     /// a writer's working copy, and for why `self.guard`'s exclusive lock is taken around the
     /// `dup_to_owned` call even though nothing reads `self.matrix` concurrently -- the
-    /// empirically-found hazard this closes is engine-wide, not specific to this matrix.
+    /// empirically-found hazard this closes is the publish/unpublish/dup lifecycle versus
+    /// concurrent GraphBLAS work on other objects, not specific to this matrix (see
+    /// [`PublishedStructuralRelation`]'s doc comment for the scoped explanation and the
+    /// independent check that rules out a broader "any two GraphBLAS calls race" reading).
     pub fn to_mutable(&self, ctx: &Context) -> Result<IdentifiedRelation> {
         let _write_guard = self.guard.write().expect("relation guard poisoned");
         Ok(IdentifiedRelation {

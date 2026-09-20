@@ -171,13 +171,15 @@ pub struct Snapshot {
     columns: HashMap<String, Column>,
     /// **The single, database-wide `Arc<RwLock<()>>` every relation in this `Snapshot`
     /// shares** -- see [`crate::relation::PublishedStructuralRelation`]'s doc comment for the
-    /// full, empirically-found reason this exists: this vendored, OpenMP-less GraphBLAS build
-    /// is not safe for two threads calling GraphBLAS functions that do real work at the same
-    /// instant, even against unrelated matrices, so a per-relation-*name* lock (this task's
-    /// first attempt) is not enough -- every relation's read methods and every relation's
-    /// write-side `to_mutable`/`publish` calls must contend for the *identical* lock. Created
-    /// once ([`Snapshot::empty`]) and threaded forward, `Arc::clone`d (never recreated), for
-    /// as long as this `Database` exists.
+    /// full, empirically-found reason this exists: this vendored, OpenMP-less GraphBLAS
+    /// build is not safe for a thread running the container publish/unpublish/dup lifecycle
+    /// concurrently with another thread's GraphBLAS work, even against unrelated matrices
+    /// (an independent check ruled out the broader reading that *any* two GraphBLAS calls
+    /// race on unrelated objects -- see the linked comment) -- so a per-relation-*name* lock
+    /// (this task's first attempt) is not enough -- every relation's read methods and every
+    /// relation's write-side `to_mutable`/`publish` calls must contend for the *identical*
+    /// lock. Created once ([`Snapshot::empty`]) and threaded forward, `Arc::clone`d (never
+    /// recreated), for as long as this `Database` exists.
     guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 

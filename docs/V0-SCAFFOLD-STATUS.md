@@ -2652,3 +2652,40 @@ versions from `bindgen` vs. `cmake`) as every prior section — no new external 
   per-relation, per the real bug found and fixed in this task. Whoever picks up v1 real
   concurrency should read this section's "The real bug" account before assuming per-relation
   locking is sufficient.
+
+### Correction (orchestrator review, same day): the concurrency hazard's scope was overstated
+
+T-034's own report and this section's original text described the empirically-found
+concurrency hazard as **"this vendored, OpenMP-less GraphBLAS build is not safe for *any*
+two threads calling *any* GraphBLAS functions that do real work at the same wall-clock
+instant, even against unrelated objects."** That is broader than what was actually
+demonstrated, and independent verification found a direct counter-example: 8 threads × 3,000
+rounds each (24,000 total operations) of plain `Matrix::set_element`/`wait`/`extract_element`
+on freshly-created, wholly independent matrices — no `dup`, no `wait(MATERIALIZE)`, no
+container load/unload — completed with **zero crashes**.
+
+**The corrected, narrower claim, consistent with everything actually observed:** this
+vendored build is not safe for a thread running the **container publish/unpublish/dup
+lifecycle** (`GrB_Matrix_wait(MATERIALIZE)`, `GrB_Matrix_dup`,
+`GxB_unload_Matrix_into_Container`, `GxB_load_Matrix_from_Container`) concurrently with
+*another* thread's GraphBLAS work — even when that other thread's object is unrelated — but
+ordinary reads/writes on independent objects that never touch that lifecycle were not
+observed to race. This does not change T-034's fix (the single database-wide
+`Arc<RwLock<()>>`, still required because `to_mutable`'s `dup_to_owned` and `publish`'s
+`container::publish` both sit on the lifecycle that *is* unsafe) — only the causal
+explanation's scope, in `relation.rs`'s and `snapshot.rs`'s doc comments (corrected in
+place) and here.
+
+**Why this matters going forward:** the original, overly broad framing would have implied
+v0's plan to let analytics use the full OpenMP thread budget (D-18) is unsafe for *any*
+concurrent GraphBLAS work at all, which is not what was shown. The corrected, narrower
+framing is still a real constraint worth carrying into `docs/design/06-concurrency-v1.md`'s
+eventual revision (the publish/unpublish/dup lifecycle needs exclusion against concurrent
+readers, database-wide, on this specific vendored build) — but it does not indict ordinary
+concurrent reads/writes on unrelated objects generally.
+
+Verification after this correction (doc comments only, no code changes): `cargo build
+--workspace` clean; `cargo test --workspace -- --test-threads=1` unchanged (58 nodus-core, 35
+graphblas, 29 nodus-store, all passing); the `readers_share_one_arc_snapshot_concurrent_
+graphblas_accessors_are_correct` test re-run 8 additional times with no flakiness (13 total
+runs across this task and review, zero failures).
