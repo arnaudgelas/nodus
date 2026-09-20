@@ -1,0 +1,97 @@
+# Decision log
+
+One line per decision, as of plan v5 (2026-09-20). Primes (`'`, `''`) mark the revision
+in force; the full text of unrevised decisions is in `docs/PLAN.v4.md` §I.1/§II.1, the
+revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](README.md).
+
+## Licensing and build
+
+| Id | Decision | Status | Doc |
+|---|---|---|---|
+| D-01 | Dependency licences: Apache-2.0/MIT/BSD/Zlib/ISC/MPL-2.0/OpenLDAP/Unlicense; `cargo-deny` gate | Decided | 07 |
+| D-02 | nodus licence deferred (Q-01), all options kept open; DCO | Decided; Q-01 due before P-005 | 07 |
+| D-03 | Dynamic OpenMP runtime in library builds, bundled in wheels; static only in CLI; never two runtimes | Decided | 07 |
+| D-04 | GraphBLAS 10.5.1 vendored submodule, CMake from `build.rs`, JIT off, COMPACT off, OpenMP required | Decided | 07 |
+
+## Identity and topology
+
+| Id | Decision | Status | Doc |
+|---|---|---|---|
+| D-05 | Generation-tagged ids (`gen:u24 \| slot:u40`), `Vec<u32>` slot→gen, no hash maps; v0 immediate slot reuse; v1 epoch retirement | Decided | 02 §1, 06 §3 |
+| D-06 | Relation kinds `Structural` (BOOL) / `Identified` (UINT64 EdgeId + tag-bit side tables); structural semirings only on `A_R` | **P-decides** (S-05 may replace `Identified` with 2-role incidence) | 02 §3 |
+| D-08 | Transposes lazy, cached per state, invalidated by writes | **P-decides** (S-03) | 03 §5 |
+| D-09 | One BOOL vector per label + `alive` | Decided | 02 §5 |
+| D-10 | Dimension: (A) fixed 2³¹−1 hypersparse, never resize — default; (B) doubling capacity | **P-decides** (S-02); default (A) | 02 §2 |
+| D-32'' | Hyper-hash never built lazily on a published object: disable via `GxB_HYPER_HASH` or pre-build at publication | **P-decides** (T-015-P) | 03 §4 |
+| D-33'' | Rust-owned `Ap/Ah/Ai/Ax` loaded with `GxB_IS_READONLY` via containers; sparsity pinned HYPERSPARSE+SPARSE; publish = wait → unload → read-only reload (O(1)) | Decided (supersedes D-33 iterator-shim CSR view) | 03 §1–2 |
+| D-34 | All set operators read through `TopologyRead`; v0 = immutable snapshot, v1 = `Base+Δ` | Decided (new in v5) | 03 §3 |
+
+## Hypergraph model
+
+| Id | Decision | Status | Doc |
+|---|---|---|---|
+| D-11 | Type `T` declares roles; one incidence matrix `H_{T,r} : V × E_T` per (type, role) | Decided | 02 §4 |
+| D-12 | One `EdgeId` space for binary and hyperedges | Decided | 02 §1 |
+| D-13'' | Co-membership default = frontier form `mxv(H_{r₂}, vxm(v, H_{r₁}))`; matrix form `H Hᵀ` needs a mask or passes the Σ\|e\|² ≤ 10⁸ guard, else refused with estimate | Decided (supersedes D-13) | 04 §4 |
+
+## Threads
+
+| Id | Decision | Status | Doc |
+|---|---|---|---|
+| D-18 | `GxB_Context` per GraphBLAS-calling thread; v0 one mutator; async via blocking pool | Decided | 01 §5, 03 §7 |
+
+## Properties
+
+| Id | Decision | Status | Doc |
+|---|---|---|---|
+| D-19 | Slot-aligned chunked (2¹⁶) column store with validity bitmaps; inferred types + widening; `Any`; staged import | Decided | 02 §6 |
+| D-20 | Values: Null, Bool, I64, F64, String (interned), Bytes, Timestamp | Decided | 02 §6 |
+| D-21 | Predicates → BOOL masks; small frontiers read arrays directly | Decided | 02 §6 |
+| D-22 | Equality hash index per (label, property); ordered optional; rebuilt on load | Decided; T-032 deferred out of v0 unless P users need it | 02 §6 |
+
+## Persistence
+
+| Id | Decision | Status | Doc |
+|---|---|---|---|
+| D-24 | `snap/` checkpoint streamed from container arrays, zstd, versioned, `MANIFEST` by atomic rename, no GraphBLAS blobs; dirty flags as optimisation only; orphan GC on open | Decided | 05 §1 |
+| D-23 | v1 single append-only log: CRC32C, Begin/Commit framing, segments, group commit, `F_FULLFSYNC`, validate-before-log; bound enforced by forced checkpoint + writer backpressure | v1 design | 05 §3 |
+| D-26 | v1 recovery: checkpoint → replay → indexes → check; apply-failure → retry after snapshots drain → `NeedsReopen`; memory check + read-only recovery mode | v1 design | 05 §4 |
+
+## Query
+
+| Id | Decision | Status | Doc |
+|---|---|---|---|
+| D-27 | Typed Rust builder over small logical IR, mirrored in Python; no joins/aggregation/text language in v0 | Decided | 04 §1 |
+| D-29'' | `Reach(S,R,min,max)`: WALK semantics, masked-OR iterations bounded by \|V\|, visited-mask closure for ∞; endpoints deduplicated; no path enumeration | Decided (supersedes D-29) | 04 §3 |
+| D-28 | v1 two executors, one plan: Rust relational pipeline + GraphBLAS sub-plans with `Collect`/`Bind` bridges; filter-before-expand mandatory | v1 design | 04 §10 |
+| D-31 | v2 language: documented GQL-flavoured subset + hyperedge pattern extension; no compatibility claim | v2 | 04 §1 |
+
+## Concurrency (v1)
+
+| Id | Decision | Status | Doc |
+|---|---|---|---|
+| D-14 | Single writer, many readers on `Arc<Snapshot>`; commit = pointer swap; snapshot objects immutable and materialised | v1 design | 06 §1 |
+| D-15 | Per relation: immutable `Base` + writer-side `Δ⁺/Δ⁻` | v1 design | 06 §2 |
+| D-16 | Fold policy measured first (S-04); fold in place when unreferenced, else into a copy; Δ⁺ composes for idempotent ⊕; Δ⁻ via column recheck or eager fold; blocked relations only if needed | v1 design | 06 §2 |
+| D-17 | Snapshot objects: wait(MATERIALIZE), hyper-hash per D-32'', `GxB_WILL_WAIT == false`; fallback per-relation reader mutex | v1 design | 06 §1 |
+
+## Superseded (kept for the audit trail)
+
+| Id | Replaced by | Why |
+|---|---|---|
+| D-13 | D-13'' | `H Hᵀ` materialises Σ\|e\|² entries; OOM on large hyperedges. |
+| D-29 / D-29' | D-29'' | Reachability semantics had to be written out, not called "bounded". |
+| D-32 (v3, `GxB_NEVER_HYPER`) | D-32'' | O(capacity) row pointers per matrix — gigabytes of zeros. |
+| D-33 (v4, iterator-shim CSR view) | D-33'' | Depended on `GxB_Iterator` struct layout; immutability was by convention. |
+
+## Open owner decisions
+
+| Id | Question | Due / assumed |
+|---|---|---|
+| Q-01 | Licence | **Before P-005** |
+| Q-02 | Workload (batched vs OLTP) | Answered by P-005 |
+| Q-04 | Membership ordinals/weights | Assumed optional `UINT32` |
+| Q-05 | Declared vs inferred schema | Assumed inferred + widening + optional declaration |
+| Q-06 | v2 language surface | Open |
+| Q-07 | Platforms | Linux x86-64/aarch64, macOS arm64; Windows deferred |
+| Q-08 | Audience | Python first; Node via napi-rs if pull; WASM only as a separate pure-Rust project |

@@ -1,0 +1,115 @@
+# 02 — Data model
+
+## 1. Identity (D-05) — Decided
+
+```
+VertexId = gen:u24 << 40 | slot:u40        EdgeId likewise
+```
+
+- `slot → gen` is a plain `Vec<u32>`; `id → slot` is a shift plus a generation check.
+  **No hash maps** on the identity path. Reviewers who called this the "v1 tax" had it
+  backwards: it is cheaper than `HashMap<Id, Node>`.
+- A stale id (generation mismatch) is rejected, never silently remapped.
+- v0 (single mutating thread) **reuses a slot immediately** after deletion; the
+  representation is already epoch-retirement-ready for v1 (slots retired with the
+  commit epoch; reused only when the oldest live snapshot is newer).
+- Ids are stable for the life of a database file. Compaction is an explicit, offline
+  rebuild that renumbers.
+- `alive` is a `GrB_Vector<BOOL>` over slots (D-09); it doubles as the default mask.
+
+One `EdgeId` space covers binary edges and hyperedges (D-12).
+
+## 2. Dimension policy (D-10) — P-decides (S-02); default fixed
+
+All matrices share the vertex dimension; `H_{T,r}` additionally has the edge dimension.
+
+| Candidate | Mechanism | Trade |
+|---|---|---|
+| **(A) preferred** fixed dimension 2³¹−1, hypersparse | Memory is O(nvec), never O(dimension). **No resize, ever** — no stop-the-world growth, no capacity ratchet under churn. Frontiers stay sparse; global analytics run on compacted live views, so dense O(dimension) vectors never exist. | Row lookup is an `Ah` binary search (or hyper-hash); some kernels lose bitmap/full fast paths. |
+| (B) capacity = next power of two ≥ \|V\|, doubled on growth | Bitmap/full fast paths available. | Doubling at 10⁸ edges is a 10–25 s stop-the-world with 3× memory. Kept only if (A) measurably loses on traversal. |
+
+Both keep 32-bit indices (dims and nvals < 2³¹). Slot-adjacent Rust structures
+(`slot → gen`, label vectors, column chunks) are sized by the highest slot in use and
+allocated lazily, so neither candidate has an O(dimension) cost outside GraphBLAS.
+
+## 3. Relations: binary edges (D-06) — P-decides (S-05)
+
+A relation `R` is one matrix per edge type. Two kinds are designed; S-05 chooses
+whether the second survives.
+
+| Kind | Matrix | Edge identity | Multi-edges |
+|---|---|---|---|
+| `Structural` | `A_R : BOOL`, iso | none | collapsed |
+| `Identified` | `A_R : UINT64` = `EdgeId` | yes | tag bit 63 → side tables keyed `(R,s,t)` and `(R,t,s)` |
+| *(S-05 alternative)* | 2-role incidence `H_{R,src}`, `H_{R,dst}` | yes (column = edge) | native |
+
+Rules that hold for either outcome:
+
+- `A_R` is exposed **only** through structural/positional semirings. Value semirings
+  require a typed weight matrix `W_{R,prop}` materialised from an edge column; the
+  `EdgeId` payload is never mistaken for a weight (the "type rule" in T-024).
+- Transposes (D-08): lazy, cached per database state, invalidated by writes; S-03
+  measures eager/lazy/none for both adjacency and incidence.
+- The catalog caps `types × roles` (default 1 024) and reports counts. Per-matrix
+  overhead is KB and memory is O(nnz), so this is a sanity limit, not a scaling fix.
+
+## 4. Role-typed hypergraph (D-11) — Decided
+
+A hyperedge type `T` declares roles `r₁..r_k`. Storage is **one incidence matrix per
+(type, role)**:
+
+```
+H_{T,r} : V × E_T      BOOL iso  (or UINT32 membership ordinal — Q-04)
+```
+
+A hyperedge `e` of type `T` is a column index shared across all `H_{T,·}`; the vertices
+playing role `r` in `e` are the nonzeros of column `e` in `H_{T,r}`. This is what lets
+"Alice as *buyer* ∧ Bob as *seller*" be a set intersection with no join:
+
+```
+eWiseMult( vxm(alice, H_{Sale,buyer}),  vxm(bob, H_{Sale,seller}) )
+```
+
+Hyperedges are **not** encoded as surrogate vertices; the algebraic structure of the
+incidence matrix is the product.
+
+Vertex deletion cascades across relations and incidences under a per-type policy
+(T-022): drop the hyperedge, or drop the membership and keep the hyperedge.
+
+## 5. Labels (D-09) — Decided
+
+One `GrB_Vector<BOOL>` per label over the vertex dimension, plus `alive`. Label scan is
+the vector; label ∧ predicate is `eWiseMult`; labels feed masks directly into every set
+operator.
+
+## 6. Properties (D-19 – D-22) — Decided (v0 subset)
+
+- **Column store**, slot-aligned, chunked at 2¹⁶ slots, one validity bitmap per chunk.
+  Vertex and edge properties are both columns indexed by slot.
+- **Values**: `Null, Bool, I64, F64, String (interned), Bytes, Timestamp` (D-20).
+- **Types** are inferred on first write with numeric widening; widening rewrites the
+  column once (O(n) per column lifetime); `Any` is available for dirty data. Bulk import
+  is **staged** (validate the whole batch, then apply) so no mid-import type surprise
+  can leave a half-written column (D-19, T-033).
+- **Predicates** compile to `GrB_Vector<BOOL>` masks over slots (D-21). For small
+  frontiers the predicate is evaluated directly against the Rust arrays instead of
+  building a mask.
+- **Indexes** (D-22): equality hash index per (label, property), ordered index optional;
+  rebuilt on load. Deferred out of v0 (T-032) unless Phase P users need them.
+- The **catalog** holds labels, relation and hyperedge types with their roles, columns
+  with inferred types, and the caps above.
+
+**Gather** (T-026) is the bridge from set results to rows: result pattern → ids by
+shift → batched column gathers → typed row batches. It is a first-class operator and
+its time is **reported separately** from matrix time; simple queries are expected to
+be gather-bound and the plan says so rather than hiding it.
+
+## 7. Invariants (`Database::check()`, T-082)
+
+- Every nonzero in every `A_R`/`H_{T,r}` refers to a live slot with the recorded
+  generation.
+- Side tables (if `Identified` survives S-05) ↔ tag-bit entries are one-to-one.
+- Column validity bitmaps never mark a dead slot valid.
+- No published matrix has pending work (`GxB_WILL_WAIT == false`) and every published
+  matrix reports `GxB_IS_READONLY`.
+- Catalog counts match the matrices that exist.
