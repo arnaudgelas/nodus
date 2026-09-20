@@ -1,4 +1,10 @@
-//! Placeholder for the `nodus-core` crate (T-001 scaffold). See docs/V0-SCAFFOLD-STATUS.md.
+//! `nodus-core`: engine-agnostic building blocks shared by everything downstream (storage,
+//! algorithms, the embedded/server front ends). Its first real content is identity (T-020,
+//! D-05) — see [`id`].
 
-/// Placeholder public item so the crate has something to document; real API lands in later tasks.
-pub fn placeholder() {}
+pub mod id;
+
+pub use id::{
+    EdgeId, EdgeKind, EdgeSlotAllocator, Id, IdError, Slot, SlotAllocator, StaleId, VertexId,
+    VertexKind, VertexSlotAllocator, MAX_GEN, MAX_SLOT,
+};

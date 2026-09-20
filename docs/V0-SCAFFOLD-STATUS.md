@@ -1,4 +1,4 @@
-# v0 scaffold status (T-001, T-002, T-010, T-011, T-012)
+# v0 scaffold status (T-001, T-002, T-010, T-011, T-012, T-020)
 
 **This is a status file for a subset of v0's scaffolding, not a decision record and not an
 edit to `docs/PLAN.md` or `docs/design/*.md`.** Those remain authoritative; this file is
@@ -36,7 +36,8 @@ A 7-crate Cargo workspace under `crates/`, matching
 |---|---|
 | `graphblas-sys` | Real: bindgen'd FFI over vendored SuiteSparse:GraphBLAS 10.5.1. See §3. |
 | `graphblas` | Real: `Context`, `Matrix<T>`/`Vector<T>`/`Scalar<T>` for `bool`/`f64`/`i64`/`i32`; `mxm`/`mxv`/`vxm`, element-wise, `apply`/`select`/`reduce`, `assign`/`extract`/`transpose`, `build`/`extractTuples`/`resize`/`dup`/`clear` (T-013, §6); the D-33'' read-only container publication mechanism (T-019'', §8) and the bulk I/O it doubles as (T-014, §7). Descriptors (T-013) and sparsity control (T-019'') are covered; per-thread `GxB_Context` tuning (D-18) and a lazy/cached transpose (D-08) are not — see §9. |
-| `nodus-core`, `nodus-store`, `nodus-algo`, `nodus`, `nodus-py` | Stubs: a `Cargo.toml` + a documented `lib.rs` with one placeholder public function each, so the workspace is real and `cargo build --workspace` succeeds. No actual logic — that's T-014 onward, out of scope here. |
+| `nodus-core` | Real (as of T-020, §11): generation-tagged ids + slot allocator (D-05). No longer a placeholder. |
+| `nodus-store`, `nodus-algo`, `nodus`, `nodus-py` | Stubs: a `Cargo.toml` + a documented `lib.rs` with one placeholder public function each, so the workspace is real and `cargo build --workspace` succeeds. No actual logic — that's later tasks, out of scope here. |
 
 Workspace `Cargo.toml`: `resolver = "2"`, `edition = "2021"` via `[workspace.package]`,
 `publish = false` (nothing here is meant to ship to crates.io yet), and
@@ -418,8 +419,8 @@ not a reliable reproduction of this branch's "passing" state.
   built purely from `set_element(_, _, true)`, in particular, is iso).
 - Everything already listed in the original §6 that this branch didn't touch remains true:
   no CI wiring (T-003), the `cargo-about` + vendored-C-sources NOTICE combination isn't
-  wired up, and `nodus-core`/`nodus-store`/`nodus-algo`/`nodus`/`nodus-py` are still
-  placeholders.
+  wired up, and `nodus-store`/`nodus-algo`/`nodus`/`nodus-py` are still placeholders
+  (`nodus-core` is no longer one — see §11).
 
 ## 10. Corrections found while doing this work
 
@@ -514,3 +515,167 @@ not a reliable reproduction of this branch's "passing" state.
   §5's already-documented "no OpenMP in this vendored build" limitation, now with a
   concrete, reproducible symptom rather than a theoretical one. Every verification command
   in this file uses `-- --test-threads=1`; that flag is load-bearing, not a style choice.
+
+## 11. Identity (T-020)
+
+`crates/nodus-core/src/id.rs`, exposed from `crates/nodus-core/src/lib.rs` (`pub mod id;`
+plus a `pub use` of the public names at the crate root) — this is `nodus-core`'s first real
+content; the crate is no longer a placeholder (§1's table updated accordingly).
+
+Implements D-05 (`docs/design/02-data-model.md` §1) exactly: `gen:u24 << 40 | slot:u40`,
+`slot -> gen` as a plain `Vec<u32>` (no hash maps on the identity path — the one in the
+adversarial property test below is test-only ground-truth bookkeeping, never on the
+allocator's own path), v0 immediate slot reuse on free, v1 epoch-retirement explicitly out
+of scope and left as a documented extension point.
+
+- **`Id<K>`**: one generic packed-`u64` type over a phantom marker `K`
+  (`VertexKind`/`EdgeKind`, both uninhabited enums — never constructed, they only ever
+  appear as `Id<K>`'s type parameter), rather than two hand-duplicated `VertexId`/`EdgeId`
+  structs or two `u64` type aliases. `VertexId = Id<VertexKind>` and `EdgeId = Id<EdgeKind>`
+  are genuinely distinct types to the compiler — passing a `VertexId` where an `EdgeId` is
+  expected is a type error, not a lint — while packing/unpacking/`SlotAllocator` logic is
+  written once. D-12 (one id space for binary edges and hyperedges) falls out for free: both
+  kinds share the exact same bit layout and packing code, just different phantom tags.
+  `Id::new(gen, slot) -> Result<Id<K>, IdError>` is the checked public constructor;
+  `to_raw`/`from_raw` support the "one id space" round trip D-12 implies (e.g. storing an
+  `EdgeId` payload inside a `UINT64`-typed relation matrix per D-06's `Identified` kind,
+  T-021+ territory).
+- **Fallibility choice for out-of-range `gen`/`slot`**: a `Result<_, IdError>`, not a
+  `debug_assert!` and not an unrepresentable-by-construction type. Justified in `id.rs`'s
+  doc comment on `IdError`: a `debug_assert!` compiles out in release, silently truncating a
+  corrupt id into wrapping/aliasing a different slot — exactly the bug class D-05 exists to
+  prevent — and Rust has no native `u24`/`u40` types to make the value unrepresentable
+  without just moving the fallible conversion to the caller anyway. `SlotAllocator` itself
+  only ever calls the internal, unchecked `Id::new_unchecked` fast path, since every
+  `(gen, slot)` pair it produces is one it minted itself and already knows is in range.
+- **`SlotAllocator<K>`**: `gens: Vec<u32>` (current generation per slot, indexed by slot)
+  plus `free: Vec<u64>` (a stack of freed slot indices, most-recently-freed reused first).
+  `allocate() -> Slot` (raw slot index; reuses a freed slot immediately per v0 policy, or
+  grows by one) and `allocate_id() -> Id<K>` (the same, packed with the slot's current
+  generation — the ergonomic entry point T-021 onward will actually call). `free(slot)`
+  bumps that slot's generation and returns it to the free list. `resolve(id) ->
+  Result<Slot, StaleId>` does the shift-plus-generation-check: a `StaleId` (slot index +
+  the id's encoded generation + the slot's actual current generation, or `None` if the slot
+  index was never allocated at all) is returned rather than ever resolving to whatever now
+  occupies that slot. `id(slot) -> Id<K>` re-packs a known-allocated slot with its current
+  generation (used internally by `allocate_id`, and available for callers who already hold
+  a `Slot`). A `retire(epoch)` extension point for v1's epoch-aware retirement is
+  deliberately *not* built — noted in `SlotAllocator`'s doc comment as where it would slot
+  in, between `free` and a slot becoming reusable again.
+- **Generation-wrap policy at `gen == MAX_GEN` (2^24 - 1) — chose retire, not wrap.**
+  Wrapping back to 0 would let a sufficiently old, still-outstanding id collide with a
+  freshly reallocated one reporting the same generation — the exact ABA bug D-05 exists to
+  prevent. `free()` instead leaves the generation pinned at `MAX_GEN` and does **not**
+  return that slot to the free list, permanently retiring it (leaking one slot's worth of
+  the 40-bit slot space per ~16M free cycles on that one slot — a deliberately acceptable
+  v0 trade-off, and exactly the kind of case v1's real epoch-retirement scheme would need
+  its own answer for, not addressed here). Covered by
+  `id::tests::generation_retires_slot_at_max_gen_instead_of_wrapping` and
+  `id::tests::generation_one_below_max_can_still_be_reused_once` (both drive a slot's
+  generation directly via the private `gens` field from the same-module test, rather than
+  looping `allocate`/`free` 16 million times, which would be correct but pointlessly slow).
+
+### Tests actually run (real code, adversarial cases included)
+
+```
+$ cargo test -p nodus-core -- --test-threads=1
+...
+running 13 tests
+test id::tests::allocate_then_resolve ... ok
+test id::tests::boundary_values_round_trip ... ok
+test id::tests::free_list_reuses_most_recently_freed_slot ... ok
+test id::tests::free_then_reallocate_same_slot_bumps_generation ... ok
+test id::tests::gen_out_of_range_is_rejected ... ok
+test id::tests::generation_one_below_max_can_still_be_reused_once ... ok
+test id::tests::generation_retires_slot_at_max_gen_instead_of_wrapping ... ok
+test id::tests::pack_unpack_round_trip ... ok
+test id::tests::property_random_allocate_free_sequence_preserves_resolve_invariant ... ok
+test id::tests::raw_round_trip ... ok
+test id::tests::resolve_unknown_slot_is_stale_not_a_panic ... ok
+test id::tests::slot_out_of_range_is_rejected ... ok
+test id::tests::vertex_and_edge_id_are_distinct_types ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+- `pack_unpack_round_trip`/`boundary_values_round_trip` cover `gen=0`, `gen=2^24-1`,
+  `slot=0`, `slot=2^40-1` and a middle value.
+- `gen_out_of_range_is_rejected`/`slot_out_of_range_is_rejected` confirm out-of-range
+  packing is rejected (`IdError`), not silently truncated.
+- `free_then_reallocate_same_slot_bumps_generation` is the adversarial case the task asked
+  for by name: allocate, free, reallocate the same slot, confirm the *old* (pre-free
+  generation) id is rejected by `resolve` both immediately after free and again after the
+  slot has been reallocated (never aliases onto the new occupant), while the *new*
+  (post-realloc generation) id resolves correctly.
+- `property_random_allocate_free_sequence_preserves_resolve_invariant` drives 20,000
+  allocate/free operations through a fixed-seed LCG (no external randomness crate), keeping
+  a ground-truth model of every id ever handed out. After every single operation it checks
+  the invariant "every currently-live id resolves, and resolves to a slot whose current
+  generation matches the id's own generation exactly," then at the end confirms every
+  non-live id ever produced is now rejected as stale.
+
+### Verification actually run
+
+```
+$ cargo build --workspace
+   ...
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 59.27s
+```
+
+(Required `git submodule update --init --depth 1 vendor/GraphBLAS` first in this checkout —
+the submodule wasn't checked out yet here; unrelated to this task's own code, just this
+worktree's starting state. `crates/graphblas`/`crates/graphblas-sys` were not otherwise
+touched.)
+
+```
+$ cargo test --workspace -- --test-threads=1
+   ...
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out   (graphblas)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out    (graphblas integration)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out    (graphblas-sys bindings)
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out   (nodus-core, new)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out    (nodus, nodus-algo, nodus-py, nodus-store — still placeholders)
+```
+
+```
+$ cargo clippy -p nodus-core --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s)
+```
+No warnings — `missing_docs` and `clippy::undocumented_unsafe_blocks` are both workspace
+lints (§1); `id.rs` has no `unsafe` at all (pure safe Rust — bit-packing and `Vec` indexing
+need none), and every public item is documented.
+
+```
+$ cargo deny check
+...
+advisories ok, bans ok, licenses ok, sources ok
+```
+Same pre-existing informational warnings as §2 (license-allowance entries not yet
+encountered, `shlex` at two versions) — no new findings from this task's code, which adds
+no dependencies at all (pure `std`).
+
+### Surprises / corrections found
+
+- None in the D-05 text itself — `docs/design/02-data-model.md` §1's bit layout
+  (`gen:u24 << 40 | slot:u40`) and policy (`Vec<u32>` slot→gen, no hash maps, v0 immediate
+  reuse, stale ids rejected) matched exactly what was implementable as specified; no API
+  correction to record here the way §10 has for the GraphBLAS FFI surface.
+- The generation-wrap-at-`MAX_GEN` behavior is genuinely a judgment call the design doc
+  doesn't pin down (it only says v1 does epoch retirement); §11 above documents the v0
+  choice (retire, don't wrap) and the reasoning. **T-021 needs to know this**: a slot that
+  hits `MAX_GEN` and is freed will never be handed out by `allocate()`/`allocate_id()`
+  again for the lifetime of that `SlotAllocator` — this is invisible from the outside (no
+  error, `allocate` just quietly never returns that index) and only matters at a scale
+  (~16M generation cycles on one specific slot) v0 is unlikely to hit in practice, but
+  T-021's storage layer should not assume slot indices are dense/contiguous forever if it
+  ever needs to reason about the *maximum possible* slot count.
+- **T-021 needs to know**: `Slot` (the raw allocator-index type) and `Id<K>` are
+  deliberately different types — a `Slot` by itself is not a stable external identity,
+  only `Id<K>` (slot + the generation it had *at allocation time*) is. Anything that
+  persists an id to disk, puts it in a `GrB_Matrix` as a `UINT64` payload (D-06's
+  `Identified` relation kind), or hands it back to a caller should hold `Id<K>`
+  (`to_raw()`/`from_raw()` for the `u64` round trip), never a bare `Slot`.
+- This task did not touch `crates/graphblas`/`crates/graphblas-sys` at all, and the
+  workspace `cargo build`/`cargo test` runs above confirm nothing there regressed —
+  consistent with the parallel task working in those crates on this same branch in a
+  different worktree.
