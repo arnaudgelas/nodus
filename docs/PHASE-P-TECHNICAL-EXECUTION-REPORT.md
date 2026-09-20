@@ -240,5 +240,24 @@ compliant with it. One real limitation surfaced building it: this environment ha
 OpenMP toolchain, so the vendored build used `GRAPHBLAS_USE_OPENMP=OFF` — per GraphBLAS's
 own documentation this shifts `GrB_wait`'s thread-safety assumptions onto the caller,
 which matters for any real concurrency work (T-015's Rust-side re-run, v1) and needs
-resolving on real target platforms, not silently carried forward. T-013 onward (`mxm`/
-`vxm`/`mxv` wrappers, D-33'' read-only container publication, CI) is not started.
+resolving on real target platforms, not silently carried forward.
+
+**Update:** T-013 (ops surface — semirings/monoids, `mxm`/`mxv`/`vxm`, ewise, apply/select/
+reduce, transpose, build), T-014 (bulk I/O containers), and T-019'' (the actual D-33''
+read-only publication mechanism — a Rust-owned `CsrArena`, a real test confirming
+`setElement` against a published matrix returns `GxB_OUTPUT_IS_READONLY` via raw FFI, and a
+real publish→unpublish→publish round trip proving the array pointers are reused, not
+copied) are now built and independently verified (`cargo build --workspace`,
+`cargo test --workspace -- --test-threads=1`, `cargo deny check`, all rerun in this
+session). A real double-free (arena dropped after its buffers' ownership had already
+transferred during `unpublish()`) was found and fixed — caught by running with the default
+*parallel* test runner, which independently confirmed a second, real finding: **this
+environment's OpenMP-less GraphBLAS build is not safe to call concurrently from independent
+Rust threads without external synchronization** (`cargo test -p graphblas` without
+`--test-threads=1` fails with `GrB_INVALID_VALUE`/SIGTRAP-class errors) — a materially
+different and stronger claim than T-015-P's finding (which only covered concurrent *reads*
+of an already-published matrix, not general concurrent calls into the library). This is now
+a documented precondition for any real concurrency work, not a nice-to-have.
+
+T-020/T-021 (relation storage) remain blocked on the owner's D-10 (dimension policy)
+answer, unaffected by any of the above.
