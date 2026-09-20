@@ -584,6 +584,20 @@ unsafe impl<T: GraphBlasType> Send for PublishedMatrix<T> {}
 // crate's tests can observe what's behind that curtain. This `Sync` impl is
 // made on that basis, matching the rigor T-015-P's own decision record
 // applied to the D-32'' policy it evaluated.
+//
+// **Update (T-034) -- a real gap found in this list, after the fact, not just
+// theorized:** `PublishedMatrix::dup_to_owned` (`GrB_Matrix_dup`, added by
+// T-034) is *not* covered by this impl's justification. It was originally
+// reasoned to be "the same shape as `extractTuples`/transpose" and therefore
+// implicitly safe -- that reasoning was wrong: `nodus-core`'s own concurrency
+// test found real, reliably-reproducible crashes when a thread's
+// `dup_to_owned` call raced another thread's `mxv`/`vxm`/`extractElement`
+// call against the *same* `PublishedMatrix`. See `dup_to_owned`'s own doc
+// comment for the retraction and the corrected, honest safe-usage
+// requirement (external coordination -- `nodus-core` uses a per-relation
+// `RwLock`). This `unsafe impl Sync` itself is not withdrawn (the ops it
+// *was* tested for, per the audit above, remain genuinely safe to call
+// concurrently), but it must not be read as covering `dup_to_owned` too.
 unsafe impl<T: GraphBlasType> Sync for PublishedMatrix<T> {}
 
 impl<T: GraphBlasType> PublishedMatrix<T> {
@@ -654,6 +668,73 @@ impl<T: GraphBlasType> PublishedMatrix<T> {
             "published matrix must be HYPERSPARSE or SPARSE, got status={status}"
         );
         Ok(())
+    }
+
+    /// `matrix[row, col]`, or `Ok(None)` if no entry is stored there
+    /// (`GrB_NO_VALUE`) -- the read-only-matrix equivalent of
+    /// `Matrix::extract_element`, added for T-034 (`nodus-core`'s
+    /// `relation.rs`/`hyper_relation.rs` reading directly off a published
+    /// matrix instead of an owned one). Covered by the `Sync` impl's audit
+    /// above: this is exactly T-015-P's tested `extractElement` op.
+    pub fn extract_element(&self, row: u64, col: u64) -> Result<Option<T>> {
+        // SAFETY: `self.matrix` is a valid, non-null `GrB_Matrix` whose type
+        // matches `T::grb_type()` (established at publication).
+        let (info, value) = unsafe { T::matrix_extract_element(self.matrix, row, col) };
+        if info == ffi::GrB_Info::GrB_NO_VALUE {
+            return Ok(None);
+        }
+        check(info)?;
+        Ok(Some(value))
+    }
+
+    /// Duplicate this published (read-only) matrix into a fresh,
+    /// independently-owned, **mutable** `Matrix<T>` -- real `GrB_Matrix_dup`,
+    /// O(nnz), not a pointer move. This is *not* [`Self::unpublish`]: it
+    /// leaves `self` (and thus every other owner of the same
+    /// `Arc<PublishedMatrix<T>>`/`Arc<Snapshot>`) completely untouched,
+    /// producing a brand-new, exclusively-owned copy instead of consuming
+    /// the published matrix in place. This is the "clone of the current
+    /// published state" step of the D-33'' write lifecycle
+    /// (`docs/design/03-topology-storage.md` §2: unload -> owned reload ->
+    /// mutate -> republish) -- added for T-034 so a writer can build a
+    /// private working copy to mutate while readers keep sharing the
+    /// still-published original via `Arc`.
+    ///
+    /// **`Sync` audit note (T-034) -- corrected after this method's own hazard was found the
+    /// hard way, not just reasoned about.** The original version of this doc comment argued
+    /// that `GrB_Matrix_dup`, while not literally in T-015-P's tested op list
+    /// (`extractElement`/`mxv`/`vxm`/`mxm`/transpose/row-iteration/`extractTuples`), was "the
+    /// same shape of operation as the already-tested `extractTuples`/transpose" and therefore
+    /// covered by the same `Sync` reasoning. **That argument turned out to be wrong in
+    /// practice, not just unproven.** `nodus-core`'s own concurrency test (a writer thread
+    /// calling this method on a `PublishedMatrix` while reader threads concurrently called
+    /// `mxv`/`vxm`/`extractElement` on that *same* matrix through a shared `Arc<Snapshot>`)
+    /// reproduced real, reliable `SIGTRAP`/`SIGSEGV` crashes -- confirmed by a minimal,
+    /// isolated repro that reads-only-plus-unrelated-writer was solid but reads-plus-
+    /// concurrent-dup-of-the-*same*-matrix crashed consistently. **This method's `Sync`
+    /// coverage claim is retracted:** calling `dup_to_owned` concurrently with any other
+    /// GraphBLAS call on the *same* `PublishedMatrix<T>` is **not** established safe by
+    /// anything in this crate, T-015-P included, and is known (not just suspected) to crash
+    /// this vendored, OpenMP-less GraphBLAS build. Safe usage requires the caller to ensure
+    /// no other thread is concurrently calling a GraphBLAS-backed method on the *same*
+    /// `PublishedMatrix<T>` while `dup_to_owned` runs on it -- `nodus-core`'s
+    /// `PublishedStructuralRelation`/`PublishedHyperRelation` do this via a per-relation
+    /// `RwLock` (see their doc comments); a caller of this crate directly must provide its
+    /// own equivalent coordination. This is documented here, not silently left as a dangling
+    /// unverified claim, precisely because "reasoned to be probably fine" already misled this
+    /// task once.
+    pub fn dup_to_owned(&self, _ctx: &Context) -> Result<Matrix<T>> {
+        let mut handle: ffi::GrB_Matrix = std::ptr::null_mut();
+        // SAFETY: `handle` is a valid out-pointer; `self.matrix` is a
+        // valid, non-null `GrB_Matrix` -- `GrB_Matrix_dup` accepts any
+        // valid matrix as input (read-only or not) and always allocates a
+        // fresh, ordinarily-owned (mutable) matrix as output.
+        let info = unsafe { ffi::GrB_Matrix_dup(&mut handle, self.matrix) };
+        check(info)?;
+        // SAFETY: `handle` is a valid, non-null `GrB_Matrix` of type
+        // `T::grb_type()` (`GrB_Matrix_dup` preserves the source's type),
+        // uniquely owned by this call.
+        Ok(unsafe { Matrix::from_raw(handle) })
     }
 
     /// Reverse D-33''/T-019'': hand the arena's arrays back to a fresh,

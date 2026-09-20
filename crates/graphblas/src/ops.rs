@@ -18,6 +18,7 @@
 
 use graphblas_sys as ffi;
 
+use crate::container::PublishedMatrix;
 use crate::{check, Context, GraphBlasType, Matrix, Result, Scalar, Vector};
 
 /// A raw, always-valid built-in `GrB_Semiring` handle.
@@ -210,6 +211,64 @@ pub fn vxm<TW: GraphBlasType, TAU: GraphBlasType>(
     desc: Option<ffi::GrB_Descriptor>,
 ) -> Result<()> {
     // SAFETY: see `mxm`.
+    let info = unsafe {
+        ffi::GrB_vxm(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            semiring.0,
+            u.as_raw(),
+            a.as_raw(),
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+/// `w<mask> = accum(w, A*u)`, with `A` a **published** (read-only) matrix
+/// (T-034) instead of an owned [`Matrix`]. Otherwise identical to [`mxv`];
+/// see that function's doc comment. Covered by `PublishedMatrix`'s `Sync`
+/// audit (`container.rs`): this is exactly T-015-P's tested `mxv` op, just
+/// with `A` sourced from a published matrix, which is a normal, permitted
+/// GraphBLAS input regardless of how the caller obtained the handle.
+pub fn mxv_published<TW: GraphBlasType, TAU: GraphBlasType>(
+    w: &mut Vector<TW>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    semiring: Semiring,
+    a: &PublishedMatrix<TAU>,
+    u: &Vector<TAU>,
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    // SAFETY: see `mxv` -- `a.as_raw()` is a valid, materialized `GrB_Matrix`
+    // (read-only, but that is irrelevant to `A`'s role as an input operand).
+    let info = unsafe {
+        ffi::GrB_mxv(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            semiring.0,
+            a.as_raw(),
+            u.as_raw(),
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+/// `w'<mask> = accum(w, u'*A)`, with `A` a **published** (read-only) matrix
+/// (T-034) instead of an owned [`Matrix`]. Otherwise identical to [`vxm`];
+/// see [`mxv_published`]'s doc comment for the `Sync` coverage note.
+pub fn vxm_published<TW: GraphBlasType, TAU: GraphBlasType>(
+    w: &mut Vector<TW>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    semiring: Semiring,
+    u: &Vector<TAU>,
+    a: &PublishedMatrix<TAU>,
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    // SAFETY: see `vxm`.
     let info = unsafe {
         ffi::GrB_vxm(
             w.as_raw(),
