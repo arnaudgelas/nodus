@@ -203,6 +203,18 @@ impl Slot {
     pub fn index(self) -> u64 {
         self.0
     }
+
+    /// Reconstructs a `Slot` from a raw index already known to have come from this
+    /// allocator (e.g. a `GrB_Matrix` row/column index read back by a storage layer built
+    /// on top of a [`SlotAllocator`], such as `nodus-core`'s `relation` module, T-021+).
+    ///
+    /// Crate-private and deliberately does not check the index against any particular
+    /// allocator's `slot_count()` -- combine the result with [`SlotAllocator::id`] (which
+    /// *does* validate, by panicking on an index that allocator never produced) or
+    /// [`SlotAllocator::resolve`] before treating it as a live identity.
+    pub(crate) fn from_index(idx: u64) -> Self {
+        Slot(idx)
+    }
 }
 
 /// Returned by [`SlotAllocator::resolve`] when an id's generation does not match its slot's

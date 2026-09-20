@@ -1,4 +1,4 @@
-# v0 scaffold status (T-001, T-002, T-010, T-011, T-012, T-020)
+# v0 scaffold status (T-001, T-002, T-010, T-011, T-012, T-016, T-020, T-021)
 
 **This is a status file for a subset of v0's scaffolding, not a decision record and not an
 edit to `docs/PLAN.md` or `docs/design/*.md`.** Those remain authoritative; this file is
@@ -36,7 +36,7 @@ A 7-crate Cargo workspace under `crates/`, matching
 |---|---|
 | `graphblas-sys` | Real: bindgen'd FFI over vendored SuiteSparse:GraphBLAS 10.5.1. See §3. |
 | `graphblas` | Real: `Context`, `Matrix<T>`/`Vector<T>`/`Scalar<T>` for `bool`/`f64`/`i64`/`i32`; `mxm`/`mxv`/`vxm`, element-wise, `apply`/`select`/`reduce`, `assign`/`extract`/`transpose`, `build`/`extractTuples`/`resize`/`dup`/`clear` (T-013, §6); the D-33'' read-only container publication mechanism (T-019'', §8) and the bulk I/O it doubles as (T-014, §7); a per-thread `GxB_Context` wrapper (`GxbContext`, T-016, §12). Descriptors (T-013) and sparsity control (T-019'') are covered; a lazy/cached transpose (D-08) is not — see §9. |
-| `nodus-core` | Real (as of T-020, §11): generation-tagged ids + slot allocator (D-05). No longer a placeholder. |
+| `nodus-core` | Real (as of T-020/T-021, §11/§13): generation-tagged ids + slot allocator (D-05), and `StructuralRelation`/`IdentifiedRelation` binary-edge storage (D-06) with D-10' doubling capacity. No longer a placeholder. |
 | `nodus-store`, `nodus-algo`, `nodus`, `nodus-py` | Stubs: a `Cargo.toml` + a documented `lib.rs` with one placeholder public function each, so the workspace is real and `cargo build --workspace` succeeds. No actual logic — that's later tasks, out of scope here. |
 
 Workspace `Cargo.toml`: `resolver = "2"`, `edition = "2021"` via `[workspace.package]`,
@@ -832,3 +832,198 @@ warnings as §2/§8 already document — nothing new from this branch's changes.
   synchronization discipline to be meaningful, and wasn't attempted.
 - `GxbContext` is `Send` (by the same "uniquely-owned opaque handle" reasoning as
   `Matrix`/`Vector`/`Scalar`) but not `Sync`, and nothing in this module claims otherwise.
+
+## 13. Relation storage (T-021)
+
+`crates/nodus-core/src/relation.rs`, exposed from `lib.rs` (`pub mod relation;` plus a
+`pub use` of `StructuralRelation`/`IdentifiedRelation`/`RelationError`). Builds on T-020's
+`id.rs` (`VertexId`/`EdgeId`/`SlotAllocator`) and the `graphblas` crate's safe core
+(T-012/T-013) — this task did **not** touch `crates/graphblas`/`crates/graphblas-sys`
+themselves (the scope boundary against T-016's concurrent work in those crates); the one
+new dependency edge is `nodus-core`'s `Cargo.toml` now depending on `graphblas` and
+`graphblas-sys` by workspace path (no new external crates — `cargo deny check` below
+confirms).
+
+### D-10' — doubling capacity, implemented and verified
+
+Per the decision-log's D-10 row (S-02: fixed-hypersparse "disconfirmed at every scale
+tested" — doubling wins), both relation kinds start at `INITIAL_CAPACITY = 16` and grow via
+`graphblas::Matrix::resize` (T-013): whenever an operation would touch a vertex slot index
+`>= capacity`, `grown_capacity()` doubles the capacity (`capacity *= 2` repeatedly) until it
+is a power of two `>=` the new requirement, then calls `resize(new_cap, new_cap)` once.
+**`Matrix::resize` turned out to be sufficient as-is** — no gap to report here: its own
+T-013 test (`matrix_resize_clear_dup`) already established that growing preserves every
+existing in-bounds entry, so no manual re-insertion is needed on growth; confirmed again
+here by `relation::tests::structural_doubles_capacity_past_initial`, which forces a real
+resize (17 vertices, past the 16-slot initial capacity) and checks the pre-existing content
+plus the new edge both survive with `capacity()` landing on the correct power of two.
+
+### D-06 — both kinds implemented, since S-05 found no clean winner
+
+- **`StructuralRelation`**: `A_R : BOOL`. `add_edge` collapses a repeated `(s,t)` to a
+  no-op (returns `false`); `has_edge`/`degree_out`/`degree_in`/`neighbours_out`/
+  `neighbours_in` all read directly off `A_R`.
+- **`IdentifiedRelation`**: `A_R : UINT64` caching a *representative* `EdgeId` per `(s,t)`,
+  plus two side tables (`by_st: HashMap<u64, HashMap<u64, Vec<EdgeId>>>` and `by_ts`, the
+  reverse) holding every parallel edge. `add_edge` mints a fresh `EdgeId` from a caller-
+  supplied `&mut EdgeSlotAllocator` (kept external rather than owned per-relation, since
+  D-12 says binary edges and hyperedges share **one** id space — a per-relation allocator
+  would violate that the moment `HyperRelation` (T-023) exists) and always returns a new
+  edge, never collapsing (D-06: `Identified` supports multi-edges).
+- Both kinds implement `on_vertex_deleted(slot)` (task item #5): eagerly drops every
+  matrix entry and side-table entry touching the freed slot, in both directions. Not
+  `Database::check()` (T-082, someone else's job) — a direct, eager cascade, tested by
+  `structural_vertex_delete_cascade_clears_row_and_col` and
+  `identified_vertex_delete_cascade`.
+
+### Neighbours: `vxm`/`mxv` in both directions, no transpose call at all
+
+`StructuralRelation::neighbours_out`/`neighbours_in` build a one-hot `Vector<bool>` for `v`
+and read row `v` via `vxm(w, .., LOR_LAND_BOOL, u, A, ..)` (`w' = u' * A`) or column `v` via
+`mxv(w, .., LOR_LAND_BOOL, A, u, ..)` (`w = A * u`) — both directions are native GraphBLAS
+operations, sparse in the result size, with **no `ops::transpose` call and no cached
+transpose** at all (simpler than what the task anticipated needing: the reverse direction
+falls straight out of `mxv` vs. `vxm` on the same untransposed `A`, so there was nothing to
+build here that D-08/T-024's lazy/cached transpose would need to subsume later — flagging
+this as a finding since the task description expected `ops::transpose` or a reverse `mxv`/
+`vxm` "one of the two", not that the reverse direction would need neither a transpose nor
+caching to be correct and reasonably efficient).
+
+`IdentifiedRelation`'s neighbours/degree read the side tables directly (`by_st`/`by_ts`),
+never touching the matrix — cheaper than a matrix round trip and consistent with D-06's
+rule that `A_R` is for structural/positional semiring traversal, not this kind's primary
+lookup path.
+
+### Real API surprises / findings (T-022/T-023/T-024 should know these)
+
+1. **No `GrB_Matrix_removeElement` binding exists anywhere in this branch.**
+   `crates/graphblas-sys`'s bindgen allow-list does not include it, and per T-021's scope
+   boundary that crate was off-limits to widen (T-016 is working there concurrently in a
+   different worktree). Both relation kinds therefore implement single-edge removal and
+   the vertex-delete cascade via `extractTuples` → `clear` → re-`set_element` every
+   surviving entry — **correct, but O(nnz) per removal, not O(1)/O(log nnz)**. This is a
+   real, load-bearing finding, not a style choice: any workload that removes edges
+   one-at-a-time from a large, mostly-intact relation will pay for a full matrix rebuild
+   each time. **T-022/T-023/T-024 should not assume removal is cheap** until either (a) a
+   real `GrB_Matrix_removeElement`/`GxB_Matrix_removeElement` binding is added to
+   `graphblas-sys` (straightforward — the C function exists in GraphBLAS 10.5.1; it just
+   isn't allowlisted yet), or (b) removal is redesigned around batching/lazy tombstones.
+   Not fixed here because fixing it means editing `crates/graphblas-sys`, which this task
+   was explicitly told not to touch.
+2. **D-06's "tag bit 63" collides with D-05's generation encoding.** `02-data-model.md` §3
+   says a multi-edge is flagged via "tag bit 63" in the `Identified` matrix's stored
+   `UINT64`. But D-05 already spends all of bit 63 as the top bit of `EdgeId`'s 24-bit
+   generation field (`gen:u24 << 40`, occupying bits 40–63 inclusive) — so a real `EdgeId`
+   whose generation is `>= 2^23` would have bit 63 set *as part of its own identity*, not
+   as a multi-edge flag, and literally reserving that bit would silently corrupt/truncate
+   such ids. This implementation sidesteps the collision rather than triggering it: the
+   matrix cell stores a plain, un-tagged `EdgeId::to_raw()` (the most-recently-added
+   parallel edge, i.e. `by_st`'s list's last element), and multiplicity is tracked purely
+   in the side tables' list length — functionally equivalent for every read path this task
+   implements (the matrix is only ever consulted for "does an edge exist, and give me one
+   `EdgeId` for it"), but this is worth a decision-log look before T-023/T-024 build
+   anything that assumes the literal bit-63 scheme as written. Not corrected in the design
+   docs myself, per this task's instructions — flagging it here and in this report instead.
+3. **`GraphBlasType` (the `graphblas` crate's trait bridging Rust types to GraphBLAS's
+   monomorphized C API) has no `u64`/`UINT64` implementation**, and `crates/graphblas` was
+   off-limits to widen. Worked around via a local newtype, `EdgeIdRaw(u64)`, with a
+   from-scratch `GraphBlasType` impl living entirely in `relation.rs` (Rust's orphan rule
+   permits a foreign trait for a local type) calling `graphblas_sys`'s already-bound
+   `GrB_Matrix_*_UINT64`/`GrB_Vector_*_UINT64` functions directly. **One real gap inside
+   that workaround**: `GrB_SECOND_UINT64` (or any `UINT64` dup/binary-op constant) is not
+   in `graphblas-sys`'s allow-list either, so `EdgeIdRaw::dup_op()` cannot return a valid
+   handle — `IdentifiedRelation` avoids ever calling `Matrix::<EdgeIdRaw>::build` (which is
+   the only place `dup_op()` is used) specifically to keep this sound; `matrix_build`/
+   `vector_build` on `EdgeIdRaw` are `unreachable!()` with a comment explaining why. If a
+   future task adds bulk-build support for `Identified` relations, it will need
+   `GrB_SECOND_UINT64` (or equivalent) allowlisted in `graphblas-sys` first.
+4. **`SlotAllocator` needed one small crate-visible addition**: `Slot::from_index(u64) ->
+   Slot` (`pub(crate)`, in `id.rs`), to reconstruct a `Slot` from a raw matrix row/column
+   index read back out of GraphBLAS (`extract_tuples`/`vxm`/`mxv` results). T-020 didn't
+   anticipate this need since it had no storage layer yet to round-trip through; this is
+   exactly the kind of "T-021's storage layer should not assume..." extension point T-020's
+   own write-up flagged as likely.
+
+### Oracle differential tests (50 seeds, independent reference model)
+
+`relation::tests::oracle_structural_matches_reference_hashmap_across_50_seeds` and
+`..._identified_...` each run 50 fixed seeds (a local `Lcg`, matching `id.rs`'s style — no
+external randomness crate) x 120 random add/remove/query operations over a 10-vertex pool,
+checked against an independent `HashMap<(VertexId, VertexId), _>` reference built by the
+test itself (not sharing any code with `relation.rs`'s internal `by_st`/`by_ts`/matrix
+representation) — `()` values for `Structural` (existence only), `Vec<EdgeId>` for
+`Identified` (multi-edge aware). Every mutating op's return value is checked against the
+reference's own bookkeeping *at the time of the op*, and after all 120 ops each seed does a
+full `O(n²)` cross-check of every vertex pair's `has_edge`/`edges_between` plus every
+vertex's `neighbours_out`/`degree_out` against the reference. All 100 seeds (50 + 50) pass.
+
+### Verification actually run
+
+```
+$ git submodule update --init --depth 1 vendor/GraphBLAS
+Submodule path 'vendor/GraphBLAS': checked out 'afbe9aaefe5df7632ca82b478d65d0f6c1e14db0'
+```
+(Same starting-state gap T-020's own write-up hit in its worktree — unrelated to this
+task's code.)
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.49s
+```
+
+```
+$ cargo test --workspace -- --test-threads=1
+...
+test result: ok. 28 passed; 0 failed; ...   (graphblas)
+test result: ok. 1 passed; 0 failed; ...    (graphblas integration)
+test result: ok. 1 passed; 0 failed; ...    (graphblas-sys bindings)
+test result: ok. 21 passed; 0 failed; ...   (nodus-core: 13 id + 8 relation, incl. both
+                                              50-seed oracle tests)
+test result: ok. 0 passed; ...              (nodus, nodus-algo, nodus-py, nodus-store —
+                                              still placeholders)
+```
+
+```
+$ cargo clippy -p nodus-core --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s)
+```
+No warnings from `nodus-core` itself (one initial `clippy::unusual_byte_groupings` finding
+in a test's LCG seed literal was fixed during this task; the crate is otherwise clean,
+same lint set as §11 — `missing_docs`/`clippy::undocumented_unsafe_blocks` both satisfied,
+every `unsafe` block in `relation.rs`'s `EdgeIdRaw` impl carries a `// SAFETY:` comment).
+`graphblas`/`graphblas-sys` still show their own pre-existing warnings (unrelated,
+unchanged by this task — not touched).
+
+```
+$ cargo deny check
+...
+advisories ok, bans ok, licenses ok, sources ok
+```
+Same pre-existing informational warnings as §§2/11 (license-allowance entries not yet
+encountered, `shlex` at two versions). No new external dependencies — `nodus-core` now
+depends on `graphblas`/`graphblas-sys` by workspace path only.
+
+### What T-022/T-023/T-024 need from this
+
+- **`StructuralRelation`/`IdentifiedRelation` are independent types**, not variants of one
+  enum — D-06 keeping both kinds means call sites (the catalog, T-022+) need to know which
+  kind a given edge type is and hold the matching type; there is no unifying `Relation`
+  trait/enum built here (not asked for, and premature without knowing what T-023/T-024's
+  actual call sites need from one).
+- **Edge/vertex-delete cascades here are relation-local.** Nothing in this task wires
+  "delete this vertex" to *every* relation in a database — that orchestration (iterate all
+  relations/incidences, per docs/design/02-data-model.md §4's per-type cascade policy) is
+  T-022/T-023 territory; this task only guarantees a *single* relation never keeps stale
+  entries once told about a freed slot via `on_vertex_deleted`.
+- **Removal is O(nnz)** (finding #1 above) — budget for this, or prioritize the
+  `graphblas-sys` allow-list widening, before building anything performance-sensitive on
+  top of edge removal.
+- **The literal "tag bit 63" scheme in `02-data-model.md` §3 was not implementable as
+  written** (finding #2) — what's built matches D-06's *behavior* (multi-edge support via
+  side tables) but not that one implementation detail sentence. Worth a decision-log note
+  next time D-06 is revisited; not changed here.
+- **`EdgeSlotAllocator` is passed into `IdentifiedRelation::add_edge` by the caller, not
+  owned by the relation** — deliberate, to keep D-12's "one id space" real once
+  `HyperRelation` (T-023) also mints `EdgeId`s. Whatever owns the catalog/database should
+  own the one shared `EdgeSlotAllocator` and hand out `&mut` to it, not give each relation
+  its own.
