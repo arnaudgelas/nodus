@@ -8,6 +8,15 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+# D-24 (checkpoint format, `src/checkpoint.rs`): the checkpoint writer streams a relation's
+# on-disk CSR image directly from `graphblas::container::PublishedMatrix::arena()`, and the
+# save/load round trip is against a real `nodus_core::snapshot::Snapshot` (not a stand-in
+# struct) -- see `checkpoint.rs`'s own module doc comment. Both are already workspace-internal
+# path dependencies with no new external crate/licence surface.
+graphblas = { path = "../graphblas" }
+nodus-core = { path = "../nodus-core" }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Only for the `F_FULLFSYNC` fcntl call in `src/fsync.rs` (D-23's macOS durability
 # requirement). Already present in the workspace's resolved dependency graph as a

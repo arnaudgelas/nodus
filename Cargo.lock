@@ -182,7 +182,9 @@ version = "0.0.0"
 name = "nodus-store"
 version = "0.0.0"
 dependencies = [
+ "graphblas",
  "libc",
+ "nodus-core",
 ]
 
 [[package]]

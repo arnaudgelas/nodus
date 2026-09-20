@@ -132,26 +132,43 @@ impl RecoveryPlan {
     /// checkpoint; the log is the entire history" — after checking the log's total
     /// on-disk size against `memory_limit`.
     ///
-    /// # Extension point: `from_checkpoint`
-    ///
-    /// Once D-24 (the real checkpoint format) and a checkpoint loader exist, the intended
-    /// extension here is a sibling constructor along the lines of:
-    ///
-    /// ```text
-    /// pub fn from_checkpoint(
-    ///     checkpoint: LoadedCheckpoint,
-    ///     log: &Log,
-    ///     memory_limit: MemoryLimit,
-    /// ) -> Result<RecoveryPlan, RecoveryPlanError>
-    /// ```
-    ///
-    /// which would replay only the log records committed *after* the checkpoint's
-    /// watermark (rather than the whole log), applying them on top of the checkpoint's
-    /// loaded state instead of empty state. That watermarking scheme depends on details
-    /// D-24 hasn't settled yet (how a checkpoint records "log position as of this
-    /// checkpoint"), so it is intentionally not stubbed out further here — this doc
-    /// comment is the extension point, not a partial implementation of it.
+    /// See [`Self::from_checkpoint`] for the D-24-backed alternative, now that a real
+    /// checkpoint loader exists.
     pub fn from_empty(log: &Log, memory_limit: MemoryLimit) -> Result<Self, RecoveryPlanError> {
+        Self::plan_from(log, memory_limit, 0)
+    }
+
+    /// Builds a recovery plan starting from a **real checkpoint's watermark** (D-24,
+    /// `crate::checkpoint`), rather than from empty state: only the log's committed `Data`
+    /// records whose `txn_id` is *greater than* `watermark_txn_id` are included, since
+    /// everything at or below that watermark is already reflected in the checkpoint's own
+    /// loaded state (per `crate::checkpoint::LoadedCheckpoint::watermark_txn_id`'s doc
+    /// comment) — replaying it again on top would be redundant at best (and wrong for a
+    /// non-idempotent apply).
+    ///
+    /// This is exactly the extension point the previous version of this doc comment
+    /// sketched, now that D-24 has settled how a checkpoint records "log position as of
+    /// this checkpoint" (a plain `txn_id` watermark in `MANIFEST` — see
+    /// `crate::checkpoint`'s own module doc comment). This function does not itself load a
+    /// checkpoint or apply anything on top of it — it only produces the filtered *plan*;
+    /// the caller is responsible for actually restoring the checkpoint's state (e.g. via
+    /// `crate::checkpoint::CheckpointStore::load`) before running this plan through
+    /// [`Recovery::run`], exactly the same separation `from_empty`/[`Recovery::run`] already
+    /// have (a `RecoveryPlan` is just an ordered record list; applying it to real state is
+    /// the caller's `apply` callback's job).
+    pub fn from_checkpoint(
+        watermark_txn_id: u64,
+        log: &Log,
+        memory_limit: MemoryLimit,
+    ) -> Result<Self, RecoveryPlanError> {
+        Self::plan_from(log, memory_limit, watermark_txn_id)
+    }
+
+    fn plan_from(
+        log: &Log,
+        memory_limit: MemoryLimit,
+        watermark_txn_id: u64,
+    ) -> Result<Self, RecoveryPlanError> {
         let total_bytes = total_log_bytes(log.dir())?;
         if total_bytes > memory_limit.0 {
             return Err(RecoveryPlanError::LogTooLarge {
@@ -168,10 +185,14 @@ impl RecoveryPlan {
 
         // `replay` already filters to committed-transaction records only, but recovery's
         // contract is specifically "Data records to apply" — Begin/Commit are framing,
-        // not operations, and nothing in this module ever needs to see them again.
+        // not operations, and nothing in this module ever needs to see them again. The
+        // `txn_id > watermark_txn_id` filter is a no-op for `from_empty` (watermark 0, and
+        // `txn_id` is a caller-assigned, always-nonnegative, D-23-enforced-nonzero-in-
+        // practice counter — nothing legitimately sits at or below 0 that this would drop
+        // beyond what `from_empty` already included before this method existed).
         let records: Vec<Record> = records
             .into_iter()
-            .filter(|r| r.kind == RecordKind::Data)
+            .filter(|r| r.kind == RecordKind::Data && r.txn_id > watermark_txn_id)
             .collect();
 
         Ok(RecoveryPlan {
@@ -531,6 +552,43 @@ mod tests {
             }
             other => panic!("expected ReadOnlyReport, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn plan_from_checkpoint_only_includes_records_committed_after_the_watermark() {
+        let dir = temp_dir();
+        seeded_log(&dir); // txn 1: a,b ; txn 2: c ; txn 3: d,e
+        let log = Log::open(&dir, LogConfig::default()).unwrap();
+
+        // Watermark at txn 1: everything in txn 1 is "already in the checkpoint"; only txn
+        // 2 and 3's records should remain.
+        let plan = RecoveryPlan::from_checkpoint(1, &log, MemoryLimit::default()).unwrap();
+        let bodies: Vec<&[u8]> = plan.records().iter().map(|r| r.body.as_slice()).collect();
+        assert_eq!(bodies, vec![b"c".as_slice(), b"d".as_slice(), b"e".as_slice()]);
+        assert!(plan.records().iter().all(|r| r.txn_id > 1));
+    }
+
+    #[test]
+    fn plan_from_checkpoint_at_the_latest_committed_txn_replays_nothing() {
+        let dir = temp_dir();
+        seeded_log(&dir);
+        let log = Log::open(&dir, LogConfig::default()).unwrap();
+
+        let plan = RecoveryPlan::from_checkpoint(3, &log, MemoryLimit::default()).unwrap();
+        assert!(plan.records().is_empty());
+    }
+
+    #[test]
+    fn plan_from_checkpoint_watermark_zero_matches_from_empty() {
+        let dir = temp_dir();
+        seeded_log(&dir);
+        let log = Log::open(&dir, LogConfig::default()).unwrap();
+
+        let from_checkpoint = RecoveryPlan::from_checkpoint(0, &log, MemoryLimit::default()).unwrap();
+        let from_empty = RecoveryPlan::from_empty(&log, MemoryLimit::default()).unwrap();
+        let a: Vec<&[u8]> = from_checkpoint.records().iter().map(|r| r.body.as_slice()).collect();
+        let b: Vec<&[u8]> = from_empty.records().iter().map(|r| r.body.as_slice()).collect();
+        assert_eq!(a, b);
     }
 
     #[test]

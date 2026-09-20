@@ -19,10 +19,16 @@
 //! - [`log`]: [`log::Log`] (append, with rollover) and [`log::replay`] (torn-tail-safe,
 //!   transaction-aware replay) tying the above together.
 //! - [`recovery`]: D-26 recovery/replay — [`recovery::RecoveryPlan`] (the ordered
-//!   committed-transaction records to replay, from empty state pending a real checkpoint
-//!   loader) and [`recovery::Recovery`] (apply-time retry-then-`NeedsReopen` policy, a
-//!   pre-replay memory check, and a read-only recovery mode).
+//!   committed-transaction records to replay, either from empty state or, now that D-24
+//!   exists, [`recovery::RecoveryPlan::from_checkpoint`]) and [`recovery::Recovery`]
+//!   (apply-time retry-then-`NeedsReopen` policy, a pre-replay memory check, and a read-only
+//!   recovery mode).
+//! - [`checkpoint`]: D-24 — the v0 checkpoint format (`docs/design/05-persistence.md` §1):
+//!   [`checkpoint::CheckpointStore`] saves a full, point-in-time
+//!   [`nodus_core::snapshot::Snapshot`] to disk (`MANIFEST` by atomic rename, versioned
+//!   files, orphan GC on open) and loads it back.
 
+pub mod checkpoint;
 pub mod crc32c;
 pub mod fsync;
 pub mod log;
@@ -30,6 +36,7 @@ pub mod record;
 pub mod recovery;
 pub mod segment;
 
+pub use checkpoint::{CheckpointError, CheckpointStore, LoadedCheckpoint, FORMAT_VERSION};
 pub use log::{Log, LogConfig, ReplayResult, TornSegment};
 pub use record::{Record, RecordKind};
 pub use recovery::{
