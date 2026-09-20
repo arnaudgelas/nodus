@@ -1647,3 +1647,111 @@ within the crate).
   per (label, property) pair the catalog declares; that's cheap, but the catalog should not
   assume `Column`s are free to create in the millions without at least checking this
   assumption holds at that scale — not measured here.
+
+## 17. Append-only log (D-23) — v1 durability primitive, `nodus-store`
+
+`crates/nodus-store/src/{crc32c,record,segment,fsync,log}.rs`, exposed from `lib.rs`. First
+real content in `nodus-store` (a placeholder crate since T-001), matching
+`docs/design/05-persistence.md` §3 (D-23). Built now, ahead of v0's own checkpoint format
+(§2 of the same design doc, not built yet), because the log is self-contained and doesn't
+depend on the checkpoint format landing first.
+
+D-23 (an append-only WAL) and that fold mechanism are unrelated techniques for unrelated problems
+(durability vs. read/write concurrency); nothing in this crate touches a matrix, a threshold-
+triggered synchronize, or a pending/base split of any kind — confirmed by grep, not just
+assertion.
+
+**Record format** (`record.rs`), on disk:
+
+```
+byte offset   size              field
+0             4                 total_len (u32, little-endian)
+4             4                 crc32c    (u32, little-endian)
+8             1                 kind      (u8: Begin/Commit/Data)
+9             total_len - 5     payload   (kind-specific)
+```
+
+`total_len` covers everything after the length field itself; a reader needs exactly two
+reads per record (4 bytes for the length, then `total_len` more). CRC32C covers `kind ++
+payload`, so both a corrupted length prefix and a corrupted body are caught as a torn
+record, never a panic or an out-of-bounds read. `Begin`/`Commit` carry a `txn_id: u64`;
+`Data` carries `txn_id` plus an opaque caller-defined payload — this crate never interprets
+operation content, per D-23's "columns and matrices remain checkpoint-only" framing.
+
+**CRC32C: implemented from scratch, not a new dependency.** At the time of writing, no
+CRC32C crate was present in `deny.toml`'s D-01 allow-list. CRC32C (Castagnoli, reflected,
+`0xFFFF_FFFF` init/final-xor) is small and fully specified, so implementing it directly
+(with a self-test against the published test vector) avoided a fresh licence/supply-chain
+review for a ~1-CRC-per-small-record workload where SIMD throughput doesn't matter.
+Tradeoff stated explicitly in the module doc comment.
+
+**`F_FULLFSYNC` on macOS** (`fsync.rs`): plain `fsync(2)` on Apple platforms only pushes
+data to the OS page cache / drive write queue, not to stable storage — `F_FULLFSYNC` (an
+`fcntl`, not a separate syscall) is required for the actual durability guarantee D-23 asks
+for. Implemented via a `libc` dependency scoped to `cfg(target_os = "macos")` — `libc` was
+already a transitive dependency of `graphblas-sys`, so this adds no new licence question
+against the D-01 allow-list. Linux gets the design doc's own "plain `fsync` is sufficient
+there" via `std::fs::File::sync_all`.
+
+**Segments** (`segment.rs`): sequential zero-padded filenames (`0000000001.log`, ...; width
+and extension are a documented judgment call — the design doc only sketches the naming
+scheme). `scan_bytes`/`scan_one` read a segment and stop at the first torn record (bad CRC
+or truncated), returning every valid record before that point rather than erroring out or
+returning corrupted data past it.
+
+**`Log`** (`log.rs`): ties segments together — append with rollover at a configured size
+threshold, and `replay()`, which additionally truncates away a *dangling* `Begin` with no
+matching `Commit` even when every individual record's bytes are well-formed (a
+transaction-level torn tail, distinct from a byte-level torn record) — this is the
+mechanism that makes replay safe after a crash mid-transaction, per D-23's own framing.
+
+### Tests actually run
+
+```
+$ cargo test -p nodus-store -- --test-threads=1
+running 21 tests
+test crc32c::tests::empty_input ... ok
+test crc32c::tests::known_test_vector ... ok
+test crc32c::tests::single_bit_flip_changes_checksum ... ok
+test crc32c::tests::two_slice_matches_concatenated ... ok
+test fsync::tests::durable_flush_succeeds_on_a_real_file ... ok
+test log::tests::append_and_replay_round_trip ... ok
+test log::tests::property_many_records_across_segments_replay_in_order ... ok
+test log::tests::reopen_resumes_last_segment ... ok
+test log::tests::replay_on_truncated_file_returns_only_the_valid_prefix ... ok
+test log::tests::replay_stops_at_torn_record_and_still_returns_prior_valid_transactions ... ok
+test log::tests::replay_truncates_dangling_begin_with_no_commit ... ok
+test log::tests::rollover_creates_new_segment_at_threshold ... ok
+test record::tests::detects_checksum_mismatch ... ok
+test record::tests::detects_truncated_body ... ok
+test record::tests::detects_truncated_length_prefix ... ok
+test record::tests::detects_unknown_kind ... ok
+test record::tests::round_trips_begin_commit_data ... ok
+test segment::tests::list_segments_on_missing_dir_is_empty ... ok
+test segment::tests::list_segments_sorted_and_filtered ... ok
+test segment::tests::scan_bytes_stops_at_truncated_tail ... ok
+test segment::tests::segment_naming_round_trips ... ok
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.07s
+```
+
+`cargo build --workspace`: clean. `cargo clippy -p nodus-store --all-targets`: clean, no
+warnings. `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok`, only the
+same pre-existing informational notices as prior sections; the scoped `libc` dependency
+introduced no new finding.
+
+### What's still needed before D-26 (recovery/replay) or v0's own checkpoint format land
+
+- This crate has no integration with `nodus-core` at all yet — `Log`'s `Data` payload is an
+  opaque `Vec<u8>`; whoever builds D-26 (recovery) needs to define the actual operation
+  encoding (e.g. serialized `Relation`/`HyperRelation`/`Column` mutations) that gets written
+  into it.
+- Group commit (batching multiple transactions' fsync into one call) is not implemented —
+  every `Commit` currently triggers its own durable flush. D-23 mentions "fsync per commit
+  or group commit" as alternatives; this crate took the simpler per-commit path first.
+- The log-bound backpressure policy from D-23 ("log ≤ 10% of checkpoint size... forces a
+  checkpoint and the writer blocks") is not implemented — there is no checkpoint size to
+  compare against yet, since v0's own checkpoint format isn't built. `Log` currently rolls
+  over on absolute segment size only, with no relationship to checkpoint size.
+- Crash injection at every fsync/rename (a WS5 verification item in the original plan) was
+  not attempted here — the torn-write tests simulate the *result* of a crash (a truncated or
+  corrupted file) rather than injecting a crash during a real write.

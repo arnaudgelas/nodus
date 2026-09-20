@@ -7,3 +7,10 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Only for the `F_FULLFSYNC` fcntl call in `src/fsync.rs` (D-23's macOS durability
+# requirement). Already present in the workspace's resolved dependency graph as a
+# transitive dependency (see `crates/nodus-store/src/fsync.rs` module docs), and its
+# licence (MIT/Apache-2.0) is on the `deny.toml` D-01 allow-list.
+libc = "0.2"
