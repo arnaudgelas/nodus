@@ -9,7 +9,6 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 | Id | Decision | Status | Doc |
 |---|---|---|---|
 | D-01 | Dependency licences: Apache-2.0/MIT/BSD/Zlib/ISC/MPL-2.0/OpenLDAP/Unlicense; `cargo-deny` gate | Decided | 07 |
-| D-02 | nodus licence deferred (Q-01), all options kept open; DCO | Decided; Q-01 due before P-005 | 07 |
 | D-03 | Dynamic OpenMP runtime in library builds, bundled in wheels; static only in CLI; never two runtimes | Decided | 07 |
 | D-04 | GraphBLAS 10.5.1 vendored submodule, CMake from `build.rs`, JIT off, COMPACT off, OpenMP required | Decided | 07 |
 
@@ -88,7 +87,7 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 
 | Id | Question | Due / assumed |
 |---|---|---|
-| Q-01 | Licence | **Before P-005** |
+| Q-01 | Licence | **Decided 2026-09-20: Apache-2.0 + CLA (D-02')** |
 | Q-02 | Workload (batched vs OLTP) | Answered by P-005 |
 | Q-04 | Membership ordinals/weights | Assumed optional `UINT32` |
 | Q-05 | Declared vs inferred schema | Assumed inferred + widening + optional declaration |

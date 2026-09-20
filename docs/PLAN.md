@@ -107,7 +107,7 @@ If P fails criterion 1, the project stops at a published prototype. Cost bounded
 
 ## I.1 Decisions (deltas from v4; unchanged items by id)
 
-Unchanged: D-01, D-02, D-03, D-04 (licensing/build); D-05 (generation ids;
+Unchanged: D-01, D-03, D-04 (licensing/build); D-05 (generation ids;
 immediate slot reuse in v0); D-06 (relation kinds — **as decided by S-05 in P**); D-08
 (transposes — as decided by S-03); D-09; D-10 (dimension — as decided by S-02; default
 fixed 2³¹−1 hypersparse); D-11, D-12; D-18; D-19–D-22; D-24 (checkpoint format, dirty
@@ -147,7 +147,7 @@ multiplier on focused weeks).
 ---
 
 ## Q. Open decisions (owner)
-- **Q-01** Licence — **due before P-005**.
+- **Q-01** Licence — **decided 2026-09-20: Apache-2.0 + CLA. See D-02'.**
 - **Q-02** Workload — answered by P-005.
 - **Q-04** Membership ordinals; **Q-05** schema; **Q-06** v2 language; **Q-07** platforms — unchanged assumptions.
 - **Q-08** Audience — Python first (answer from the previous discussion: Node second via napi-rs if pull; WASM only as a different, pure-Rust project).

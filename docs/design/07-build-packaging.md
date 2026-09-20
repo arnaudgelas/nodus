@@ -1,14 +1,15 @@
 # 07 — Build and packaging
 
-## 1. Licence gates (D-01, D-02, Q-01)
+## 1. Licence gates (D-01, D-02', Q-01 — decided 2026-09-20)
 
 - Dependencies limited to Apache-2.0 / MIT / BSD / Zlib / ISC / MPL-2.0 / OpenLDAP /
   Unlicense; enforced by `cargo-deny` + `cargo-about` in CI (T-002). A CC BY-NC crate on
   a test branch must fail CI — that is the acceptance test, because the published Rust
   GraphBLAS bindings *are* CC BY-NC, which is why nodus owns `graphblas-sys`.
-- nodus's own licence (Q-01) is **due before Phase P reaches external users** (P-005),
-  since those users receive code. Until decided, every choice keeps proprietary,
-  Apache-2.0 and dual-open all possible. DCO before external contributions.
+- A second, independent commercial lever that costs nothing now: the `nodus` trademark
+  is held by the maintaining organisation, separately from the Apache-2.0 code licence —
+  it controls who may brand a hosted or enterprise offering "official," regardless of
+  what the code licence permits anyone to do with the code itself.
 
 ## 2. Vendored GraphBLAS (D-04)
 
