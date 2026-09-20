@@ -69,6 +69,12 @@ pub struct GB_BinaryOp_opaque {
 pub type GrB_BinaryOp = *mut GB_BinaryOp_opaque;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct GB_IndexUnaryOp_opaque {
+    _unused: [u8; 0],
+}
+pub type GrB_IndexUnaryOp = *mut GB_IndexUnaryOp_opaque;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct GB_Monoid_opaque {
     _unused: [u8; 0],
 }
@@ -109,6 +115,56 @@ pub struct GB_Context_opaque {
     _unused: [u8; 0],
 }
 pub type GxB_Context = *mut GB_Context_opaque;
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum GrB_Desc_Field {
+    GrB_OUTP = 0,
+    GrB_MASK = 1,
+    GrB_INP0 = 2,
+    GrB_INP1 = 3,
+    GxB_AxB_METHOD = 7090,
+    GxB_SORT = 7091,
+    GxB_COMPRESSION = 7092,
+    GxB_IMPORT = 7093,
+    GxB_ROWINDEX_LIST = 7094,
+    GxB_COLINDEX_LIST = 7095,
+    GxB_VALUE_LIST = 7096,
+}
+impl GrB_Desc_Value {
+    pub const GxB_DEFAULT: GrB_Desc_Value = GrB_Desc_Value::GrB_DEFAULT;
+}
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum GrB_Desc_Value {
+    GrB_DEFAULT = 0,
+    GrB_REPLACE = 1,
+    GrB_COMP = 2,
+    GrB_STRUCTURE = 4,
+    GrB_COMP_STRUCTURE = 6,
+    GrB_TRAN = 3,
+    GxB_AxB_GUSTAVSON = 7081,
+    GxB_AxB_DOT = 7083,
+    GxB_AxB_HASH = 7084,
+    GxB_AxB_SAXPY = 7085,
+    GxB_SECURE_IMPORT = 7080,
+    GxB_USE_INDICES = 7060,
+    GxB_IS_STRIDE = 7061,
+}
+unsafe extern "C" {
+    pub static mut GrB_DESC_T1: GrB_Descriptor;
+}
+unsafe extern "C" {
+    pub static mut GrB_DESC_T0: GrB_Descriptor;
+}
+unsafe extern "C" {
+    pub static mut GrB_DESC_T0T1: GrB_Descriptor;
+}
+unsafe extern "C" {
+    pub static mut GrB_DESC_R: GrB_Descriptor;
+}
+unsafe extern "C" {
+    pub static mut GrB_DESC_RT0: GrB_Descriptor;
+}
 unsafe extern "C" {
     pub static mut GrB_BOOL: GrB_Type;
 }
@@ -142,11 +198,257 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub static mut GrB_FP64: GrB_Type;
 }
+unsafe extern "C" {
+    pub static mut GrB_IDENTITY_BOOL: GrB_UnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_IDENTITY_INT64: GrB_UnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_AINV_INT64: GrB_UnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_IDENTITY_FP64: GrB_UnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_AINV_FP64: GrB_UnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_LNOT: GrB_UnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_FIRST_BOOL: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_SECOND_BOOL: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_ONEB_BOOL: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_SECOND_INT32: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_SECOND_INT64: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_SECOND_FP64: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_PLUS_INT64: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_TIMES_INT64: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_PLUS_FP64: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_TIMES_FP64: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_MIN_INT64: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_MAX_INT64: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_MIN_FP64: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_MAX_FP64: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_LOR: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_LAND: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_LXOR: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_EQ_BOOL: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_ROWINDEX_INT64: GrB_IndexUnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_OFFDIAG: GrB_IndexUnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_ROWLE: GrB_IndexUnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_VALUENE_BOOL: GrB_IndexUnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_VALUENE_FP64: GrB_IndexUnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_VALUENE_INT64: GrB_IndexUnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_VALUEGT_FP64: GrB_IndexUnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_VALUEGT_INT64: GrB_IndexUnaryOp;
+}
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum GxB_Option_Field {
+    GrB_OUTP_FIELD = 0,
+    GrB_MASK_FIELD = 1,
+    GrB_INP0_FIELD = 2,
+    GrB_INP1_FIELD = 3,
+    GrB_NAME = 10,
+    GrB_LIBRARY_VER_MAJOR = 11,
+    GrB_LIBRARY_VER_MINOR = 12,
+    GrB_LIBRARY_VER_PATCH = 13,
+    GrB_API_VER_MAJOR = 14,
+    GrB_API_VER_MINOR = 15,
+    GrB_API_VER_PATCH = 16,
+    GrB_BLOCKING_MODE = 17,
+    GrB_STORAGE_ORIENTATION_HINT = 100,
+    GrB_EL_TYPE_CODE = 102,
+    GrB_EL_TYPE_STRING = 106,
+    GrB_INP0_TYPE_CODE = 103,
+    GrB_INP1_TYPE_CODE = 104,
+    GrB_OUTP_TYPE_CODE = 105,
+    GrB_INP0_TYPE_STRING = 107,
+    GrB_INP1_TYPE_STRING = 108,
+    GrB_OUTP_TYPE_STRING = 109,
+    GrB_SIZE = 110,
+    GxB_JIT_C_NAME = 7041,
+    GxB_JIT_C_DEFINITION = 7042,
+    GxB_MONOID_IDENTITY = 7043,
+    GxB_MONOID_TERMINAL = 7044,
+    GxB_MONOID_OPERATOR = 7045,
+    GxB_SEMIRING_MONOID = 7046,
+    GxB_SEMIRING_MULTIPLY = 7047,
+    GxB_THETA_TYPE_CODE = 7050,
+    GxB_THETA_TYPE_STRING = 7051,
+    GxB_THETA = 7052,
+    GxB_ROWINDEX_INTEGER_HINT = 7053,
+    GxB_COLINDEX_INTEGER_HINT = 7054,
+    GxB_OFFSET_INTEGER_HINT = 7056,
+    GxB_HYPER_SWITCH = 7000,
+    GxB_HYPER_HASH = 7048,
+    GxB_BITMAP_SWITCH = 7001,
+    GxB_FORMAT = 7002,
+    GxB_ISO = 7079,
+    GxB_SPARSITY_CONTROL = 7036,
+    GxB_ROWINDEX_INTEGER_BITS = 7057,
+    GxB_COLINDEX_INTEGER_BITS = 7058,
+    GxB_OFFSET_INTEGER_BITS = 7059,
+    GxB_SPARSITY_STATUS = 7034,
+    GxB_IS_HYPER = 7035,
+    GxB_IS_READONLY = 7078,
+    GxB_WILL_WAIT = 7076,
+    GxB_MODE = 7003,
+    GxB_LIBRARY_NAME = 7004,
+    GxB_LIBRARY_VERSION = 7005,
+    GxB_LIBRARY_DATE = 7006,
+    GxB_LIBRARY_ABOUT = 7007,
+    GxB_LIBRARY_URL = 7008,
+    GxB_LIBRARY_LICENSE = 7009,
+    GxB_LIBRARY_COMPILE_DATE = 7010,
+    GxB_LIBRARY_COMPILE_TIME = 7011,
+    GxB_API_VERSION = 7012,
+    GxB_API_DATE = 7013,
+    GxB_API_ABOUT = 7014,
+    GxB_API_URL = 7015,
+    GxB_COMPILER_VERSION = 7016,
+    GxB_COMPILER_NAME = 7017,
+    GxB_LIBRARY_OPENMP = 7018,
+    GxB_MALLOC_FUNCTION = 7037,
+    GxB_CALLOC_FUNCTION = 7038,
+    GxB_REALLOC_FUNCTION = 7039,
+    GxB_FREE_FUNCTION = 7040,
+    GxB_ARENA_MALLOC = 65536,
+    GxB_ARENA_CALLOC = 131072,
+    GxB_ARENA_REALLOC = 196608,
+    GxB_ARENA_FREE = 262144,
+    GxB_GLOBAL_NTHREADS = 7086,
+    GxB_GLOBAL_CHUNK = 7087,
+    GxB_GLOBAL_NGPUS = 7102,
+    GxB_GLOBAL_GPU_IDS = 7101,
+    GxB_NGPUS_MAX = 7103,
+    GxB_BURBLE = 7019,
+    GxB_PRINTF = 7020,
+    GxB_FLUSH = 7021,
+    GxB_MEMORY_POOL = 7022,
+    GxB_PRINT_1BASED = 7023,
+    GxB_INCLUDE_READONLY_STATISTICS = 7077,
+    GxB_JIT_C_COMPILER_NAME = 7024,
+    GxB_JIT_C_COMPILER_FLAGS = 7025,
+    GxB_JIT_C_LINKER_FLAGS = 7026,
+    GxB_JIT_C_LIBRARIES = 7027,
+    GxB_JIT_C_PREFACE = 7028,
+    GxB_JIT_C_CONTROL = 7029,
+    GxB_JIT_CACHE_PATH = 7030,
+    GxB_JIT_C_CMAKE_LIBS = 7031,
+    GxB_JIT_USE_CMAKE = 7032,
+    GxB_JIT_ERROR_LOG = 7033,
+    GxB_JIT_CUDA_PREFACE = 7100,
+    GxB_PRINT_FUNCTION = 7104,
+}
+unsafe extern "C" {
+    pub static GrB_GLOBAL: GrB_Global;
+}
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum GrB_WaitMode {
     GrB_COMPLETE = 0,
     GrB_MATERIALIZE = 1,
+}
+unsafe extern "C" {
+    pub static mut GrB_MIN_MONOID_INT64: GrB_Monoid;
+}
+unsafe extern "C" {
+    pub static mut GrB_MAX_MONOID_INT64: GrB_Monoid;
+}
+unsafe extern "C" {
+    pub static mut GrB_PLUS_MONOID_INT64: GrB_Monoid;
+}
+unsafe extern "C" {
+    pub static mut GrB_PLUS_MONOID_FP64: GrB_Monoid;
+}
+unsafe extern "C" {
+    pub static mut GrB_LOR_MONOID_BOOL: GrB_Monoid;
+}
+unsafe extern "C" {
+    pub static mut GrB_LAND_MONOID_BOOL: GrB_Monoid;
+}
+unsafe extern "C" {
+    pub static mut GxB_ANY_PAIR_BOOL: GrB_Semiring;
+}
+unsafe extern "C" {
+    pub static mut GxB_MIN_FIRSTI_INT32: GrB_Semiring;
+}
+unsafe extern "C" {
+    pub static mut GxB_MIN_FIRSTI_INT64: GrB_Semiring;
+}
+unsafe extern "C" {
+    pub static mut GxB_MIN_FIRSTI1_INT32: GrB_Semiring;
+}
+unsafe extern "C" {
+    pub static mut GxB_MIN_FIRSTI1_INT64: GrB_Semiring;
+}
+unsafe extern "C" {
+    pub static mut GrB_PLUS_TIMES_SEMIRING_INT64: GrB_Semiring;
+}
+unsafe extern "C" {
+    pub static mut GrB_PLUS_TIMES_SEMIRING_FP64: GrB_Semiring;
+}
+unsafe extern "C" {
+    pub static mut GrB_MIN_PLUS_SEMIRING_INT64: GrB_Semiring;
+}
+unsafe extern "C" {
+    pub static mut GrB_LOR_LAND_SEMIRING_BOOL: GrB_Semiring;
+}
+unsafe extern "C" {
+    pub static mut GrB_LAND_LOR_SEMIRING_BOOL: GrB_Semiring;
 }
 unsafe extern "C" {
     pub fn GrB_init(mode: ::std::os::raw::c_int) -> GrB_Info;
@@ -175,7 +477,13 @@ unsafe extern "C" {
     ) -> GrB_Info;
 }
 unsafe extern "C" {
+    pub fn GrB_Descriptor_new(descriptor: *mut GrB_Descriptor) -> GrB_Info;
+}
+unsafe extern "C" {
     pub fn GrB_Scalar_new(s: *mut GrB_Scalar, type_: GrB_Type) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Scalar_dup(s: *mut GrB_Scalar, t: GrB_Scalar) -> GrB_Info;
 }
 unsafe extern "C" {
     pub fn GrB_Scalar_setElement_BOOL(s: GrB_Scalar, x: bool) -> GrB_Info;
@@ -254,6 +562,9 @@ unsafe extern "C" {
     pub fn GrB_Vector_new(v: *mut GrB_Vector, type_: GrB_Type, n: GrB_Index) -> GrB_Info;
 }
 unsafe extern "C" {
+    pub fn GrB_Vector_dup(w: *mut GrB_Vector, u: GrB_Vector) -> GrB_Info;
+}
+unsafe extern "C" {
     pub fn GrB_Vector_clear(v: GrB_Vector) -> GrB_Info;
 }
 unsafe extern "C" {
@@ -261,6 +572,114 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn GrB_Vector_nvals(nvals: *mut GrB_Index, v: GrB_Vector) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_BOOL(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const bool,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_INT8(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const i8,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_INT16(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const i16,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_INT32(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const i32,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_INT64(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const i64,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_UINT8(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const u8,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_UINT16(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const u16,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_UINT32(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const u32,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_UINT64(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const u64,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_FP32(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const f32,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_FP64(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const f64,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_build_UDT(
+        w: GrB_Vector,
+        I_: *const GrB_Index,
+        X: *const ::std::os::raw::c_void,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
 }
 unsafe extern "C" {
     pub fn GrB_Vector_setElement_BOOL(w: GrB_Vector, x: bool, i: GrB_Index) -> GrB_Info;
@@ -350,12 +769,111 @@ unsafe extern "C" {
         -> GrB_Info;
 }
 unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_BOOL(
+        I_: *mut GrB_Index,
+        X: *mut bool,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_INT8(
+        I_: *mut GrB_Index,
+        X: *mut i8,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_INT16(
+        I_: *mut GrB_Index,
+        X: *mut i16,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_INT32(
+        I_: *mut GrB_Index,
+        X: *mut i32,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_INT64(
+        I_: *mut GrB_Index,
+        X: *mut i64,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_UINT8(
+        I_: *mut GrB_Index,
+        X: *mut u8,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_UINT16(
+        I_: *mut GrB_Index,
+        X: *mut u16,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_UINT32(
+        I_: *mut GrB_Index,
+        X: *mut u32,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_UINT64(
+        I_: *mut GrB_Index,
+        X: *mut u64,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_FP32(
+        I_: *mut GrB_Index,
+        X: *mut f32,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_FP64(
+        I_: *mut GrB_Index,
+        X: *mut f64,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extractTuples_UDT(
+        I_: *mut GrB_Index,
+        X: *mut ::std::os::raw::c_void,
+        nvals: *mut GrB_Index,
+        V: GrB_Vector,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
     pub fn GrB_Matrix_new(
         A: *mut GrB_Matrix,
         type_: GrB_Type,
         nrows: GrB_Index,
         ncols: GrB_Index,
     ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_dup(C: *mut GrB_Matrix, A: GrB_Matrix) -> GrB_Info;
 }
 unsafe extern "C" {
     pub fn GrB_Matrix_clear(A: GrB_Matrix) -> GrB_Info;
@@ -368,6 +886,126 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn GrB_Matrix_nvals(nvals: *mut GrB_Index, A: GrB_Matrix) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_BOOL(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const bool,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_INT8(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const i8,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_INT16(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const i16,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_INT32(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const i32,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_INT64(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const i64,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_UINT8(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const u8,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_UINT16(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const u16,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_UINT32(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const u32,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_UINT64(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const u64,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_FP32(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const f32,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_FP64(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const f64,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_build_UDT(
+        C: GrB_Matrix,
+        I_: *const GrB_Index,
+        J: *const GrB_Index,
+        X: *const ::std::os::raw::c_void,
+        nvals: GrB_Index,
+        dup: GrB_BinaryOp,
+    ) -> GrB_Info;
 }
 unsafe extern "C" {
     pub fn GrB_Matrix_setElement_Scalar(
@@ -574,6 +1212,114 @@ unsafe extern "C" {
     ) -> GrB_Info;
 }
 unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_BOOL(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut bool,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_INT8(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut i8,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_INT16(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut i16,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_INT32(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut i32,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_INT64(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut i64,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_UINT8(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut u8,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_UINT16(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut u16,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_UINT32(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut u32,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_UINT64(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut u64,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_FP32(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut f32,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_FP64(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut f64,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extractTuples_UDT(
+        I_: *mut GrB_Index,
+        J: *mut GrB_Index,
+        X: *mut ::std::os::raw::c_void,
+        nvals: *mut GrB_Index,
+        A: GrB_Matrix,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
     pub fn GxB_Context_new(Context: *mut GxB_Context) -> GrB_Info;
 }
 unsafe extern "C" {
@@ -581,6 +1327,41 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn GxB_Context_disengage(Context: GxB_Context) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_get_Scalar(
+        object: GrB_Vector,
+        arg1: GrB_Scalar,
+        arg2: ::std::os::raw::c_int,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_get_String(
+        object: GrB_Vector,
+        arg1: *mut ::std::os::raw::c_char,
+        arg2: ::std::os::raw::c_int,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_get_INT32(
+        object: GrB_Vector,
+        arg1: *mut i32,
+        arg2: ::std::os::raw::c_int,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_get_SIZE(
+        object: GrB_Vector,
+        arg1: *mut usize,
+        arg2: ::std::os::raw::c_int,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_get_VOID(
+        object: GrB_Vector,
+        arg1: *mut ::std::os::raw::c_void,
+        arg2: ::std::os::raw::c_int,
+    ) -> GrB_Info;
 }
 unsafe extern "C" {
     pub fn GrB_Matrix_get_Scalar(
@@ -625,6 +1406,35 @@ unsafe extern "C" {
     ) -> GrB_Info;
 }
 unsafe extern "C" {
+    pub fn GrB_Vector_set_Scalar(
+        object: GrB_Vector,
+        arg1: GrB_Scalar,
+        arg2: ::std::os::raw::c_int,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_set_String(
+        object: GrB_Vector,
+        arg1: *mut ::std::os::raw::c_char,
+        arg2: ::std::os::raw::c_int,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_set_INT32(
+        object: GrB_Vector,
+        arg1: i32,
+        arg2: ::std::os::raw::c_int,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_set_VOID(
+        object: GrB_Vector,
+        arg1: *mut ::std::os::raw::c_void,
+        arg2: ::std::os::raw::c_int,
+        arg3: usize,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
     pub fn GrB_Matrix_set_Scalar(
         object: GrB_Matrix,
         arg1: GrB_Scalar,
@@ -651,6 +1461,13 @@ unsafe extern "C" {
         arg1: *mut ::std::os::raw::c_void,
         arg2: ::std::os::raw::c_int,
         arg3: usize,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Descriptor_set_INT32(
+        object: GrB_Descriptor,
+        arg1: i32,
+        arg2: ::std::os::raw::c_int,
     ) -> GrB_Info;
 }
 unsafe extern "C" {
@@ -698,6 +1515,346 @@ unsafe extern "C" {
         u: GrB_Vector,
         desc: GrB_Descriptor,
     ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_eWiseMult_Semiring(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        semiring: GrB_Semiring,
+        u: GrB_Vector,
+        v: GrB_Vector,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_eWiseMult_Monoid(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        monoid: GrB_Monoid,
+        u: GrB_Vector,
+        v: GrB_Vector,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_eWiseMult_BinaryOp(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        mult: GrB_BinaryOp,
+        u: GrB_Vector,
+        v: GrB_Vector,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_eWiseMult_Semiring(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        semiring: GrB_Semiring,
+        A: GrB_Matrix,
+        B: GrB_Matrix,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_eWiseMult_Monoid(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        monoid: GrB_Monoid,
+        A: GrB_Matrix,
+        B: GrB_Matrix,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_eWiseMult_BinaryOp(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        mult: GrB_BinaryOp,
+        A: GrB_Matrix,
+        B: GrB_Matrix,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_eWiseAdd_Semiring(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        semiring: GrB_Semiring,
+        u: GrB_Vector,
+        v: GrB_Vector,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_eWiseAdd_Monoid(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        monoid: GrB_Monoid,
+        u: GrB_Vector,
+        v: GrB_Vector,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_eWiseAdd_BinaryOp(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        add: GrB_BinaryOp,
+        u: GrB_Vector,
+        v: GrB_Vector,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_eWiseAdd_Semiring(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        semiring: GrB_Semiring,
+        A: GrB_Matrix,
+        B: GrB_Matrix,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_eWiseAdd_Monoid(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        monoid: GrB_Monoid,
+        A: GrB_Matrix,
+        B: GrB_Matrix,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_eWiseAdd_BinaryOp(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        add: GrB_BinaryOp,
+        A: GrB_Matrix,
+        B: GrB_Matrix,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_extract(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        u: GrB_Vector,
+        I_: *const GrB_Index,
+        ni: GrB_Index,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_extract(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        A: GrB_Matrix,
+        I_: *const GrB_Index,
+        ni: GrB_Index,
+        J: *const GrB_Index,
+        nj: GrB_Index,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_assign(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        u: GrB_Vector,
+        I_: *const GrB_Index,
+        ni: GrB_Index,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_assign(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        A: GrB_Matrix,
+        I_: *const GrB_Index,
+        ni: GrB_Index,
+        J: *const GrB_Index,
+        nj: GrB_Index,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_assign_Scalar(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        x: GrB_Scalar,
+        I_: *const GrB_Index,
+        ni: GrB_Index,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_assign_Scalar(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        x: GrB_Scalar,
+        I_: *const GrB_Index,
+        ni: GrB_Index,
+        J: *const GrB_Index,
+        nj: GrB_Index,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_apply(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        op: GrB_UnaryOp,
+        u: GrB_Vector,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_apply(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        op: GrB_UnaryOp,
+        A: GrB_Matrix,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_apply_BinaryOp1st_Scalar(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        op: GrB_BinaryOp,
+        x: GrB_Scalar,
+        A: GrB_Matrix,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_apply_BinaryOp2nd_Scalar(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        op: GrB_BinaryOp,
+        A: GrB_Matrix,
+        y: GrB_Scalar,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_select_Scalar(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        op: GrB_IndexUnaryOp,
+        u: GrB_Vector,
+        y: GrB_Scalar,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_select_Scalar(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        op: GrB_IndexUnaryOp,
+        A: GrB_Matrix,
+        y: GrB_Scalar,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_reduce_Monoid(
+        w: GrB_Vector,
+        mask: GrB_Vector,
+        accum: GrB_BinaryOp,
+        monoid: GrB_Monoid,
+        A: GrB_Matrix,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_reduce_Monoid_Scalar(
+        c: GrB_Scalar,
+        accum: GrB_BinaryOp,
+        monoid: GrB_Monoid,
+        u: GrB_Vector,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_reduce_Monoid_Scalar(
+        c: GrB_Scalar,
+        accum: GrB_BinaryOp,
+        monoid: GrB_Monoid,
+        A: GrB_Matrix,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_reduce_BinaryOp(
+        arg1: GrB_Vector,
+        arg2: GrB_Vector,
+        arg3: GrB_BinaryOp,
+        arg4: GrB_BinaryOp,
+        arg5: GrB_Matrix,
+        arg6: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_reduce_BinaryOp_Scalar(
+        arg1: GrB_Scalar,
+        arg2: GrB_BinaryOp,
+        arg3: GrB_BinaryOp,
+        arg4: GrB_Vector,
+        arg5: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_reduce_BinaryOp_Scalar(
+        arg1: GrB_Scalar,
+        arg2: GrB_BinaryOp,
+        arg3: GrB_BinaryOp,
+        arg4: GrB_Matrix,
+        arg5: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_transpose(
+        C: GrB_Matrix,
+        Mask: GrB_Matrix,
+        accum: GrB_BinaryOp,
+        A: GrB_Matrix,
+        desc: GrB_Descriptor,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Matrix_resize(C: GrB_Matrix, nrows_new: GrB_Index, ncols_new: GrB_Index)
+        -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Vector_resize(w: GrB_Vector, nrows_new: GrB_Index) -> GrB_Info;
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -836,6 +1993,9 @@ unsafe extern "C" {
         handling: *mut ::std::os::raw::c_int,
         desc: GrB_Descriptor,
     ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Descriptor_free(object: *mut GrB_Descriptor) -> GrB_Info;
 }
 unsafe extern "C" {
     pub fn GrB_Scalar_free(object: *mut GrB_Scalar) -> GrB_Info;

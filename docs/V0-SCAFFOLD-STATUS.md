@@ -35,7 +35,7 @@ A 7-crate Cargo workspace under `crates/`, matching
 | Crate | Status |
 |---|---|
 | `graphblas-sys` | Real: bindgen'd FFI over vendored SuiteSparse:GraphBLAS 10.5.1. See §3. |
-| `graphblas` | Real (partial): `Context`, `Matrix<T>`/`Vector<T>`/`Scalar<T>` for `bool`/`f64`/`i64`, `new`/`set_element`/`wait`/`nvals`/`Drop`. Everything else in the design doc's crate table (ops, containers/D-33'' publication, descriptors, iterators, sparsity control) is **T-013, not built here.** |
+| `graphblas` | Real: `Context`, `Matrix<T>`/`Vector<T>`/`Scalar<T>` for `bool`/`f64`/`i64`/`i32`; `mxm`/`mxv`/`vxm`, element-wise, `apply`/`select`/`reduce`, `assign`/`extract`/`transpose`, `build`/`extractTuples`/`resize`/`dup`/`clear` (T-013, §6); the D-33'' read-only container publication mechanism (T-019'', §8) and the bulk I/O it doubles as (T-014, §7). Descriptors (T-013) and sparsity control (T-019'') are covered; per-thread `GxB_Context` tuning (D-18) and a lazy/cached transpose (D-08) are not — see §9. |
 | `nodus-core`, `nodus-store`, `nodus-algo`, `nodus`, `nodus-py` | Stubs: a `Cargo.toml` + a documented `lib.rs` with one placeholder public function each, so the workspace is real and `cargo build --workspace` succeeds. No actual logic — that's T-014 onward, out of scope here. |
 
 Workspace `Cargo.toml`: `resolver = "2"`, `edition = "2021"` via `[workspace.package]`,
@@ -186,10 +186,10 @@ in the upstream repo.
   for this skeleton.
 - Every `unsafe` block carries a `// SAFETY:` comment (enforced as a warn-level lint by the
   workspace's `clippy::undocumented_unsafe_blocks`).
-- No D-33'' container/read-only publication logic yet — that's explicitly T-019''
-  territory per the plan, not T-012. This crate's `Matrix<T>` is the writer-side "owned,
-  mutable" object the design doc describes; publishing it read-only via
-  `GxB_unload_Matrix_into_Container`/`GxB_load_Matrix_from_Container` is future work.
+- No D-33'' container/read-only publication logic in *this section's* scope (T-012) — that
+  was explicitly T-019'' territory per the plan. This crate's `Matrix<T>` is the
+  writer-side "owned, mutable" object the design doc describes; §8 (added by the
+  T-013/T-014/T-019'' branch work) is where publishing it read-only actually happens.
 
 ### Tests actually run (not just written)
 
@@ -213,33 +213,217 @@ API and by calling `graphblas_sys::GrB_Matrix_nvals` directly on the same raw ha
 real cross-check against the actual linked GraphBLAS library, not just the wrapper's own
 bookkeeping.
 
-## 6. What T-013 onward still needs (non-exhaustive, from what became visible while
-   building this scaffold)
+## 6. Ops surface (T-013)
 
-- The D-33'' read-only container publication path itself (T-019''): none of
-  `GxB_Container`, `GxB_Vector_load`/`unload`, `GxB_load_Matrix_from_Container`, or
-  `GxB_SPARSITY_CONTROL` are wired into the safe core yet, even though they're bound in
-  `graphblas-sys` and allow-listed in `build.rs`. This scaffold stops at the writer-side
-  owned matrix.
-- `GxB_HYPER_HASH`'s `GrB_Scalar` set path (per T015P-REPORT.md's correction) is bound at
-  the FFI layer (`GrB_Global_set_Scalar`, `GrB_Scalar_setElement_INT64`) but has no safe
-  wrapper yet.
-- `mxm`/`mxv`/`vxm` are bound in `graphblas-sys` but have no safe wrapper (need
-  `GrB_Semiring`/`GrB_Monoid`/`GrB_BinaryOp` plumbing first — those types are allow-listed
-  but not yet exposed with any built-in constants, since T-012 didn't need them).
-- No OpenMP: this build environment lacks it, so the vendored build was configured with
-  `GRAPHBLAS_USE_OPENMP=OFF`. Per GraphBLAS's own CMake warning, this means
-  `GrB_wait`'s thread-safety story (the `#pragma omp flush` it normally relies on) becomes
-  the caller's responsibility. T-015 (the plan's remaining Rust-side TSan re-run) and any
-  real concurrency work in `graphblas`/`nodus-core` need to either get OpenMP into the
-  vendored build on real target platforms or explicitly account for this.
-- `nodus-core`/`nodus-store`/`nodus-algo`/`nodus`/`nodus-py` are placeholders only; T-014
-  onward is where real content starts.
-- The `cargo-about` + vendored-C-sources NOTICE combination (noted in §2) isn't wired up.
-- No CI wiring (T-003, explicitly out of scope here) — the verification in this file was
-  all run manually, once, in this session.
+`crates/graphblas/src/ops.rs` and additions to `crates/graphblas/src/lib.rs`'s
+`GraphBlasType` trait (now covering `bool`/`f64`/`i64`/`i32` — `i32` added because
+`GxB_MIN_FIRSTI_INT32`, a positional semiring's natural output type, needed it) and
+`crates/graphblas/src/descriptor.rs`:
 
-## 7. Corrections to the plan's T-010–T-012 text found while doing this work
+- **Descriptors** (`GrB_Descriptor`): `descriptor::Predefined` exposes the built-in,
+  process-lifetime descriptor singletons (`GrB_DESC_T0`/`T1`/`T0T1`/`R`/`RT0`) since most
+  callers need only "transpose an input" / "replace the output" combinations that
+  GraphBLAS already ships; `descriptor::Descriptor` wraps an owned `GrB_Descriptor` (via
+  `GrB_Descriptor_new`/`GrB_Descriptor_set_INT32`/`GrB_Descriptor_free`) for combinations
+  the predefined set doesn't cover (e.g. mask-structural, mask-complement).
+- **Built-in monoids/semirings/binary/unary/index-unary ops**: `ops::Semiring`/`Monoid`/
+  `BinaryOp`/`UnaryOp`/`IndexUnaryOp` are thin `Copy` newtypes over the raw handle, with
+  one constructor function per built-in constant actually used (not the full catalogue —
+  widen as real callers need more). Covers the design's stated minimum
+  (`GrB_LOR_LAND_SEMIRING_BOOL`, `GxB_ANY_PAIR_BOOL`, the `GxB_MIN_FIRSTI[1]_INT32/64`
+  positional family) plus enough arithmetic ones (`GrB_PLUS_TIMES_SEMIRING_FP64/INT64`,
+  `GrB_PLUS`/`MIN`/`MAX_MONOID_*`, `GrB_VALUENE`/`VALUEGT`/`OFFDIAG`/`ROWLE`
+  index-unary ops, etc.) to write real numeric tests.
+- **`mxm`/`mxv`/`vxm`**: generic over `TC` (output element type) and `TAB` (input element
+  type) separately, since a positional semiring like `GxB_MIN_FIRSTI_INT32` takes `bool`
+  inputs and produces an `i32` output.
+- **Element-wise** (`eWiseMult`/`eWiseAdd`): `ewise_mult_semiring`/`ewise_mult_binaryop`/
+  `ewise_add_semiring`/`ewise_add_binaryop` wrap the real, type-specific FFI functions
+  bindgen generates (`GrB_Matrix_eWiseMult_Semiring`/`_Monoid`/`_BinaryOp`, and the
+  `eWiseAdd` equivalents) directly, rather than trying to reproduce the C header's
+  `_Generic` dispatch macro in Rust.
+- **`apply`**, **`select`** (`GrB_Matrix_select_Scalar` with an `IndexUnaryOp` + a
+  `Scalar<TY>` threshold — generic separately over the matrix's element type and the
+  threshold's, since e.g. `GxB_OFFDIAG` takes an `i64`-typed `y` regardless of the
+  matrix's type), **`reduce_to_scalar`** (`GrB_Matrix_reduce_Monoid_Scalar`),
+  **`transpose`** (`GrB_transpose`), and **`assign`**/**`extract`**
+  (`GrB_Matrix_assign`/`GrB_Matrix_extract` with explicit `rows`/`cols` index lists — this
+  v0 wrapper does not expose the `GrB_ALL` "everything" sentinel).
+- **`build`/`extractTuples`/`resize`/`dup`/`clear`**, plus `extract_element` (returning
+  `Option<T>`, `None` on `GrB_NO_VALUE`), added directly to `Matrix<T>`/`Vector<T>` in
+  `lib.rs`; `Vector<T>` also gained `set_element` (T-012 only needed it on `Matrix<T>`).
+  `Matrix<T>` also gained `set_sparsity_control`/`sparsity_status`/`is_readonly`
+  (`GxB_SPARSITY_CONTROL`/`GxB_SPARSITY_STATUS`/`GxB_IS_READONLY` via
+  `GrB_Matrix_get_INT32`/`GrB_Matrix_set_INT32`), needed by T-019''.
+
+### Tests actually run (real semiring math, not just "doesn't crash")
+
+```
+$ cargo test -p graphblas -- --test-threads=1
+...
+test ops::tests::mxm_plus_times_fp64_matches_hand_computed_matmul ... ok
+test ops::tests::mxm_lor_land_bool_two_step_reachability ... ok
+test ops::tests::mxm_min_firsti_positional_semiring ... ok
+test ops::tests::vxm_and_mxv_agree_via_transpose ... ok
+test ops::tests::ewise_mult_and_add_semiring ... ok
+test ops::tests::apply_ainv_negates_every_entry ... ok
+test ops::tests::select_offdiag_drops_the_diagonal ... ok
+test ops::tests::reduce_to_scalar_sums_all_entries ... ok
+test ops::tests::transpose_swaps_rows_and_cols ... ok
+test ops::tests::extract_and_assign_a_submatrix ... ok
+...
+test tests::matrix_build_then_extract_tuples_roundtrip ... ok
+test tests::matrix_resize_clear_dup ... ok
+test tests::vector_build_extract_tuples_and_element_roundtrip ... ok
+test tests::matrix_sparsity_control_and_status ... ok
+test descriptor::tests::predefined_transpose_descriptors_are_distinct_nonnull_handles ... ok
+test descriptor::tests::owned_descriptor_new_and_set_mask_structural ... ok
+...
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+Each `mxm`/`vxm`/`mxv` test builds two small matrices/vectors by hand, computes the
+expected result on paper (standard matmul for `PLUS_TIMES_FP64`, 2-step reachability on a
+3-cycle for `LOR_LAND_SEMIRING_BOOL`, the 0-based row index for `MIN_FIRSTI_INT32`), and
+asserts the actual `extract_element` result matches exactly — real math, not smoke tests.
+
+## 7. Bulk I/O (T-014)
+
+Row/column iteration sufficient for T-019'' turned out to be **the same mechanism** as
+T-019'' itself (`GxB_Container`/`GxB_Vector_load`/`unload` unloading a matrix's raw
+`Ap`/`Ah`/`Ai`/`Ax` arrays into Rust) — see §8 below for the shared implementation in
+`crates/graphblas/src/container.rs`. There is no separate, lighter-weight "just iterate
+rows" path in v0; `PublishedMatrix::arena().rows(slot)` *is* the row-iteration primitive.
+
+The round-trip property test T-014 asked for — build via `setElement`, unload into a
+container, reload, confirm identical `extractTuples`— is
+`container::tests::round_trip_property_build_unload_reload_extract_tuples`, going through
+the full `publish`/`unpublish` cycle (which is exactly unload-into-container-then-reload
+in both directions).
+
+**Both 32-bit and 64-bit index widths** are supported, but not the way the task's framing
+assumed — see §10's correction: GraphBLAS itself picks the width based on actual matrix
+dimensions, not a caller-settable knob, so `container::IndexArray` is an enum detected
+per-array at unload time rather than a caller-chosen generic parameter.
+`container::tests::huge_dimensions_produce_real_64_bit_indices` exercises the real 64-bit
+path (with ~2^40-scale dimensions, matching T015-P's own harness) and the small-matrix
+tests throughout exercise the 32-bit path.
+
+## 8. The D-33'' publication mechanism (T-019'')
+
+`crates/graphblas/src/container.rs`, matching `docs/design/03-topology-storage.md` §1-2
+field-for-field:
+
+- **`CsrArena<T>`**: Rust-owned `Ap`/`Ah`/`Ai`/`Ax` arrays. `Ap`/`Ah`/`Ai` are represented
+  as `IndexArray` (an enum over `RawArray<u32>`/`RawArray<u64>`, whichever width
+  GraphBLAS actually used for that specific array — see §10); `Ax` is a plain
+  `RawArray<T>`. Every array is backed by memory GraphBLAS itself allocated (not Rust's
+  global allocator) and is freed, on `Drop`, by handing it back through
+  `GxB_Vector_load`/`GrB_Vector_free` rather than `Vec::from_raw_parts` — see the
+  `RawArray::reclaim`/`IndexArray::reclaim` doc comments for why that distinction matters
+  (freeing GraphBLAS-allocated memory via a mismatched allocator would be unsound even if
+  it happens to work on a given platform).
+- **`publish(ctx, Matrix<T>) -> Result<PublishedMatrix<T>>`**: disables `GxB_HYPER_HASH`
+  globally (once, D-32''), pins `GxB_SPARSITY_CONTROL = GxB_HYPERSPARSE + GxB_SPARSE`,
+  `wait(MATERIALIZE)`s the owned matrix, `GxB_unload_Matrix_into_Container`s it, unloads
+  each container component into Rust-owned `RawArray`/`IndexArray`s, then reloads each one
+  as a **read-only** `GrB_Vector` (`handling = GxB_IS_READONLY`) and assembles a fresh
+  read-only `GrB_Matrix` via `GxB_load_Matrix_from_Container`. Asserts the §8 publication
+  invariants (see below) before returning.
+- **`PublishedMatrix<T>::assert_invariants`**: checks `GrB_Matrix_get_INT32(A, &flag,
+  GxB_IS_READONLY) == 1`, `GxB_WILL_WAIT == 0` (no pending work), and
+  `GxB_SPARSITY_STATUS` is `GxB_HYPERSPARSE` or `GxB_SPARSE` — exactly the three checks
+  the design doc's §8 lists.
+- **The read-only guarantee, confirmed for real, not just asserted**:
+  `container::tests::published_setelement_via_raw_ffi_is_refused_readonly` calls
+  `GrB_Matrix_setElement_BOOL` directly on `PublishedMatrix::as_raw()` and asserts the
+  return code is exactly `GxB_OUTPUT_IS_READONLY` (`-7003`) — the same confirmation
+  T-015-P's C harness made, now exercised from Rust against the real linked library.
+- **`PublishedMatrix<T>::unpublish() -> Result<Matrix<T>>`**: the O(1) reverse — reloads
+  the arena's arrays as *ownership-transferring* (`GrB_DEFAULT`) `GrB_Vector`s and
+  assembles a fresh owned matrix. `container::tests::publish_unpublish_publish_reuses_the_same_arrays`
+  confirms the arena's `Ap`/`Ah`/`Ai`/`Ax` heap addresses are byte-identical after a full
+  publish → unpublish → publish cycle (proving it's a pointer move, not a copy) and prints
+  the timing informationally (microseconds on this machine — not a strict benchmark, but
+  consistent with O(1)). `container::tests::unpublish_round_trips_to_the_same_entries` and
+  `..._extract_tuples` confirm the round trip preserves every entry.
+- **`CsrArena::rows(slot)`**: `(Ap[slot]..Ap[slot+1]).map(|k| Ai[k])` — a genuine Rust
+  read with no FFI call. Returns `Vec<u64>` rather than a literal borrowed slice because
+  `Ai`'s width is only known at publish time (`IndexArray::U32` or `::U64`), so the
+  widened-to-`u64` read is a small, deliberate ergonomics/genericity trade-off over
+  exposing two differently-typed accessor methods; the underlying read is still a direct
+  slice index (`IndexArray::get_u64` on `&[u32]`/`&[u64]`), not a GraphBLAS call.
+  `container::tests::rows_accessor_matches_hand_built_matrix` checks it against a small,
+  hand-traced matrix.
+
+### Tests actually run
+
+```
+$ cargo test -p graphblas -- --test-threads=1
+...
+test container::tests::publish_reports_readonly_and_pinned_sparsity ... ok
+test container::tests::published_setelement_via_raw_ffi_is_refused_readonly ... ok
+test container::tests::rows_accessor_matches_hand_built_matrix ... ok
+test container::tests::unpublish_round_trips_to_the_same_entries ... ok
+test container::tests::publish_unpublish_publish_reuses_the_same_arrays ... ok
+test container::tests::huge_dimensions_produce_real_64_bit_indices ... ok
+test container::tests::round_trip_property_build_unload_reload_extract_tuples ... ok
+...
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+`publish_unpublish_publish_reuses_the_same_arrays`'s informational timing output on this
+machine: `unpublish=10.375µs, republish=1.959µs` — consistent with O(1) pointer moves, not
+a copy of the underlying (tiny, 5x5) test matrix's data; not a claim about behavior at
+scale, since no benchmark at realistic relation sizes was run.
+
+**Important — tests must be run with `--test-threads=1`.** See §10: this build has no
+OpenMP (already known from T-010/T-012, §6 originally), and running the `graphblas` test
+suite with cargo's default parallel test threads produces real, intermittent SIGTRAP
+crashes and spurious `GrB_INVALID_VALUE`/`GrB_UNINITIALIZED_OBJECT` errors from concurrent
+calls into the same process-wide GraphBLAS instance from independent OS threads. Every
+command in this file that runs `graphblas`/`graphblas-sys` tests was actually run with
+`-- --test-threads=1`; running `cargo test --workspace` (or `-p graphblas`) without it is
+not a reliable reproduction of this branch's "passing" state.
+
+## 9. What's still needed before T-020/T-021 (relation storage) could start
+
+- **D-10 (dimension policy) is still unresolved** — this was explicitly out of scope for
+  this branch's task and remains the actual blocker for T-020/T-021, independent of
+  anything built here.
+- **True multi-threaded safety** is not established. T-015-P's TSan harness (C, Phase P)
+  found no races reading a *published* matrix concurrently, but that is a different claim
+  from "this Rust crate's `graphblas`/`graphblas-sys` are safe to call concurrently from
+  independent Rust threads without external synchronization" — §8's own test suite
+  demonstrates the opposite when run without `--test-threads=1`. Getting OpenMP into the
+  vendored build (or wrapping all GraphBLAS entry points in a process-wide mutex, or some
+  other explicit synchronization) is a precondition for any real concurrent
+  relation/hyper-relation work, not just a nice-to-have.
+- **No lazy transpose / `TopologyRead` trait implementation** (D-08/D-34): `ops::transpose`
+  is a raw, eager wrapper over `GrB_transpose`; the design's cached, lazy,
+  invalidate-on-write transpose and the `TopologyRead` trait itself (`rows`/`matrix`/
+  `transpose`/`nvec`/`nnz` as one interface) are not built. `CsrArena::rows` and
+  `PublishedMatrix::as_raw`/`nrows`/`ncols` are the pieces `TopologyRead` would be built
+  from, not the trait itself.
+- **No `GxB_Context`/per-thread `NTHREADS`/`CHUNK` tuning** (D-18) — `Context` is still
+  just the T-012 process-init guarantee; `GxB_Context_new`/`engage`/`disengage` are
+  allow-listed and bound in `graphblas-sys` but have no safe wrapper.
+- **`GrB_ALL`/full-range `assign`/`extract`** is not exposed (only explicit index lists);
+  relation storage that needs "assign into every row" will need this added.
+- **Iso-matrix awareness is present but minimal**: `publish`/`unpublish` correctly
+  preserve a matrix's `iso`/`jumbled` container flags (found necessary — see §10), but
+  `CsrArena::ax()` always returns whatever `Ax` actually contains (1 element for an iso
+  matrix, `nnz` otherwise) without a higher-level "is this iso" query; a caller that
+  assumes `ax().len() == nnz` will be wrong for iso matrices (every `bool`-typed relation
+  built purely from `set_element(_, _, true)`, in particular, is iso).
+- Everything already listed in the original §6 that this branch didn't touch remains true:
+  no CI wiring (T-003), the `cargo-about` + vendored-C-sources NOTICE combination isn't
+  wired up, and `nodus-core`/`nodus-store`/`nodus-algo`/`nodus`/`nodus-py` are still
+  placeholders.
+
+## 10. Corrections found while doing this work
+
+### T-010–T-012 (unchanged from the original version of this file)
 
 - The plan's/task's framing anticipated the standalone GraphBLAS clone might be
   "impractically slow/large" as the likely reason to fall back to `system`. In this
@@ -264,4 +448,69 @@ bookkeeping.
   path to it."
 - No other corrections beyond T015P-REPORT.md's own (D-33'' container mechanics,
   `GxB_HYPER_HASH`'s `GrB_Scalar` path) were needed — this scaffold didn't touch enough of
-  the API surface to find more.
+  the API surface to find more (that changed with T-013/T-014/T-019'', below).
+
+### T-013/T-014/T-019'' (new, this branch)
+
+- **`Ai` (and `Ah`) come back typed `GrB_INT32`/`GrB_INT64` (signed), not
+  `GrB_UINT32`/`GrB_UINT64`, from `GxB_Vector_unload`.** Neither the plan nor
+  T015P-REPORT.md mentions this. `Ap` *does* come back unsigned, as expected. Since
+  indices are always non-negative, the signed and unsigned types share an identical bit
+  layout for every value that occurs — this doesn't corrupt data if ignored, but it does
+  break a naive type-equality check against `GrB_UINT32`/`GrB_UINT64` (an `assert_eq!`
+  against the "obviously correct" unsigned constant fails 100% of the time for `Ai`).
+  `container::IndexArray::unload` checks against all four (`GrB_UINT32`/`INT32`/
+  `UINT64`/`INT64`) and preserves the *exact* reported type for reloading, rather than
+  assuming the signed/unsigned pair are interchangeable to `GxB_Vector_load`.
+- **`GxB_ROWINDEX_INTEGER_HINT`/`GxB_COLINDEX_INTEGER_HINT` do not force a wider index
+  width than a matrix's dimensions require.** The plan's T-014 instructions anticipated a
+  caller-selectable 32- vs 64-bit index width; in the real 10.5.1 API, setting these hints
+  to `64` on a small (e.g. 5x5) matrix has no effect — `GxB_ROWINDEX_INTEGER_BITS` still
+  reports `32` afterward, confirmed both before and after populating the matrix with
+  `set_element`. Real 64-bit indexing was only observed on matrices with genuinely large
+  dimensions (~2^40, matching T015-P's own harness's choice of dimension for exactly this
+  reason). This is why `container.rs` detects each array's width from what
+  `GxB_Vector_unload` actually reports (`IndexArray`) instead of taking a caller-chosen
+  `Idx` type parameter, which was this branch's first (wrong) design and failed with
+  `GrB_INVALID_VALUE` the moment a small test matrix was published as "64-bit."
+- **`GxB_load_Matrix_from_Container` can leave a freshly assembled matrix with pending
+  work (`GxB_WILL_WAIT == true`).** Loading from a container is not itself guaranteed to
+  produce a fully materialized matrix — observed specifically on the hypersparse
+  (huge-dimension) test case. `publish` now calls `GrB_Matrix_wait(matrix,
+  GrB_MATERIALIZE)` once after `GxB_load_Matrix_from_Container` and before asserting the
+  §8 invariants; T015-P's report notes `wait` on a read-only object is a harmless no-op
+  when there's nothing to do, so this is safe to call unconditionally.
+- **The container's `iso`/`jumbled` fields must be threaded through, not hardcoded.** A
+  `bool` matrix built purely from `set_element(_, _, true)` is "iso" (every stored entry
+  has the same value) — GraphBLAS then compresses `Ax` down to a single element
+  regardless of `nnz`. Hardcoding `container.iso = false` when reassembling the read-only
+  (or, in `unpublish`, owned) matrix produces an inconsistent `nvals`-vs-`Ax`-length state
+  and fails with `GrB_INVALID_VALUE`. Neither the plan nor `docs/design/03-topology-storage.md`
+  mentions `iso` at all (unsurprising — it's a storage optimization, not part of the
+  logical model) but it is exactly the kind of container field that has to be captured at
+  unload time and faithfully reproduced at reload time for the round trip to work at all.
+  `jumbled` has the same shape of bug (hardcoding it wrong left a matrix with spurious
+  pending work).
+- **The most serious bug found, and worth recording for whoever touches this code next:
+  `CsrArena`'s buffers must not be dropped after their pointers have been handed to a new
+  owner.** `PublishedMatrix::unpublish` reads its `CsrArena` out of a `ManuallyDrop`d
+  `self` and then calls `reload_owned()` on each array, which transfers ownership of the
+  underlying memory to freshly created `GrB_Vector`s (`handling = GrB_DEFAULT`). The first
+  version of this code let the local `arena` variable go out of scope normally at the end
+  of `unpublish`, which ran `CsrArena::drop` — freeing the same memory a second time,
+  through GraphBLAS's allocator, milliseconds after GraphBLAS had already taken it back
+  over. This reliably crashed with `SIGTRAP` (the platform allocator's own corruption
+  detector), not a Rust panic — i.e. it would not have been caught by `.unwrap()` chains
+  or `Result`-based error handling, only by actually running the test and seeing the
+  process die. Fixed with an explicit `std::mem::forget(arena)` once every array's
+  ownership has been transferred away. This is the kind of bug D-33''s "Rust owns the
+  arrays" design makes possible if the ownership-transfer boundary isn't tracked
+  precisely — worth double-checking in any future code that touches `CsrArena` directly.
+- **Running the `graphblas` test suite (or anything using `container::publish`/`ops::*`)
+  with cargo's default parallel test execution is not reliable in this environment.**
+  Confirmed to intermittently produce `SIGTRAP` crashes and spurious
+  `GrB_INVALID_VALUE`/`GrB_UNINITIALIZED_OBJECT` results from independent OS threads
+  calling into the same process-wide GraphBLAS instance concurrently — consistent with
+  §5's already-documented "no OpenMP in this vendored build" limitation, now with a
+  concrete, reproducible symptom rather than a theoretical one. Every verification command
+  in this file uses `-- --test-threads=1`; that flag is load-bearing, not a style choice.

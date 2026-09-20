@@ -1,0 +1,1142 @@
+//! T-014/T-019'': bulk I/O via `GxB_Container`, and the D-33'' publication
+//! mechanism -- a Rust-owned CSR arena backing a read-only `GrB_Matrix`, so
+//! row lookups are a Rust slice index, not an FFI call.
+//!
+//! See `docs/design/03-topology-storage.md` §1-2 and §8, and
+//! `docs/phase-p-decision-records/T015P-REPORT.md` for the corrected real
+//! API this implements against (in particular: `GxB_IS_READONLY` is the
+//! `handling` *parameter* of `GxB_Vector_load`/`unload`, not a container
+//! struct field).
+//!
+//! **Index width (T-014's "both 32-bit and 64-bit" requirement):** GraphBLAS
+//! itself decides whether `Ap`/`Ah`/`Ai` are stored as 32- or 64-bit
+//! integers, based on the matrix's actual dimensions/nnz -- not something a
+//! caller can force upward for a small matrix. Empirically (found while
+//! building this: see `docs/V0-SCAFFOLD-STATUS.md` §7),
+//! `GxB_ROWINDEX_INTEGER_HINT`/`GxB_COLINDEX_INTEGER_HINT` do not override
+//! this for matrices whose dimensions fit in 32 bits; only genuinely large
+//! dimensions (T015-P's own harness used ~2^40) produce real 64-bit
+//! indexing. So instead of a caller-chosen `Idx` type parameter, this
+//! module **detects** each array's actual width from what
+//! `GxB_Vector_unload` reports and represents it as [`IndexArray`], an enum
+//! over `&[u32]`/`&[u64]` -- still a real Rust slice underneath, just one of
+//! two possible element widths.
+
+use std::marker::PhantomData;
+use std::os::raw::c_void;
+
+use graphblas_sys as ffi;
+
+use crate::{check, Context, GraphBlasType, Matrix, Result};
+
+/// One array unloaded from a `GxB_Container` component `GrB_Vector`: a raw
+/// pointer Rust now owns (per T-015-P, `GxB_Vector_unload`'s `handling`
+/// out-param reports `GrB_DEFAULT`/0 -- ownership transferred to the
+/// caller), plus enough bookkeeping to hand it back to GraphBLAS later
+/// (`memsize`) and to view it safely as a Rust slice (`n`, the element
+/// count). Not constructible or inspectable from outside this crate (all
+/// fields and constructors are private) -- `pub` only so it can appear
+/// inside the public [`IndexArray`] enum without a visibility warning; use
+/// [`IndexArray`]'s own accessor methods instead.
+pub struct RawArray<E> {
+    ptr: *mut c_void,
+    n: u64,
+    memsize: u64,
+    /// The exact `GrB_Type` GraphBLAS reported at unload time. Kept (rather
+    /// than assuming `GrB_UINT32`/`GrB_UINT64`) because `Ai`/`Ah` turn out
+    /// to be reported as the *signed* `GrB_INT32`/`GrB_INT64` in the real
+    /// 10.5.1 API, not `GrB_UINT32`/`GrB_UINT64` (found empirically while
+    /// building T-019''; see `docs/V0-SCAFFOLD-STATUS.md` §7) -- reloading
+    /// with the exact original type avoids relying on an assumption that
+    /// the two same-width types are interchangeable to `GxB_Vector_load`.
+    elem_type: ffi::GrB_Type,
+    _marker: PhantomData<E>,
+}
+
+impl<E> RawArray<E> {
+    fn as_slice(&self) -> &[E] {
+        if self.ptr.is_null() || self.n == 0 {
+            return &[];
+        }
+        // SAFETY: `self.ptr` was returned by `GxB_Vector_unload` for a
+        // vector of `self.n` elements of the C type matching `E` (checked
+        // by `unload_index_vector`/`unload_typed_vector` against the
+        // `ty` GraphBLAS reports), with ownership transferred to us
+        // (`handling == GrB_DEFAULT`, asserted at unload time). The
+        // pointer stays valid and this array is never mutated for as long
+        // as `self` (and thus the borrow below) lives -- published data is
+        // read-only by construction (D-33'').
+        unsafe { std::slice::from_raw_parts(self.ptr as *const E, self.n as usize) }
+    }
+
+    fn addr(&self) -> usize {
+        self.ptr as usize
+    }
+
+    /// Load this array back as a **read-only** `GrB_Vector`, using the
+    /// exact `elem_type` it was originally unloaded as.
+    fn load_readonly(&self) -> Result<ffi::GrB_Vector> {
+        let mut v: ffi::GrB_Vector = std::ptr::null_mut();
+        // SAFETY: `v` is a valid out-pointer.
+        let info = unsafe { ffi::GrB_Vector_new(&mut v, self.elem_type, self.n) };
+        check(info)?;
+        let mut ptr = self.ptr;
+        // SAFETY: `v` was just created with `self.elem_type`, the exact
+        // type this array was allocated as; `ptr` is valid for `self.n`
+        // elements of that type; `GxB_IS_READONLY` tells GraphBLAS to
+        // borrow rather than take ownership, matching the fact that
+        // `self`/`ptr` continues to be owned by our `CsrArena`.
+        let info = unsafe {
+            ffi::GxB_Vector_load(
+                v,
+                &mut ptr,
+                self.elem_type,
+                self.n,
+                self.memsize,
+                ffi::GxB_Option_Field::GxB_IS_READONLY as std::os::raw::c_int,
+                std::ptr::null_mut(),
+            )
+        };
+        check(info)?;
+        Ok(v)
+    }
+
+    /// Same as `load_readonly`, except ownership transfers to GraphBLAS
+    /// (`GrB_DEFAULT`) -- `self` must not be used again afterward (its
+    /// `ptr` is now owned by the returned vector).
+    fn reload_owned(&self) -> Result<ffi::GrB_Vector> {
+        let mut v: ffi::GrB_Vector = std::ptr::null_mut();
+        // SAFETY: `v` is a valid out-pointer.
+        let info = unsafe { ffi::GrB_Vector_new(&mut v, self.elem_type, self.n) };
+        check(info)?;
+        let mut ptr = self.ptr;
+        // SAFETY: `ptr` is valid for `self.n` elements of `self.elem_type`
+        // (the exact type this array was allocated as); `GrB_DEFAULT`
+        // transfers ownership to GraphBLAS.
+        let info = unsafe {
+            ffi::GxB_Vector_load(
+                v,
+                &mut ptr,
+                self.elem_type,
+                self.n,
+                self.memsize,
+                ffi::GrB_Desc_Value::GrB_DEFAULT as std::os::raw::c_int,
+                std::ptr::null_mut(),
+            )
+        };
+        check(info)?;
+        Ok(v)
+    }
+
+    /// Free this array through GraphBLAS's own allocator, symmetric with
+    /// how it was allocated -- see [`IndexArray::reclaim`] for why this
+    /// can't just be `Vec::from_raw_parts`+drop.
+    fn reclaim(&mut self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        let mut v: ffi::GrB_Vector = std::ptr::null_mut();
+        // SAFETY: `v` is a valid out-pointer; `GrB_UINT8` is a dummy
+        // element type used purely to size the call in bytes (`self
+        // .memsize`); this vector is freed immediately below without ever
+        // being read, so its declared type never matters.
+        let info = unsafe { ffi::GrB_Vector_new(&mut v, ffi::GrB_UINT8, self.memsize) };
+        if info != ffi::GrB_Info::GrB_SUCCESS {
+            // Nothing sound to do in a `Drop` path if even this tiny
+            // allocation fails; leak rather than double-free/UB.
+            return;
+        }
+        let mut ptr = self.ptr;
+        // SAFETY: `ptr` is valid for `self.memsize` bytes (its original
+        // unload reported exactly that); `GrB_DEFAULT` transfers ownership
+        // back to GraphBLAS, which frees it via `GrB_Vector_free` below.
+        let info = unsafe {
+            ffi::GxB_Vector_load(
+                v,
+                &mut ptr,
+                ffi::GrB_UINT8,
+                self.memsize,
+                self.memsize,
+                ffi::GrB_Desc_Value::GrB_DEFAULT as std::os::raw::c_int,
+                std::ptr::null_mut(),
+            )
+        };
+        if info == ffi::GrB_Info::GrB_SUCCESS {
+            self.ptr = std::ptr::null_mut();
+        }
+        // SAFETY: `v` is a valid, non-null `GrB_Vector` just created above;
+        // freeing it also frees the array now loaded into it.
+        unsafe {
+            ffi::GrB_Vector_free(&mut v);
+        }
+    }
+}
+
+/// Unload one `GrB_Vector` component of a `GxB_Container` into an owned
+/// [`RawArray<E>`], asserting both that ownership handed back is really
+/// ours (`GrB_DEFAULT`, not `GxB_IS_READONLY`) and that its reported type
+/// matches `E`.
+///
+/// # Safety
+/// `vector` must be a valid, non-null `GrB_Vector` (typically a
+/// `GxB_Container` component just populated by
+/// `GxB_unload_Matrix_into_Container`), and `expected_type` must be the
+/// correct `GrB_Type` for `E`.
+unsafe fn unload_typed_vector<E>(
+    vector: ffi::GrB_Vector,
+    expected_type: ffi::GrB_Type,
+) -> Result<RawArray<E>> {
+    let mut ptr: *mut c_void = std::ptr::null_mut();
+    let mut ty: ffi::GrB_Type = std::ptr::null_mut();
+    let mut n: u64 = 0;
+    let mut memsize: u64 = 0;
+    let mut handling: std::os::raw::c_int = 0;
+    // SAFETY: forwarded from the caller's contract on `vector`; all
+    // out-params are valid pointers to local variables.
+    let info = unsafe {
+        ffi::GxB_Vector_unload(
+            vector,
+            &mut ptr,
+            &mut ty,
+            &mut n,
+            &mut memsize,
+            &mut handling,
+            std::ptr::null_mut(),
+        )
+    };
+    check(info)?;
+    assert_eq!(
+        handling,
+        ffi::GrB_Desc_Value::GrB_DEFAULT as std::os::raw::c_int,
+        "GxB_Vector_unload returned handling={handling}, expected GrB_DEFAULT (0): \
+         Rust does not actually own this array, so treating it as such would be unsound"
+    );
+    assert_eq!(
+        ty, expected_type,
+        "GxB_Vector_unload reported a type that doesn't match the Rust type \
+         being unloaded into -- this would silently misinterpret raw bytes"
+    );
+    Ok(RawArray {
+        ptr,
+        n,
+        memsize,
+        elem_type: ty,
+        _marker: PhantomData,
+    })
+}
+
+/// One of `Ap`/`Ah`/`Ai`, at whatever integer width GraphBLAS actually
+/// chose for it (see this module's doc comment). Still a real Rust slice
+/// underneath either way -- `IndexArray` is just a two-case enum over
+/// which width that slice has, not an abstraction that hides FFI calls
+/// behind indexing.
+pub enum IndexArray {
+    /// 32-bit-indexed (GraphBLAS chose `GrB_UINT32` for this array).
+    U32(RawArray<u32>),
+    /// 64-bit-indexed (GraphBLAS chose `GrB_UINT64` for this array).
+    U64(RawArray<u64>),
+}
+
+impl IndexArray {
+    /// Unload a container's index component (`p`, `h`, or `i`), detecting
+    /// its actual bit width.
+    ///
+    /// **Correction found while building this (see
+    /// `docs/V0-SCAFFOLD-STATUS.md` §7):** `Ap`/`Ah` come back typed
+    /// `GrB_UINT32`/`GrB_UINT64` (as expected, since they're pointer/id
+    /// arrays), but `Ai` comes back typed **`GrB_INT32`/`GrB_INT64`**
+    /// (signed!) in the real 10.5.1 API -- not `GrB_UINT32`/`GrB_UINT64`.
+    /// Since column/row indices are always non-negative, the signed and
+    /// unsigned types share an identical bit layout for every value that
+    /// actually occurs, so this reads the raw bytes as `u32`/`u64`
+    /// regardless of which signedness was reported, while preserving the
+    /// *exact* reported `GrB_Type` in `elem_type` for reloading later
+    /// (rather than assuming the two same-width types are interchangeable
+    /// to `GxB_Vector_load`).
+    ///
+    /// # Safety
+    /// `vector` must be a valid, non-null `GrB_Vector` populated by
+    /// `GxB_unload_Matrix_into_Container`, with a 32- or 64-bit signed or
+    /// unsigned integer element type (true of every real `Ap`/`Ah`/`Ai`).
+    unsafe fn unload(vector: ffi::GrB_Vector) -> Result<Self> {
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut ty: ffi::GrB_Type = std::ptr::null_mut();
+        let mut n: u64 = 0;
+        let mut memsize: u64 = 0;
+        let mut handling: std::os::raw::c_int = 0;
+        // SAFETY: forwarded from the caller's contract; out-params are
+        // valid pointers to local variables.
+        let info = unsafe {
+            ffi::GxB_Vector_unload(
+                vector,
+                &mut ptr,
+                &mut ty,
+                &mut n,
+                &mut memsize,
+                &mut handling,
+                std::ptr::null_mut(),
+            )
+        };
+        check(info)?;
+        assert_eq!(
+            handling,
+            ffi::GrB_Desc_Value::GrB_DEFAULT as std::os::raw::c_int,
+            "GxB_Vector_unload returned handling={handling}, expected GrB_DEFAULT (0)"
+        );
+        // SAFETY: reading built-in, always-valid `GrB_Type` constants.
+        let (u32_ty, u64_ty, i32_ty, i64_ty) =
+            unsafe { (ffi::GrB_UINT32, ffi::GrB_UINT64, ffi::GrB_INT32, ffi::GrB_INT64) };
+        if ty == u32_ty || ty == i32_ty {
+            Ok(IndexArray::U32(RawArray {
+                ptr,
+                n,
+                memsize,
+                elem_type: ty,
+                _marker: PhantomData,
+            }))
+        } else if ty == u64_ty || ty == i64_ty {
+            Ok(IndexArray::U64(RawArray {
+                ptr,
+                n,
+                memsize,
+                elem_type: ty,
+                _marker: PhantomData,
+            }))
+        } else {
+            panic!(
+                "GxB_Vector_unload reported an index component type that is \
+                 none of GrB_UINT32/GrB_INT32/GrB_UINT64/GrB_INT64 (ty={ty:?}) \
+                 -- unexpected for Ap/Ah/Ai in the real 10.5.1 API"
+            )
+        }
+    }
+
+    fn n(&self) -> u64 {
+        match self {
+            IndexArray::U32(a) => a.n,
+            IndexArray::U64(a) => a.n,
+        }
+    }
+
+    fn addr(&self) -> usize {
+        match self {
+            IndexArray::U32(a) => a.addr(),
+            IndexArray::U64(a) => a.addr(),
+        }
+    }
+
+    /// Widened read of element `i`, for callers that don't care which
+    /// native width backs it (e.g. comparing tuples in a test).
+    pub fn get_u64(&self, i: usize) -> u64 {
+        match self {
+            IndexArray::U32(a) => a.as_slice()[i] as u64,
+            IndexArray::U64(a) => a.as_slice()[i],
+        }
+    }
+
+    /// `&[u32]`, if this array happens to be 32-bit-indexed.
+    pub fn as_u32_slice(&self) -> Option<&[u32]> {
+        match self {
+            IndexArray::U32(a) => Some(a.as_slice()),
+            IndexArray::U64(_) => None,
+        }
+    }
+
+    /// `&[u64]`, if this array happens to be 64-bit-indexed.
+    pub fn as_u64_slice(&self) -> Option<&[u64]> {
+        match self {
+            IndexArray::U64(a) => Some(a.as_slice()),
+            IndexArray::U32(_) => None,
+        }
+    }
+
+    /// # Safety
+    /// See `RawArray::load_readonly` -- the type is derived internally
+    /// from which variant `self` is, so it always matches.
+    fn load_readonly(&self) -> Result<ffi::GrB_Vector> {
+        match self {
+            IndexArray::U32(a) => a.load_readonly(),
+            IndexArray::U64(a) => a.load_readonly(),
+        }
+    }
+
+    /// # Safety
+    /// See `RawArray::reload_owned`.
+    fn reload_owned(&self) -> Result<ffi::GrB_Vector> {
+        match self {
+            IndexArray::U32(a) => a.reload_owned(),
+            IndexArray::U64(a) => a.reload_owned(),
+        }
+    }
+
+    fn reclaim(&mut self) {
+        match self {
+            IndexArray::U32(a) => a.reclaim(),
+            IndexArray::U64(a) => a.reclaim(),
+        }
+    }
+}
+
+/// A Rust-owned CSR/CSC arena: the `Ap`/`Ah`/`Ai`/`Ax` arrays D-33'' hands
+/// to Rust at publication time, kept alive for as long as a
+/// [`PublishedMatrix`] needs them.
+pub struct CsrArena<T: GraphBlasType> {
+    ap: IndexArray,
+    ah: Option<IndexArray>,
+    ai: IndexArray,
+    ax: RawArray<T>,
+    nrows: u64,
+    ncols: u64,
+    /// `GxB_HYPERSPARSE` (1) or `GxB_SPARSE` (2), as unloaded from the
+    /// container's `format` field.
+    format: i32,
+    /// Whether the matrix is "iso" (every stored entry has the same
+    /// value): if so, GraphBLAS compresses `Ax` down to a single element
+    /// regardless of `nnz`, and this must be preserved on reload/unload or
+    /// the container's `nvals`/`Ax` length become inconsistent
+    /// (`GrB_INVALID_VALUE`) -- found empirically while building this
+    /// (e.g. every `bool` "adjacency" matrix built purely from
+    /// `set_element(_, _, true)` is iso). See `docs/V0-SCAFFOLD-STATUS.md`
+    /// §7.
+    iso: bool,
+    /// Whether the container reported `jumbled` (indices within a vector
+    /// not sorted) at unload time -- preserved on reload for the same
+    /// reason as `iso`: hardcoding it to `false` when the source data was
+    /// actually jumbled left the reloaded matrix with pending work
+    /// (`GxB_WILL_WAIT == true`), failing the read-only "no pending work"
+    /// invariant. Found empirically while building this; see
+    /// `docs/V0-SCAFFOLD-STATUS.md` §7.
+    jumbled: bool,
+}
+
+impl<T: GraphBlasType> CsrArena<T> {
+    /// Row (or column, if `GrB_COLMAJOR`) pointers: `nvec + 1` entries.
+    pub fn ap(&self) -> &IndexArray {
+        &self.ap
+    }
+
+    /// Present-vector list (hypersparse only): `nvec` entries.
+    pub fn ah(&self) -> Option<&IndexArray> {
+        self.ah.as_ref()
+    }
+
+    /// Column (or row) indices: `nnz` entries.
+    pub fn ai(&self) -> &IndexArray {
+        &self.ai
+    }
+
+    /// Values: `nnz` entries.
+    pub fn ax(&self) -> &[T] {
+        self.ax.as_slice()
+    }
+
+    /// `GxB_HYPERSPARSE` (1) or `GxB_SPARSE` (2).
+    pub fn format(&self) -> i32 {
+        self.format
+    }
+
+    /// The `slot`-th vector's column (row) indices: `&Ai[Ap[slot]..
+    /// Ap[slot+1]]`, widened to `u64`. **This is the whole point of
+    /// D-33'':** a direct Rust slice read, no FFI call, no GraphBLAS
+    /// involvement at all -- `get_u64` on an `IndexArray` is a plain
+    /// indexing operation into a real `&[u32]`/`&[u64]`, just picking
+    /// which width to index based on what GraphBLAS actually produced.
+    ///
+    /// `slot` is a position in `0..nvec` (for a hypersparse matrix, the
+    /// *compressed* vector slot -- look it up via [`Self::ah`] first if you
+    /// need the corresponding row/col id; for sparse, `slot` is the row/col
+    /// id itself since every vector 0..nrows is present).
+    pub fn rows(&self, slot: usize) -> Vec<u64> {
+        let start = self.ap.get_u64(slot) as usize;
+        let end = self.ap.get_u64(slot + 1) as usize;
+        (start..end).map(|k| self.ai.get_u64(k)).collect()
+    }
+
+    /// Raw heap addresses of `Ap`/`Ai`/`Ax` (and `Ah`, if present), purely
+    /// for the T-014 round-trip test's "same underlying data" check --
+    /// comparing addresses is how that test observes the O(1)
+    /// pointer-move promise without needing a benchmark harness.
+    #[doc(hidden)]
+    pub fn raw_addrs(&self) -> (usize, Option<usize>, usize, usize) {
+        (
+            self.ap.addr(),
+            self.ah.as_ref().map(IndexArray::addr),
+            self.ai.addr(),
+            self.ax.addr(),
+        )
+    }
+}
+
+impl<T: GraphBlasType> Drop for CsrArena<T> {
+    fn drop(&mut self) {
+        // An arena is only ever dropped after its `PublishedMatrix`'s
+        // `GrB_Matrix` (which borrows these arrays read-only) has already
+        // been freed -- see `PublishedMatrix`'s field order (Rust drops
+        // struct fields in declaration order, and `matrix` is declared
+        // before `arena` there). If that invariant were ever violated,
+        // freeing here first would be a use-after-free from GraphBLAS's
+        // side; there is no cheap way to assert it from here, so it is
+        // enforced structurally instead.
+        //
+        // Freeing itself goes through GraphBLAS, not Rust's allocator: see
+        // `RawArray::reclaim`'s doc comment for why.
+        self.ap.reclaim();
+        if let Some(ah) = &mut self.ah {
+            ah.reclaim();
+        }
+        self.ai.reclaim();
+        self.ax.reclaim();
+    }
+}
+
+/// A published, **read-only** GraphBLAS matrix (D-33''/T-019''): backed by
+/// a Rust-owned [`CsrArena`], with the read-only guarantee enforced by the
+/// library itself (`GxB_IS_READONLY`) and asserted at publication time
+/// (§8 of `docs/design/03-topology-storage.md`).
+pub struct PublishedMatrix<T: GraphBlasType> {
+    /// Declared *before* `arena` so `matrix`'s `Drop` (which frees the
+    /// `GrB_Matrix`, releasing its borrow on `arena`'s buffers) runs first
+    /// -- see `CsrArena::drop`'s comment.
+    matrix: ffi::GrB_Matrix,
+    arena: CsrArena<T>,
+}
+
+// SAFETY: an opaque, read-only, uniquely-owned handle plus arrays this
+// struct alone owns; moving it to another thread with no concurrent access
+// from the original thread is sound, same reasoning as `Matrix<T>::Send`.
+// T-015-P additionally stress-tested *concurrent shared* access to exactly
+// this kind of object (see its report) -- `PublishedMatrix` itself is not
+// `Sync` here since v0 has no `Arc`-based sharing story yet (that's v1,
+// D-16), but nothing found there would block adding it later.
+unsafe impl<T: GraphBlasType> Send for PublishedMatrix<T> {}
+
+impl<T: GraphBlasType> PublishedMatrix<T> {
+    /// Direct Rust-side arena access (no FFI): `Ap`/`Ah`/`Ai`/`Ax` and
+    /// `rows(slot)`.
+    pub fn arena(&self) -> &CsrArena<T> {
+        &self.arena
+    }
+
+    /// Row count.
+    pub fn nrows(&self) -> u64 {
+        self.arena.nrows
+    }
+
+    /// Column count.
+    pub fn ncols(&self) -> u64 {
+        self.arena.ncols
+    }
+
+    /// Raw, read-only `GrB_Matrix` handle -- valid as an input to any
+    /// GraphBLAS method (`mxm`/`mxv`/etc.), never as an output.
+    pub fn as_raw(&self) -> ffi::GrB_Matrix {
+        self.matrix
+    }
+
+    /// Assert the read-only/no-pending-work/pinned-sparsity guarantees
+    /// `docs/design/03-topology-storage.md` §8 requires at publication.
+    /// [`publish`] already calls this before returning; exposed separately
+    /// so tests (and callers who want to re-check after passing the handle
+    /// through other code) can assert it independently.
+    pub fn assert_invariants(&self) -> Result<()> {
+        let mut readonly: i32 = 0;
+        // SAFETY: `self.matrix` is valid; `readonly` is a valid out-pointer.
+        let info = unsafe {
+            ffi::GrB_Matrix_get_INT32(
+                self.matrix,
+                &mut readonly,
+                ffi::GxB_Option_Field::GxB_IS_READONLY as std::os::raw::c_int,
+            )
+        };
+        check(info)?;
+        assert_eq!(readonly, 1, "published matrix must report GxB_IS_READONLY");
+
+        let mut will_wait: i32 = 0;
+        // SAFETY: see above.
+        let info = unsafe {
+            ffi::GrB_Matrix_get_INT32(
+                self.matrix,
+                &mut will_wait,
+                ffi::GxB_Option_Field::GxB_WILL_WAIT as std::os::raw::c_int,
+            )
+        };
+        check(info)?;
+        assert_eq!(will_wait, 0, "published matrix must have no pending work");
+
+        let mut status: i32 = 0;
+        // SAFETY: see above.
+        let info = unsafe {
+            ffi::GrB_Matrix_get_INT32(
+                self.matrix,
+                &mut status,
+                ffi::GxB_Option_Field::GxB_SPARSITY_STATUS as std::os::raw::c_int,
+            )
+        };
+        check(info)?;
+        assert!(
+            status == ffi::GxB_HYPERSPARSE as i32 || status == ffi::GxB_SPARSE as i32,
+            "published matrix must be HYPERSPARSE or SPARSE, got status={status}"
+        );
+        Ok(())
+    }
+
+    /// Reverse D-33''/T-019'': hand the arena's arrays back to a fresh,
+    /// **owned, mutable** `GrB_Matrix` -- O(1), the same pointer move as
+    /// publication, just in the other direction. Consumes `self`; the
+    /// caller now owns the data again via the returned [`Matrix<T>`].
+    pub fn unpublish(self) -> Result<Matrix<T>> {
+        // `self` is wrapped in `ManuallyDrop` so neither field runs through
+        // `PublishedMatrix::drop` (which would double-free `matrix`, freed
+        // manually below) or `CsrArena::drop` (which would free the very
+        // arrays this function is about to hand off to a new owner).
+        let mut this = std::mem::ManuallyDrop::new(self);
+
+        // SAFETY: `this.matrix` is a valid, non-null `GrB_Matrix` created
+        // by `publish`/a prior `unpublish`+`publish` cycle, not yet freed.
+        // Freed *first*, same ordering requirement as `CsrArena::drop`,
+        // before the arrays are reloaded as owned below.
+        unsafe {
+            ffi::GrB_Matrix_free(&mut this.matrix);
+        }
+
+        // SAFETY: `this` is `ManuallyDrop`, so `this.arena` will never be
+        // dropped through `this` again; reading it out by value here is
+        // the one and only place it moves.
+        let arena = unsafe { std::ptr::read(&this.arena) };
+
+        // SAFETY: `arena.ap`/`ah`/`ai` are valid `IndexArray`s whose
+        // internal type tag matches their real element type (established
+        // at unload time); ownership transfers to the freshly created
+        // vectors below (`GrB_DEFAULT`), so `arena`'s copies are never
+        // used again after this point.
+        let vp = arena.ap.reload_owned()?;
+        let vh = match &arena.ah {
+            Some(ah) => Some(ah.reload_owned()?),
+            None => None,
+        };
+        let vi = arena.ai.reload_owned()?;
+        let vx = arena.ax.reload_owned()?;
+
+        let mut container: ffi::GxB_Container = std::ptr::null_mut();
+        // SAFETY: `container` is a valid out-pointer.
+        let info = unsafe { ffi::GxB_Container_new(&mut container) };
+        check(info)?;
+
+        // SAFETY: `container` was just created by `GxB_Container_new`, so
+        // dereferencing it to set fields is valid; `vp`/`vh`/`vi`/`vx` are
+        // valid `GrB_Vector` handles just created above.
+        unsafe {
+            (*container).nrows = arena.nrows;
+            (*container).ncols = arena.ncols;
+            (*container).nvals = arena.ai.n();
+            (*container).format = arena.format;
+            (*container).p = vp;
+            (*container).h = vh.unwrap_or(std::ptr::null_mut());
+            (*container).i = vi;
+            (*container).x = vx;
+            (*container).iso = arena.iso;
+            (*container).jumbled = arena.jumbled;
+        }
+
+        // `arena`'s `Ap`/`Ah`/`Ai`/`Ax` pointers have all had their
+        // ownership transferred to `vp`/`vh`/`vi`/`vx` above (`GrB_DEFAULT`
+        // in `reload_owned`); letting `arena` drop normally here would run
+        // `CsrArena::drop`'s `reclaim`, freeing that same memory a second
+        // time (a real use-after-free/double-free found while building
+        // this -- it reliably crashed with SIGTRAP from the allocator's
+        // own corruption check). `arena` must never be dropped past this
+        // point.
+        std::mem::forget(arena);
+
+        let mut new_handle: ffi::GrB_Matrix = std::ptr::null_mut();
+        // SAFETY: `new_handle` is a valid out-pointer; `T::grb_type()`
+        // requires initialization, which having reached this point (via a
+        // `PublishedMatrix<T>` that could only be built after `T::grb_type`
+        // was already used) attests to.
+        let info = unsafe { ffi::GrB_Matrix_new(&mut new_handle, T::grb_type(), 0, 0) };
+        check(info)?;
+        // SAFETY: `new_handle` is a freshly created matrix; `container` is
+        // fully populated above.
+        let info = unsafe {
+            ffi::GxB_load_Matrix_from_Container(new_handle, container, std::ptr::null_mut())
+        };
+        check(info)?;
+
+        // SAFETY: `container` is valid and no longer needed after loading.
+        unsafe {
+            ffi::GxB_Container_free(&mut container);
+        }
+
+        // SAFETY: `new_handle` is a valid, non-null `GrB_Matrix` of type
+        // `T::grb_type()`, uniquely owned by this call.
+        Ok(unsafe { Matrix::from_raw(new_handle) })
+    }
+}
+
+impl<T: GraphBlasType> Drop for PublishedMatrix<T> {
+    fn drop(&mut self) {
+        if !self.matrix.is_null() {
+            // SAFETY: `self.matrix` is valid and not yet freed; freeing it
+            // drops GraphBLAS's borrow on `self.arena`'s buffers, which is
+            // why this field is declared (and thus dropped) before `arena`.
+            unsafe {
+                ffi::GrB_Matrix_free(&mut self.matrix);
+            }
+        }
+    }
+}
+
+/// D-32'': disable `GxB_HYPER_HASH` globally, once per process, so a
+/// published hypersparse matrix (whose hyper-hash `Y` is deliberately not
+/// carried across publication -- see `docs/design/03-topology-storage.md`
+/// §4) never triggers a lazy hash rebuild on a read-only object. Per
+/// T015P-REPORT.md, the real mechanism is `GrB_Global_set_Scalar` with an
+/// `INT64` scalar (the plain `GrB_get`/`GrB_set` macros have no direct
+/// `int64` case for this global option).
+fn disable_hyper_hash_globally(_ctx: &Context) -> Result<()> {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    static RESULT: std::sync::atomic::AtomicI32 =
+        std::sync::atomic::AtomicI32::new(ffi::GrB_Info::GrB_SUCCESS as i32);
+    ONCE.call_once(|| {
+        let mut scalar: ffi::GrB_Scalar = std::ptr::null_mut();
+        // SAFETY: `scalar` is a valid out-pointer.
+        let info = unsafe { ffi::GrB_Scalar_new(&mut scalar, ffi::GrB_INT64) };
+        if info != ffi::GrB_Info::GrB_SUCCESS {
+            RESULT.store(info as i32, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        // SAFETY: `scalar` was just created with type `GrB_INT64`.
+        let info = unsafe { ffi::GrB_Scalar_setElement_INT64(scalar, 0) };
+        if info == ffi::GrB_Info::GrB_SUCCESS {
+            // SAFETY: `GrB_GLOBAL` is a process-lifetime built-in handle;
+            // `scalar` is valid and holds an `INT64` value.
+            let info = unsafe {
+                ffi::GrB_Global_set_Scalar(
+                    ffi::GrB_GLOBAL,
+                    scalar,
+                    ffi::GxB_Option_Field::GxB_HYPER_HASH as std::os::raw::c_int,
+                )
+            };
+            RESULT.store(info as i32, std::sync::atomic::Ordering::SeqCst);
+        } else {
+            RESULT.store(info as i32, std::sync::atomic::Ordering::SeqCst);
+        }
+        // SAFETY: `scalar` is valid and no longer needed.
+        unsafe {
+            ffi::GrB_Scalar_free(&mut scalar);
+        }
+    });
+    let stored = RESULT.load(std::sync::atomic::Ordering::SeqCst);
+    if stored == ffi::GrB_Info::GrB_SUCCESS as i32 {
+        Ok(())
+    } else {
+        // SAFETY: `stored` was written from a real `GrB_Info` value above.
+        Err(crate::GraphBlasError(unsafe {
+            std::mem::transmute::<i32, ffi::GrB_Info>(stored)
+        }))
+    }
+}
+
+/// Publish an owned, mutable [`Matrix<T>`] as a read-only
+/// [`PublishedMatrix`] (D-33''/T-019''): `wait(MATERIALIZE)` →
+/// `GxB_unload_Matrix_into_Container` → Rust takes ownership of
+/// `Ap`/`Ah`/`Ai`/`Ax` → load each array back as a **read-only**
+/// `GrB_Vector` → assemble a new read-only `GrB_Matrix` via
+/// `GxB_load_Matrix_from_Container`.
+///
+/// Also implements D-32'' (disable `GxB_HYPER_HASH` globally, once) and
+/// asserts the §8 publication invariants before returning.
+pub fn publish<T: GraphBlasType>(ctx: &Context, mut m: Matrix<T>) -> Result<PublishedMatrix<T>> {
+    disable_hyper_hash_globally(ctx)?;
+
+    // Pin the format so it can never silently flip to bitmap/full (D-33''
+    // §1 step 3) -- must happen before `wait` so the materialized form is
+    // already in the pinned format.
+    m.set_sparsity_control((ffi::GxB_HYPERSPARSE | ffi::GxB_SPARSE) as i32)?;
+    m.wait()?;
+
+    let mut container: ffi::GxB_Container = std::ptr::null_mut();
+    // SAFETY: `container` is a valid out-pointer.
+    let info = unsafe { ffi::GxB_Container_new(&mut container) };
+    check(info)?;
+
+    // SAFETY: `m.as_raw()` is valid, materialized, non-jumbled (per
+    // `wait` above); `container` is freshly created.
+    let info = unsafe {
+        ffi::GxB_unload_Matrix_into_Container(m.as_raw(), container, std::ptr::null_mut())
+    };
+    check(info)?;
+
+    // SAFETY: `container` was just populated by the unload above, so
+    // dereferencing it to read fields is valid.
+    let (nrows, ncols, format, iso, jumbled, p_handle, h_handle, i_handle, x_handle) = unsafe {
+        (
+            (*container).nrows,
+            (*container).ncols,
+            (*container).format,
+            (*container).iso,
+            (*container).jumbled,
+            (*container).p,
+            (*container).h,
+            (*container).i,
+            (*container).x,
+        )
+    };
+    let is_hyper = format == ffi::GxB_HYPERSPARSE as i32;
+
+    // SAFETY: `p_handle` is a valid, non-null `GrB_Vector` populated by
+    // the unload above (`GxB_unload_Matrix_into_Container` always
+    // produces `p`).
+    let ap = unsafe { IndexArray::unload(p_handle)? };
+    let ah = if is_hyper {
+        // SAFETY: `h_handle` is valid and non-null since `is_hyper` is
+        // true (only then does `GxB_unload_Matrix_into_Container`
+        // populate `h`).
+        Some(unsafe { IndexArray::unload(h_handle)? })
+    } else {
+        None
+    };
+    // SAFETY: `i_handle` is a valid, non-null `GrB_Vector` populated by
+    // the unload above.
+    let ai = unsafe { IndexArray::unload(i_handle)? };
+    // SAFETY: `x_handle` is a valid `GrB_Vector` populated by the unload
+    // above, of type `T::grb_type()` (it was the value array of a
+    // `Matrix<T>`).
+    let ax = unsafe { unload_typed_vector::<T>(x_handle, T::grb_type())? };
+
+    // The component vectors are now empty shells (their arrays were moved
+    // out above); free them, then the container header.
+    let mut p_handle = p_handle;
+    let mut h_handle = h_handle;
+    let mut i_handle = i_handle;
+    let mut x_handle = x_handle;
+    // SAFETY: all four are valid, non-null `GrB_Vector`s (from `container`,
+    // still alive), each freeable exactly once; `container` is valid and
+    // no longer needed once its components are freed.
+    unsafe {
+        ffi::GrB_Vector_free(&mut p_handle);
+        if is_hyper {
+            ffi::GrB_Vector_free(&mut h_handle);
+        }
+        ffi::GrB_Vector_free(&mut i_handle);
+        ffi::GrB_Vector_free(&mut x_handle);
+        ffi::GxB_Container_free(&mut container);
+    }
+
+    // `m` (the now-emptied original matrix) is dropped normally here,
+    // freeing its (empty) handle.
+    drop(m);
+
+    let arena = CsrArena::<T> {
+        ap,
+        ah,
+        ai,
+        ax,
+        nrows,
+        ncols,
+        format,
+        iso,
+        jumbled,
+    };
+
+    // Rebuild a fresh read-only matrix from the arena, exactly as `docs/
+    // design/03-topology-storage.md` §1 step 1-2 describes.
+    // SAFETY: `arena`'s arrays are valid for their declared lengths and
+    // remain valid (and unmutated) for as long as the resulting vectors
+    // and matrix are used -- guaranteed by `arena` outliving `matrix` in
+    // `PublishedMatrix`'s field order.
+    let vp = arena.ap.load_readonly()?;
+    let vh = match &arena.ah {
+        Some(ah) => Some(ah.load_readonly()?),
+        None => None,
+    };
+    let vi = arena.ai.load_readonly()?;
+    let vx = arena.ax.load_readonly()?;
+
+    let mut container: ffi::GxB_Container = std::ptr::null_mut();
+    // SAFETY: `container` is a valid out-pointer.
+    let info = unsafe { ffi::GxB_Container_new(&mut container) };
+    check(info)?;
+    // SAFETY: `container` was just created; `vp`/`vh`/`vi`/`vx` are valid.
+    unsafe {
+        (*container).nrows = arena.nrows;
+        (*container).ncols = arena.ncols;
+        (*container).nvals = arena.ai.n();
+        (*container).format = arena.format;
+        (*container).p = vp;
+        (*container).h = vh.unwrap_or(std::ptr::null_mut());
+        (*container).i = vi;
+        (*container).x = vx;
+        (*container).iso = arena.iso;
+        (*container).jumbled = arena.jumbled;
+    }
+
+    let mut matrix: ffi::GrB_Matrix = std::ptr::null_mut();
+    // SAFETY: `matrix` is a valid out-pointer; `T::grb_type()` is valid.
+    let info = unsafe { ffi::GrB_Matrix_new(&mut matrix, T::grb_type(), 0, 0) };
+    check(info)?;
+    // SAFETY: `matrix` is freshly created; `container` is fully populated
+    // with read-only components above.
+    let info =
+        unsafe { ffi::GxB_load_Matrix_from_Container(matrix, container, std::ptr::null_mut()) };
+    check(info)?;
+    // SAFETY: `container` is valid and no longer needed.
+    unsafe {
+        ffi::GxB_Container_free(&mut container);
+    }
+
+    // `GxB_load_Matrix_from_Container` can leave a freshly assembled
+    // hypersparse matrix with pending work (`GxB_WILL_WAIT == true`) --
+    // found empirically while building this: the read-only guarantee
+    // itself is already established (T015-P confirmed `wait` on a
+    // read-only object is a harmless no-op), but the "no pending work"
+    // half of §8's invariant needs this explicit `wait` first, since load
+    // doesn't materialize on its own. See `docs/V0-SCAFFOLD-STATUS.md` §7.
+    // SAFETY: `matrix` is a valid, freshly loaded `GrB_Matrix`.
+    let info =
+        unsafe { ffi::GrB_Matrix_wait(matrix, ffi::GrB_WaitMode::GrB_MATERIALIZE as i32) };
+    check(info)?;
+
+    let published = PublishedMatrix { matrix, arena };
+    published.assert_invariants()?;
+    Ok(published)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Context;
+
+    fn small_bool_matrix(ctx: &Context) -> Matrix<bool> {
+        let mut m = Matrix::<bool>::new(ctx, 5, 5).unwrap();
+        m.set_element(0, 1, true).unwrap();
+        m.set_element(0, 4, true).unwrap();
+        m.set_element(2, 0, true).unwrap();
+        m.set_element(2, 3, true).unwrap();
+        m.set_element(4, 4, true).unwrap();
+        m
+    }
+
+    #[test]
+    fn publish_reports_readonly_and_pinned_sparsity() {
+        let ctx = Context::new();
+        let m = small_bool_matrix(&ctx);
+        let published = publish(&ctx, m).unwrap();
+        published.assert_invariants().unwrap();
+        assert_eq!(published.nrows(), 5);
+        assert_eq!(published.ncols(), 5);
+        // A 5x5 matrix's indices comfortably fit in 32 bits -- confirms
+        // this module's width-detection path picks that up correctly
+        // rather than assuming 64-bit.
+        assert!(published.arena().ai().as_u32_slice().is_some());
+    }
+
+    #[test]
+    fn published_setelement_via_raw_ffi_is_refused_readonly() {
+        let ctx = Context::new();
+        let m = small_bool_matrix(&ctx);
+        let published = publish(&ctx, m).unwrap();
+
+        // The actual point of D-33'': attempt a mutation directly on the
+        // raw handle and confirm the library itself refuses it.
+        // SAFETY: `published.as_raw()` is a valid `GrB_Matrix` handle;
+        // `GrB_Matrix_setElement_BOOL` is a normal, safe-to-call FFI
+        // function that either succeeds or returns an error code -- it
+        // does not corrupt memory on a read-only target, it just refuses.
+        let info = unsafe { ffi::GrB_Matrix_setElement_BOOL(published.as_raw(), true, 1, 1) };
+        assert_eq!(
+            info,
+            ffi::GrB_Info::GxB_OUTPUT_IS_READONLY,
+            "expected GxB_OUTPUT_IS_READONLY (-7003), got {info:?}"
+        );
+    }
+
+    #[test]
+    fn rows_accessor_matches_hand_built_matrix() {
+        let ctx = Context::new();
+        // A small, deliberately hand-traceable matrix: row 0 -> {1, 4},
+        // row 2 -> {0, 3}, row 4 -> {4}. Rows 1 and 3 are empty.
+        let m = small_bool_matrix(&ctx);
+        let published = publish(&ctx, m).unwrap();
+        let arena = published.arena();
+
+        // Sparse (non-hypersparse) format for a 5x5 matrix at this nnz is
+        // the expected default; every row 0..5 is present as its own slot.
+        assert_eq!(arena.format(), ffi::GxB_SPARSE as i32);
+        assert!(arena.ah().is_none());
+
+        let mut row0 = arena.rows(0);
+        row0.sort();
+        assert_eq!(row0, vec![1u64, 4]);
+
+        assert!(arena.rows(1).is_empty());
+
+        let mut row2 = arena.rows(2);
+        row2.sort();
+        assert_eq!(row2, vec![0u64, 3]);
+
+        assert!(arena.rows(3).is_empty());
+        assert_eq!(arena.rows(4), vec![4u64]);
+    }
+
+    #[test]
+    fn unpublish_round_trips_to_the_same_entries() {
+        let ctx = Context::new();
+        let m = small_bool_matrix(&ctx);
+        let mut before: Vec<(u64, u64, bool)> = {
+            let (r, c, v) = m.extract_tuples().unwrap();
+            r.into_iter()
+                .zip(c)
+                .zip(v)
+                .map(|((r, c), v)| (r, c, v))
+                .collect()
+        };
+        before.sort();
+
+        let published = publish(&ctx, m).unwrap();
+        let mut owned_again = published.unpublish().unwrap();
+        owned_again.wait().unwrap();
+
+        let mut after: Vec<(u64, u64, bool)> = {
+            let (r, c, v) = owned_again.extract_tuples().unwrap();
+            r.into_iter()
+                .zip(c)
+                .zip(v)
+                .map(|((r, c), v)| (r, c, v))
+                .collect()
+        };
+        after.sort();
+
+        assert_eq!(
+            before, after,
+            "unpublish must round-trip to identical entries"
+        );
+    }
+
+    #[test]
+    fn publish_unpublish_publish_reuses_the_same_arrays() {
+        // O(1) publication is a pointer move, not a copy -- confirm the
+        // arena's underlying addresses survive a full publish -> unpublish
+        // -> publish cycle unchanged, and note the timing (not a strict
+        // benchmark, per the task, but easy to observe here).
+        let ctx = Context::new();
+        let m = small_bool_matrix(&ctx);
+
+        let published1 = publish(&ctx, m).unwrap();
+        let addrs1 = published1.arena().raw_addrs();
+
+        let t0 = std::time::Instant::now();
+        let owned = published1.unpublish().unwrap();
+        let unpublish_elapsed = t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let published2 = publish(&ctx, owned).unwrap();
+        let publish_elapsed = t1.elapsed();
+        let addrs2 = published2.arena().raw_addrs();
+
+        assert_eq!(
+            addrs1, addrs2,
+            "expected the same Ap/Ah/Ai/Ax heap addresses after a full \
+             publish -> unpublish -> publish cycle (O(1) pointer moves, no copy)"
+        );
+        eprintln!(
+            "publish/unpublish round-trip timing (informational, not a strict benchmark): \
+             unpublish={unpublish_elapsed:?}, republish={publish_elapsed:?}"
+        );
+    }
+
+    /// D-33''/T-014 ask for support across both 32- and 64-bit index
+    /// widths. GraphBLAS itself picks the width from actual dimensions
+    /// (see this module's doc comment) -- a huge-dimension, sparsely
+    /// populated matrix (matching T015-P's own harness, which used
+    /// ~2^40-scale dimensions to force real 64-bit indexing) exercises the
+    /// `IndexArray::U64` path; the small matrices above exercise `U32`.
+    #[test]
+    fn huge_dimensions_produce_real_64_bit_indices() {
+        let ctx = Context::new();
+        let huge = 1u64 << 40;
+        let mut m = Matrix::<bool>::new(&ctx, huge, huge).unwrap();
+        m.set_element(5, 7, true).unwrap();
+        m.set_element(huge - 1, huge - 1, true).unwrap();
+        m.wait().unwrap();
+
+        let published = publish(&ctx, m).unwrap();
+        assert_eq!(published.nrows(), huge);
+        let arena = published.arena();
+        assert!(
+            arena.ai().as_u64_slice().is_some(),
+            "expected 64-bit-indexed Ai for a matrix with 2^40-scale dimensions"
+        );
+
+        // The row-lookup accessor still works correctly regardless of the
+        // underlying width.
+        let mut row5 = arena.rows_by_id(&published, 5);
+        row5.sort();
+        assert_eq!(row5, vec![7u64]);
+    }
+
+    #[test]
+    fn round_trip_property_build_unload_reload_extract_tuples() {
+        // T-014's requested round-trip property test: build a matrix via
+        // setElement calls, publish (which unloads into a container and
+        // reloads read-only), unpublish (reload owned), and confirm
+        // extractTuples output is identical to the original.
+        let ctx = Context::new();
+        let mut m = Matrix::<f64>::new(&ctx, 20, 20).unwrap();
+        let pairs = [(0u64, 0u64, 1.0), (3, 4, 2.5), (19, 0, 9.9), (10, 10, -1.0)];
+        for (r, c, v) in pairs {
+            m.set_element(r, c, v).unwrap();
+        }
+        m.wait().unwrap();
+        let mut expected: Vec<(u64, u64, i64)> = {
+            let (r, c, v) = m.extract_tuples().unwrap();
+            r.into_iter()
+                .zip(c)
+                .zip(v)
+                .map(|((r, c), v)| (r, c, (v * 10.0) as i64))
+                .collect()
+        };
+        expected.sort();
+
+        let published = publish(&ctx, m).unwrap();
+        let mut roundtripped = published.unpublish().unwrap();
+        roundtripped.wait().unwrap();
+        let mut got: Vec<(u64, u64, i64)> = {
+            let (r, c, v) = roundtripped.extract_tuples().unwrap();
+            r.into_iter()
+                .zip(c)
+                .zip(v)
+                .map(|((r, c), v)| (r, c, (v * 10.0) as i64))
+                .collect()
+        };
+        got.sort();
+        assert_eq!(expected, got);
+    }
+
+    // Test-only helper: `rows(slot)` assumes `slot` is already a vector
+    // slot (== row id for sparse format); for a hypersparse matrix, the
+    // corresponding slot for a given row id has to be found via `ah`
+    // first. Exercised here to prove `rows`/`ah` compose correctly even
+    // though v0's small matrices above stay in sparse (non-hypersparse)
+    // format.
+    impl<T: GraphBlasType> CsrArena<T> {
+        fn slot_for_row(&self, row: u64) -> Option<usize> {
+            match self.ah() {
+                None => Some(row as usize),
+                Some(ah) => (0..ah.n() as usize).find(|&i| ah.get_u64(i) == row),
+            }
+        }
+    }
+    trait RowsById<T: GraphBlasType> {
+        fn rows_by_id(&self, published: &PublishedMatrix<T>, row: u64) -> Vec<u64>;
+    }
+    impl<T: GraphBlasType> RowsById<T> for CsrArena<T> {
+        fn rows_by_id(&self, published: &PublishedMatrix<T>, row: u64) -> Vec<u64> {
+            let _ = published;
+            match self.slot_for_row(row) {
+                Some(slot) => self.rows(slot),
+                None => Vec::new(),
+            }
+        }
+    }
+}
