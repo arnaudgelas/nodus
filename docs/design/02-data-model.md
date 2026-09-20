@@ -19,14 +19,25 @@ VertexId = gen:u24 << 40 | slot:u40        EdgeId likewise
 
 One `EdgeId` space covers binary edges and hyperedges (D-12).
 
-## 2. Dimension policy (D-10) — P-decides (S-02); default fixed
+## 2. Dimension policy (D-10') — Decided: (B), doubling capacity
 
 All matrices share the vertex dimension; `H_{T,r}` additionally has the edge dimension.
 
+**S-02 (Phase P) disconfirmed the plan's original default at every scale reached** (5k–2M
+vertices, a 40× range): candidate B won traversal (1.2–24×) and memory (~30–35% less) at
+every point, with a structural reason more scale can't fix it — candidate A's fixed
+dimension forces `hypersparse` classification regardless of realized `|V|`, so the
+crossover its rationale expects needs `|V|` itself near the billions, unreachable by
+testing. **T-020/T-021 implement candidate B.** This reverses the original preference on
+the "wins on current traversal/memory" claim; the "never resizes" claim for (A) is not
+disputed, just judged not worth its measured cost. Reversible if real production-scale
+(10⁸+) data says otherwise, or if the owner overrides — see `docs/design/decision-log.md`
+D-10'.
+
 | Candidate | Mechanism | Trade |
 |---|---|---|
-| **(A) preferred** fixed dimension 2³¹−1, hypersparse | Memory is O(nvec), never O(dimension). **No resize, ever** — no stop-the-world growth, no capacity ratchet under churn. Frontiers stay sparse; global analytics run on compacted live views, so dense O(dimension) vectors never exist. | Row lookup is an `Ah` binary search (or hyper-hash); some kernels lose bitmap/full fast paths. |
-| (B) capacity = next power of two ≥ \|V\|, doubled on growth | Bitmap/full fast paths available. | Doubling at 10⁸ edges is a 10–25 s stop-the-world with 3× memory. Kept only if (A) measurably loses on traversal. |
+| **(B) — implemented** capacity = next power of two ≥ \|V\|, doubled on growth | Wins traversal and memory at every scale S-02 tested. Bitmap/full fast paths available. | Doubling at 10⁸ edges is a 10–25 s stop-the-world with 3× memory — **not yet measured at this scale**; S-02 only reached 2M vertices before real swapping began on the test machine. This is the main open risk of the decision. |
+| (A) fixed dimension 2³¹−1, hypersparse — kept as a documented alternative, not implemented | Memory is O(nvec), never O(dimension). **No resize, ever.** | Row lookup is an `Ah` binary search (or hyper-hash); loses bitmap/full fast paths; disconfirmed on traversal/memory at every scale actually tested. |
 
 Both keep 32-bit indices (dims and nvals < 2³¹). Slot-adjacent Rust structures
 (`slot → gen`, label vectors, column chunks) are sized by the highest slot in use and
