@@ -273,6 +273,30 @@ impl Snapshot {
     pub fn column(&self, name: &str) -> Option<&Column> {
         self.columns.get(name)
     }
+
+    /// Every declared structural relation, by name. Added for D-24 (checkpoint save,
+    /// `nodus-store`'s `checkpoint` module): a checkpoint writer needs to enumerate *every*
+    /// relation/column a snapshot holds, not just look one up by a name it already knows --
+    /// there is no catalog type yet (see this module's own doc comment) for the writer to
+    /// get that list from any other way.
+    pub fn structural_iter(&self) -> impl Iterator<Item = (&str, &PublishedStructuralRelation)> {
+        self.structural.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Every declared identified relation, by name. See [`Self::structural_iter`].
+    pub fn identified_iter(&self) -> impl Iterator<Item = (&str, &PublishedIdentifiedRelation)> {
+        self.identified.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Every declared hyper-relation, by name. See [`Self::structural_iter`].
+    pub fn hyper_iter(&self) -> impl Iterator<Item = (&str, &PublishedHyperRelation)> {
+        self.hyper.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Every declared property column, by name. See [`Self::structural_iter`].
+    pub fn column_iter(&self) -> impl Iterator<Item = (&str, &Column)> {
+        self.columns.iter().map(|(k, v)| (k.as_str(), v))
+    }
 }
 
 /// The **mutable** working copy a [`Database::commit`] mutation closure actually operates on

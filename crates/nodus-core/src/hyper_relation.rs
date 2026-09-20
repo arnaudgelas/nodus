@@ -507,6 +507,16 @@ impl PublishedHyperRelation {
             .ok_or_else(|| HyperRelationError::UnknownRole(role.to_string()))
     }
 
+    /// The published incidence matrix for `role`, or `None` if `role` isn't declared here.
+    /// Added for D-24 (checkpoint save, `nodus-store`'s `checkpoint` module): the checkpoint
+    /// writer streams each role's on-disk CSR image directly from its
+    /// `PublishedMatrix::arena()` (per `docs/design/05-persistence.md` §1's `inc/<T>/<r>`
+    /// files), which requires a public accessor rather than this module's internal
+    /// `Result`-returning `matrix` helper.
+    pub fn role_matrix(&self, role: &str) -> Option<&PublishedMatrix<bool>> {
+        self.role_matrices.get(role)
+    }
+
     /// Whether `vertex` plays `role` in `hyperedge`.
     pub fn is_member(
         &self,
@@ -608,6 +618,42 @@ impl HyperRelation {
             edge_capacity: self.edge_capacity,
             guard,
         })
+    }
+
+    /// Rebuilds a hyper-relation directly from a per-role `(v_idx, e_idx)` entry list at
+    /// given capacities, bypassing `add_member`/the vertex and edge allocators entirely.
+    ///
+    /// Added for D-24 (checkpoint load): mirrors
+    /// [`crate::relation::StructuralRelation::from_entries`]'s rationale. `roles` declares
+    /// this hyper-relation's roles (in order, exactly as [`HyperRelation::new`] would);
+    /// `entries` supplies each role's membership pairs, keyed by role name -- a role
+    /// declared in `roles` with no corresponding `entries` key is left with no memberships
+    /// (equivalent to an empty `Vec`), matching a freshly-created role that nothing has
+    /// populated yet.
+    pub fn from_role_entries(
+        ctx: &Context,
+        roles: &[&str],
+        vertex_capacity: u64,
+        edge_capacity: u64,
+        entries: impl IntoIterator<Item = (String, Vec<(u64, u64)>)>,
+    ) -> Result<Self> {
+        let mut rel = Self::new(ctx, roles)?;
+        rel.ensure_vertex_capacity(grown_capacity(
+            INITIAL_VERTEX_CAPACITY,
+            vertex_capacity.max(INITIAL_VERTEX_CAPACITY),
+        ))?;
+        rel.ensure_edge_capacity(grown_capacity(
+            INITIAL_EDGE_CAPACITY,
+            edge_capacity.max(INITIAL_EDGE_CAPACITY),
+        ))?;
+        for (role, pairs) in entries {
+            let matrix = rel.matrix_mut(&role)?;
+            for (v_idx, e_idx) in pairs {
+                matrix.set_element(v_idx, e_idx, true)?;
+            }
+            matrix.wait()?;
+        }
+        Ok(rel)
     }
 }
 

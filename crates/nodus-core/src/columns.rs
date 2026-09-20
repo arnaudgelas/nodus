@@ -505,6 +505,27 @@ impl Column {
             ChunkStorage::Any(a) => a[offset].clone(),
         })
     }
+
+    /// Writes `value` at raw slot index `idx` -- equivalent to
+    /// `self.set(Slot::from_index(idx), value)`, exposed publicly because
+    /// `Slot::from_index` is crate-private and a checkpoint loader (D-24, `nodus-store`'s
+    /// `checkpoint` module) restores column entries before any `SlotAllocator` in the
+    /// checkpoint has necessarily minted a matching live `Id` -- it only has the raw index a
+    /// checkpoint's column file recorded.
+    pub fn set_at_index(&mut self, idx: u64, value: Value) {
+        self.set(Slot::from_index(idx), value);
+    }
+
+    /// Iterates every currently-valid (not never-written, not explicitly `Null`) `(slot
+    /// index, value)` pair, in ascending index order. Added for D-24 (checkpoint save):
+    /// writing a column's checkpoint file needs to enumerate its entries without a live
+    /// `SlotAllocator`/`Slot` on hand, just the raw indices [`Self::set_at_index`] restores
+    /// from later. O(allocated capacity), not O(live entries) -- acceptable for a checkpoint
+    /// write, which is already O(state size) end to end.
+    pub fn iter_entries(&self) -> impl Iterator<Item = (u64, Value)> + '_ {
+        let total = self.chunks.len() as u64 * CHUNK_SIZE as u64;
+        (0..total).filter_map(move |idx| self.get(Slot::from_index(idx)).map(|v| (idx, v)))
+    }
 }
 
 #[cfg(test)]

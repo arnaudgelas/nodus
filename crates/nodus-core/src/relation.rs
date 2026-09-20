@@ -377,6 +377,15 @@ impl PublishedStructuralRelation {
         self.capacity
     }
 
+    /// The published matrix backing this relation. Added for D-24 (checkpoint save,
+    /// `nodus-store`'s `checkpoint` module): the checkpoint writer streams a relation's
+    /// on-disk CSR image directly from `PublishedMatrix::arena()`'s `Ap`/`Ah`/`Ai`/`Ax`
+    /// arrays (per `docs/design/05-persistence.md` §1), which requires reaching this field
+    /// from outside `relation.rs`.
+    pub fn matrix(&self) -> &PublishedMatrix<bool> {
+        &self.matrix
+    }
+
     /// Whether edge `s -> t` exists. Identical logic to
     /// [`StructuralRelation::has_edge`], reading through `PublishedMatrix::extract_element`
     /// instead of `Matrix::extract_element` -- covered by `PublishedMatrix`'s own `Sync`
@@ -471,6 +480,32 @@ impl StructuralRelation {
             capacity: self.capacity,
             guard,
         })
+    }
+
+    /// Rebuilds a structural relation directly from a full `(s_idx, t_idx)` entry list at a
+    /// given `capacity`, bypassing `add_edge`/the vertex allocator entirely.
+    ///
+    /// Added for D-24 (checkpoint load, `nodus-store`'s `checkpoint` module): a checkpoint's
+    /// on-disk matrix image already records the exact entries a relation had at save time
+    /// (decoded from the same `PublishedMatrix::arena()` arrays [`PublishedStructuralRelation
+    /// ::matrix`] exposes for save) -- replaying them through `add_edge` would additionally
+    /// require a live, already-restored `VertexSlotAllocator` whose ids resolve to these
+    /// exact slots, which is circular during a fresh load. `capacity` is grown to at least
+    /// [`INITIAL_CAPACITY`] and up to the next power of two >= `capacity` via the same
+    /// [`grown_capacity`] doubling policy every other constructor uses, so a restored
+    /// relation's capacity invariant (always a power of two) still holds.
+    pub fn from_entries(
+        ctx: &Context,
+        capacity: u64,
+        entries: impl IntoIterator<Item = (u64, u64)>,
+    ) -> Result<Self> {
+        let mut rel = Self::new(ctx)?;
+        rel.ensure_capacity(grown_capacity(INITIAL_CAPACITY, capacity.max(INITIAL_CAPACITY)))?;
+        for (r, c) in entries {
+            rel.matrix.set_element(r, c, true)?;
+        }
+        rel.matrix.wait()?;
+        Ok(rel)
     }
 }
 
@@ -924,6 +959,24 @@ impl PublishedIdentifiedRelation {
             .map(|inner| inner.values().map(|l| l.len() as u64).sum())
             .unwrap_or(0))
     }
+
+    /// Every `(s_idx, t_idx, EdgeId)` triple this relation currently holds, flattened out of
+    /// `by_st` (inner-`Vec` insertion order preserved per `(s_idx, t_idx)` pair; order across
+    /// different pairs is unspecified but irrelevant -- see [`IdentifiedRelation::from_edges`]
+    /// for why). Added for D-24 (checkpoint save, `nodus-store`'s `checkpoint` module): this
+    /// is a plain data read (no GraphBLAS call at all, matching this relation's own module
+    /// doc comment: "`Identified` has no matrix-based neighbour query") that gives the
+    /// checkpoint writer everything needed to reconstruct this relation later -- the
+    /// `UINT64`-typed matrix cell is only ever a derived *representative* of the last entry
+    /// in a pair's list (see [`IdentifiedRelation::sync_matrix_cell`]), so it carries no
+    /// information `by_st` doesn't already have.
+    pub fn edges(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
+        self.by_st.iter().flat_map(|(&s, inner)| {
+            inner
+                .iter()
+                .flat_map(move |(&t, list)| list.iter().map(move |&e| (s, t, e)))
+        })
+    }
 }
 
 impl IdentifiedRelation {
@@ -944,6 +997,38 @@ impl IdentifiedRelation {
             by_ts: self.by_ts,
             guard,
         })
+    }
+
+    /// Rebuilds an identified relation directly from a full `(s_idx, t_idx, EdgeId)` triple
+    /// list at a given `capacity`, bypassing `add_edge`/the vertex and edge allocators
+    /// entirely.
+    ///
+    /// Added for D-24 (checkpoint load): mirrors
+    /// [`StructuralRelation::from_entries`]'s rationale exactly, with one addition -- the
+    /// `EdgeId`s here are **not** freshly minted (unlike `add_edge`, which always allocates a
+    /// new one); they are the *exact* ids a checkpoint recorded, restored by the caller's own
+    /// already-restored `EdgeSlotAllocator` ([`crate::id::SlotAllocator::from_parts`]) before
+    /// this is called. `by_st`/`by_ts` are populated in `entries`' iteration order, and each
+    /// `(s_idx, t_idx)` pair's matrix cell ends up holding whichever edge for that pair was
+    /// inserted *last* -- exactly [`IdentifiedRelation::sync_matrix_cell`]'s own "the
+    /// representative is the most-recently-inserted edge" rule, so a checkpoint round trip
+    /// through [`PublishedIdentifiedRelation::edges`] (which preserves each pair's original
+    /// insertion order, only pairs' relative order to each other is unspecified) reproduces
+    /// the same representative every real caller would already observe.
+    pub fn from_edges(
+        ctx: &Context,
+        capacity: u64,
+        entries: impl IntoIterator<Item = (u64, u64, EdgeId)>,
+    ) -> Result<Self> {
+        let mut rel = Self::new(ctx)?;
+        rel.ensure_capacity(grown_capacity(INITIAL_CAPACITY, capacity.max(INITIAL_CAPACITY)))?;
+        for (s_idx, t_idx, edge_id) in entries {
+            rel.matrix.set_element(s_idx, t_idx, EdgeIdRaw(edge_id.to_raw()))?;
+            rel.by_st.entry(s_idx).or_default().entry(t_idx).or_default().push(edge_id);
+            rel.by_ts.entry(t_idx).or_default().entry(s_idx).or_default().push(edge_id);
+        }
+        rel.matrix.wait()?;
+        Ok(rel)
     }
 }
 

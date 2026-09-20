@@ -301,6 +301,39 @@ impl<K> SlotAllocator<K> {
         }
     }
 
+    /// Rebuilds an allocator directly from a previously-saved `(generation-per-slot,
+    /// free-list)` pair, bypassing `new`/`allocate`/`free`.
+    ///
+    /// Added for D-24 (checkpoint save/load, `nodus-store`'s `checkpoint` module): a
+    /// checkpoint's `generations` file records exactly this pair (the design doc's own
+    /// `snap/<N>/generations` file), and restoring from it must reproduce the *exact* same
+    /// allocator state (same stale/live-id verdicts for every id) as the allocator that was
+    /// checkpointed -- not merely an allocator that happens to allocate the same *next* id.
+    /// No validation is performed here (e.g. that `free` only contains in-range, not-already-
+    /// free indices): the caller (the checkpoint loader) is trusted to have read back exactly
+    /// what a previous [`Self::gens`]/[`Self::free_list`] wrote, and a real checksum/format
+    /// version guard lives at the file level, not here.
+    pub fn from_parts(gens: Vec<u32>, free: Vec<u64>) -> Self {
+        Self {
+            gens,
+            free,
+            _kind: PhantomData,
+        }
+    }
+
+    /// The current generation of every slot ever allocated, indexed by slot -- the exact
+    /// state [`Self::from_parts`] needs to reconstruct this allocator later. Added for D-24
+    /// (checkpoint save).
+    pub fn gens(&self) -> &[u32] {
+        &self.gens
+    }
+
+    /// The free list (most-recently-freed last) -- the exact state [`Self::from_parts`]
+    /// needs to reconstruct this allocator later. Added for D-24 (checkpoint save).
+    pub fn free_list(&self) -> &[u64] {
+        &self.free
+    }
+
     /// Number of slots ever handed out by this allocator (including freed ones — this is the
     /// high-water mark, not the live count).
     pub fn slot_count(&self) -> usize {

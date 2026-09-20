@@ -334,6 +334,19 @@ impl IndexArray {
         }
     }
 
+    /// Number of elements in this array, regardless of which width backs it. Added for D-24
+    /// (checkpoint save, `nodus-store`'s `checkpoint` module): decoding `Ap`/`Ai` back into
+    /// `(row, col)` pairs needs `Ap`'s length (to know `nvec = len - 1`) without caring which
+    /// native integer width GraphBLAS chose for it.
+    pub fn len(&self) -> usize {
+        self.n() as usize
+    }
+
+    /// Whether this array has no elements.
+    pub fn is_empty(&self) -> bool {
+        self.n() == 0
+    }
+
     /// `&[u32]`, if this array happens to be 32-bit-indexed.
     pub fn as_u32_slice(&self) -> Option<&[u32]> {
         match self {
