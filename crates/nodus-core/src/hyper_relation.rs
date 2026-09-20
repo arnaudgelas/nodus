@@ -81,6 +81,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use graphblas::container::{self, PublishedMatrix};
 use graphblas::{ops, Context, GraphBlasError, Matrix, Vector};
 
 use crate::id::{EdgeId, EdgeSlotAllocator, Slot, StaleId, VertexId, VertexSlotAllocator};
@@ -448,6 +449,186 @@ impl HyperRelation {
             self.rebuild_role_dropping(&role, |r, _| r == idx)?;
         }
         Ok(())
+    }
+}
+
+/// T-034: the read-only, genuinely-`Sync` counterpart of [`HyperRelation`], backed by one
+/// `graphblas::container::PublishedMatrix<bool>` per declared role instead of a plain,
+/// unpublished `Matrix<bool>`. Exposes exactly the read methods
+/// [`Snapshot`](crate::snapshot::Snapshot) needs (`is_member`/`incident`/`members`/`roles`/
+/// `vertex_capacity`/`edge_capacity`) -- no mutation API, since `PublishedMatrix` has none.
+///
+/// `Sync` for free, same reasoning as [`crate::relation::PublishedStructuralRelation`]:
+/// `HashMap<String, PublishedMatrix<bool>>` (`PublishedMatrix` is `Sync`, `String` is `Sync`,
+/// a `HashMap` of two `Sync` types is `Sync`), `Vec<String>`, `u64`, and `Arc<RwLock<()>>` are
+/// all `Sync` -- no `unsafe impl` needed in this module.
+///
+/// **`guard` exists for the same real, empirically-found reason as
+/// [`crate::relation::PublishedStructuralRelation`]'s own `guard`** -- read that struct's doc
+/// comment for the full two-round story: a per-instance `RwLock<()>` (Round 1) was tried
+/// first and found insufficient, because the hazard this closes is engine-wide, not scoped to
+/// one `GrB_Matrix` object -- a concurrent `wait`/`GrB_Matrix_dup`/unload-load-wait sequence
+/// on *any* matrix racing a reader's `mxv`/`vxm`/`extractElement` on *any other* matrix
+/// reliably crashed this vendored GraphBLAS build (T-015-P never tested that combination).
+/// `guard` here is therefore **the same database-wide `Arc<RwLock<()>>`** every relation in a
+/// `Snapshot` shares (threaded forward exactly like
+/// [`crate::relation::PublishedStructuralRelation`]'s), not a fresh lock per instance and not
+/// even a lock scoped to just this relation's own roles. One `guard` covers **every** role's
+/// matrix (also coarser than per-role -- a writer's `to_mutable` call dups every role's matrix
+/// together anyway, so one relation-wide exclusive section costs no more blocking in practice
+/// than per-role locks would, for far less bookkeeping).
+pub struct PublishedHyperRelation {
+    role_matrices: HashMap<String, PublishedMatrix<bool>>,
+    role_order: Vec<String>,
+    vertex_capacity: u64,
+    edge_capacity: u64,
+    guard: std::sync::Arc<std::sync::RwLock<()>>,
+}
+
+impl PublishedHyperRelation {
+    /// This type's declared role names, in declaration order.
+    pub fn roles(&self) -> impl Iterator<Item = &str> {
+        self.role_order.iter().map(String::as_str)
+    }
+
+    /// The row (vertex) dimension at the time this was published.
+    pub fn vertex_capacity(&self) -> u64 {
+        self.vertex_capacity
+    }
+
+    /// The column (hyperedge) dimension at the time this was published.
+    pub fn edge_capacity(&self) -> u64 {
+        self.edge_capacity
+    }
+
+    fn matrix(&self, role: &str) -> Result<&PublishedMatrix<bool>> {
+        self.role_matrices
+            .get(role)
+            .ok_or_else(|| HyperRelationError::UnknownRole(role.to_string()))
+    }
+
+    /// Whether `vertex` plays `role` in `hyperedge`.
+    pub fn is_member(
+        &self,
+        verts: &VertexSlotAllocator,
+        edges: &EdgeSlotAllocator,
+        hyperedge: EdgeId,
+        role: &str,
+        vertex: VertexId,
+    ) -> Result<bool> {
+        let v_idx = resolve_vertex(verts, vertex)?;
+        let e_idx = resolve_edge(edges, hyperedge)?;
+        if v_idx >= self.vertex_capacity || e_idx >= self.edge_capacity {
+            return Ok(false);
+        }
+        let _read_guard = self.guard.read().expect("relation guard poisoned");
+        Ok(self.matrix(role)?.extract_element(v_idx, e_idx)?.is_some())
+    }
+
+    /// `incident(v, T, r) = vxm(v, H_{T,r})`: the hyperedges (of this type) in which `v` plays
+    /// `role`, via `graphblas::ops::vxm_published` against the published role matrix.
+    pub fn incident(
+        &self,
+        verts: &VertexSlotAllocator,
+        edges: &EdgeSlotAllocator,
+        vertex: VertexId,
+        role: &str,
+    ) -> Result<Vec<EdgeId>> {
+        let v_idx = resolve_vertex(verts, vertex)?;
+        let matrix = self.matrix(role)?;
+        if v_idx >= self.vertex_capacity {
+            return Ok(Vec::new());
+        }
+        // Held for the entire GraphBLAS-touching sequence, not just `vxm_published` -- see
+        // the struct doc comment's account of this task's empirically-found, engine-wide
+        // hazard (private `Vector::new`/`set_element`/`wait` calls need covering too).
+        let _read_guard = self.guard.read().expect("relation guard poisoned");
+        let ctx = Context::new();
+        let mut u = Vector::<bool>::new(&ctx, self.vertex_capacity)?;
+        u.set_element(v_idx, true)?;
+        u.wait()?;
+        let mut w = Vector::<bool>::new(&ctx, self.edge_capacity)?;
+        let semiring = ops::Semiring::lor_land_bool(&ctx);
+        // w' = u' * H_{T,r}: row v of H_{T,r}.
+        ops::vxm_published(&mut w, None, None, semiring, &u, matrix, None)?;
+        w.wait()?;
+        let (idx, _) = w.extract_tuples()?;
+        Ok(idx.into_iter().map(|i| edges.id(Slot::from_index(i))).collect())
+    }
+
+    /// `members(e, T, r) = mxv(H_{T,r}, e)`: the vertices playing `role` in hyperedge `e`, via
+    /// `graphblas::ops::mxv_published` against the published role matrix.
+    pub fn members(
+        &self,
+        verts: &VertexSlotAllocator,
+        edges: &EdgeSlotAllocator,
+        hyperedge: EdgeId,
+        role: &str,
+    ) -> Result<Vec<VertexId>> {
+        let e_idx = resolve_edge(edges, hyperedge)?;
+        let matrix = self.matrix(role)?;
+        if e_idx >= self.edge_capacity {
+            return Ok(Vec::new());
+        }
+        // See `incident`'s comment: held for the whole GraphBLAS-touching sequence.
+        let _read_guard = self.guard.read().expect("relation guard poisoned");
+        let ctx = Context::new();
+        let mut u = Vector::<bool>::new(&ctx, self.edge_capacity)?;
+        u.set_element(e_idx, true)?;
+        u.wait()?;
+        let mut w = Vector::<bool>::new(&ctx, self.vertex_capacity)?;
+        let semiring = ops::Semiring::lor_land_bool(&ctx);
+        // w = H_{T,r} * e: column e of H_{T,r}.
+        ops::mxv_published(&mut w, None, None, semiring, matrix, &u, None)?;
+        w.wait()?;
+        let (idx, _) = w.extract_tuples()?;
+        Ok(idx.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
+    }
+}
+
+impl HyperRelation {
+    /// Publishes every role's matrix (D-33''/T-019'') and returns the read-only,
+    /// genuinely-`Sync` [`PublishedHyperRelation`] a [`Snapshot`](crate::snapshot::Snapshot)
+    /// actually stores. See [`crate::relation::StructuralRelation::publish`]'s doc comment
+    /// for the lifecycle and why `guard` is the same `Arc` threaded forward across
+    /// generations, not freshly created here.
+    pub fn publish(self, ctx: &Context, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Result<PublishedHyperRelation> {
+        let role_matrices = {
+            let _write_guard = guard.write().expect("relation guard poisoned");
+            let mut role_matrices = HashMap::with_capacity(self.role_matrices.len());
+            for (role, matrix) in self.role_matrices {
+                role_matrices.insert(role, container::publish(ctx, matrix)?);
+            }
+            role_matrices
+        };
+        Ok(PublishedHyperRelation {
+            role_matrices,
+            role_order: self.role_order,
+            vertex_capacity: self.vertex_capacity,
+            edge_capacity: self.edge_capacity,
+            guard,
+        })
+    }
+}
+
+impl PublishedHyperRelation {
+    /// Reverse of [`HyperRelation::publish`], non-destructively -- see
+    /// [`crate::relation::PublishedStructuralRelation::to_mutable`]'s doc comment for why this
+    /// dup-based round trip is the right direction for a writer's working copy, and this
+    /// struct's own doc comment for why `guard`'s **exclusive** lock is taken around every
+    /// role's `dup_to_owned` call below (the same empirically-found, engine-wide hazard).
+    pub fn to_mutable(&self, ctx: &Context) -> Result<HyperRelation> {
+        let _write_guard = self.guard.write().expect("relation guard poisoned");
+        let mut role_matrices = HashMap::with_capacity(self.role_matrices.len());
+        for (role, matrix) in &self.role_matrices {
+            role_matrices.insert(role.clone(), matrix.dup_to_owned(ctx)?);
+        }
+        Ok(HyperRelation {
+            role_matrices,
+            role_order: self.role_order.clone(),
+            vertex_capacity: self.vertex_capacity,
+            edge_capacity: self.edge_capacity,
+        })
     }
 }
 

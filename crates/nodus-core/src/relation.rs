@@ -61,6 +61,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use graphblas::container::{self, PublishedMatrix};
 use graphblas::{ops, Context, GraphBlasError, GraphBlasType, Matrix, Vector};
 use graphblas_sys as ffi;
 
@@ -283,6 +284,200 @@ impl StructuralRelation {
         }
         self.matrix.wait()?;
         Ok(())
+    }
+}
+
+/// T-034 (`docs/V0-SCAFFOLD-STATUS.md` §20, D-33'' extended to `Snapshot`): the read-only,
+/// **genuinely `Sync`** counterpart of [`StructuralRelation`], backed by a
+/// `graphblas::container::PublishedMatrix<bool>` instead of a plain, unpublished
+/// `Matrix<bool>`. Exposes exactly the read methods [`Snapshot`](crate::snapshot::Snapshot)
+/// needs (`has_edge`/`neighbours_out`/`neighbours_in`/`degree_out`/`degree_in`/`capacity`) --
+/// no mutation API at all, since `PublishedMatrix` itself has none. See the module doc
+/// comment's new "Published (read-only) relation forms" section for the full publish ->
+/// mutate -> republish lifecycle this participates in.
+///
+/// **`Sync`, `guard`, and a real bug found while verifying this task's own concurrency
+/// claims** -- read this before assuming "PublishedMatrix is Sync" is the whole story.
+/// `PublishedMatrix<bool>` (genuinely `Sync`, `graphblas::container`'s own audited `unsafe
+/// impl`), `u64`, and `Arc<RwLock<()>>` are all `Sync`, so `PublishedStructuralRelation` is
+/// `Sync` via ordinary auto-trait derivation regardless of the `guard` field below -- no
+/// `unsafe impl` anywhere in this module. But `Sync`-the-trait only promises threads *may*
+/// share `&self`; it does not promise every interleaving of *this specific vendored,
+/// OpenMP-less GraphBLAS build*'s calls is safe. Concretely: T-015-P proved N reader threads
+/// concurrently calling `extractElement`/`mxv`/`vxm`/etc. on a shared `PublishedMatrix` is
+/// safe (`container.rs`'s own `unsafe impl Sync`), and `PublishedMatrix::dup_to_owned`
+/// (`GrB_Matrix_dup`, added this task) was reasoned to be "the same shape of read-only
+/// traversal" and therefore covered by the same argument -- **but that reasoning was wrong in
+/// practice, and the fix took two rounds to actually close, both stated honestly below.**
+///
+/// **Round 1 (insufficient on its own): a per-relation-*instance* `RwLock<()>`.** Running
+/// this task's own concurrency test (many reader threads calling
+/// `has_edge`/`degree_out`/`neighbours_out` on a live `Arc<Snapshot>` while a writer thread's
+/// `Database::commit` concurrently calls `dup_to_owned` on that *same* published matrix)
+/// reproduced real `SIGTRAP`/`SIGSEGV` crashes, reliably. A first fix -- a plain
+/// `RwLock<()>` created fresh inside each `PublishedStructuralRelation` instance, read-locked
+/// by every accessor and write-locked around `to_mutable`'s `dup_to_owned` call -- **still
+/// crashed**, just as reliably. The reason: `Database::commit`'s next step after `to_mutable`
+/// (`WorkingSnapshot::publish` -> `StructuralRelation::publish` -> `container::publish`, which
+/// itself calls `wait`/`GxB_unload_Matrix_into_Container`/`GxB_load_Matrix_from_Container`/
+/// `GrB_Matrix_wait` again) runs against a **brand-new** `Matrix`/`PublishedMatrix` object --
+/// a fresh `RwLock::new(())` created for that new instance is a *different lock* from the one
+/// live readers of the *old* instance are holding, so it serializes nothing against them. This
+/// showed the hazard is not "concurrent calls touching one specific `GrB_Matrix` object" (a
+/// narrower claim than what's actually true) but a broader, engine-level one: **this vendored,
+/// OpenMP-less GraphBLAS build is not safe for *any* two threads calling *any* GraphBLAS
+/// functions that do real work (`wait`, `dup`, unload/load, `mxv`/`vxm`/`extractElement`,
+/// etc.) at the same wall-clock instant, even against unrelated objects.**
+///
+/// **Round 2 (what's actually shipped): one `Arc<RwLock<()>>`, shared across every generation
+/// of a relation, not recreated per instance.** `guard` is created once
+/// ([`Snapshot::empty`]) and threaded forward, by `Arc::clone` (never `RwLock::new` again),
+/// through every `to_working`/`publish` cycle a relation with this name ever goes through --
+/// see [`StructuralRelation::publish`]'s signature. Every read method (`has_edge`/
+/// `neighbours`) takes a **shared** `read()` guard for its *entire* GraphBLAS-touching
+/// sequence (not just the call against `self.matrix` -- `Vector::new`/`set_element`/`wait` on
+/// private vectors turned out to need covering too, see [`Self::neighbours`]'s comment), and
+/// both [`Self::to_mutable`]'s `dup_to_owned` call *and* [`StructuralRelation::publish`]'s
+/// `container::publish` call take an **exclusive** `write()` guard on the *same* `Arc`. This
+/// closes the hole Round 1 missed: a reader holding the old instance's guard and a writer
+/// building/publishing the *new* instance are now contending for the identical lock, because
+/// it is the identical `Arc`, not a lookalike. `RwLock<()>` guards no observable data (it is a
+/// pure FFI-thread-safety coordination primitive, not interior mutability of anything a
+/// caller can read through it), so this does not change the `Sync`-for-free status above --
+/// it exists solely to prevent this vendored build's real, empirically-confirmed engine-level
+/// hazard, matching `docs/design/06-concurrency-v1.md` §1's own anticipated fallback ("a
+/// per-relation reader mutex") in spirit, if broader in the specific calls it must cover than
+/// that fallback's original framing assumed.
+pub struct PublishedStructuralRelation {
+    matrix: PublishedMatrix<bool>,
+    capacity: u64,
+    guard: std::sync::Arc<std::sync::RwLock<()>>,
+}
+
+impl PublishedStructuralRelation {
+    /// The matrix's dimension at the time it was published.
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// Whether edge `s -> t` exists. Identical logic to
+    /// [`StructuralRelation::has_edge`], reading through `PublishedMatrix::extract_element`
+    /// instead of `Matrix::extract_element` -- covered by `PublishedMatrix`'s own `Sync`
+    /// audit (`extractElement` is literally in T-015-P's tested op list) *and* by this type's
+    /// own `guard` (see the struct doc comment) against the concurrent-`dup_to_owned` hazard
+    /// this task found empirically.
+    pub fn has_edge(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        if s_idx >= self.capacity || t_idx >= self.capacity {
+            return Ok(false);
+        }
+        let _read_guard = self.guard.read().expect("relation guard poisoned");
+        Ok(self.matrix.extract_element(s_idx, t_idx)?.is_some())
+    }
+
+    /// Vertices reachable from `v` by one outgoing edge.
+    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+        self.neighbours(verts, v, Direction::Out)
+    }
+
+    /// Vertices with an outgoing edge to `v`.
+    pub fn neighbours_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+        self.neighbours(verts, v, Direction::In)
+    }
+
+    /// Out-degree of `v`.
+    pub fn degree_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
+        Ok(self.neighbours_out(verts, v)?.len() as u64)
+    }
+
+    /// In-degree of `v`.
+    pub fn degree_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
+        Ok(self.neighbours_in(verts, v)?.len() as u64)
+    }
+
+    fn neighbours(&self, verts: &VertexSlotAllocator, v: VertexId, dir: Direction) -> Result<Vec<VertexId>> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        if v_idx >= self.capacity {
+            return Ok(Vec::new());
+        }
+        // Held for the *entire* GraphBLAS-touching sequence below, not just the
+        // `vxm`/`mxv` call against `self.matrix` -- see the struct doc comment's account of
+        // this task's empirically-found hazard. `Vector::new`/`set_element`/`wait` on the
+        // private `u`/`w` vectors still execute inside this vendored, OpenMP-less engine, and
+        // this task found that engine is not safe for arbitrary concurrent calls from
+        // independent threads even when only one side touches the contested object directly.
+        let _read_guard = self.guard.read().expect("relation guard poisoned");
+        let ctx = Context::new();
+        let mut u = Vector::<bool>::new(&ctx, self.capacity)?;
+        u.set_element(v_idx, true)?;
+        u.wait()?;
+        let mut w = Vector::<bool>::new(&ctx, self.capacity)?;
+        let semiring = ops::Semiring::lor_land_bool(&ctx);
+        match dir {
+            // w' = u' * A: row v of A.
+            Direction::Out => ops::vxm_published(&mut w, None, None, semiring, &u, &self.matrix, None)?,
+            // w = A * u: column v of A.
+            Direction::In => ops::mxv_published(&mut w, None, None, semiring, &self.matrix, &u, None)?,
+        }
+        w.wait()?;
+        let (idx, _) = w.extract_tuples()?;
+        Ok(idx
+            .into_iter()
+            .map(|i| verts.id(Slot::from_index(i)))
+            .collect())
+    }
+}
+
+impl StructuralRelation {
+    /// Publishes this relation's matrix (D-33''/T-019'' publication -- `wait` +
+    /// unload-into-container + read-only reload) and returns the read-only, genuinely-`Sync`
+    /// [`PublishedStructuralRelation`] a [`Snapshot`](crate::snapshot::Snapshot) actually
+    /// stores. Consumes `self`: once published, the matrix backing it is read-only, so there
+    /// is nothing left to mutate through the original owned handle.
+    ///
+    /// `guard` is **the same `Arc<RwLock<()>>` this relation used in its previous
+    /// generation** (threaded forward by [`WorkingSnapshot::publish`], ultimately from
+    /// [`Snapshot::empty`]), not a freshly created lock -- see the struct doc comment's
+    /// "Round 2" account of why a fresh lock per instance does not close the real hazard this
+    /// exists for. The whole `container::publish` call (itself several real GraphBLAS calls:
+    /// `wait`, unload/load, another `wait`) runs under `guard`'s **exclusive** lock, so it
+    /// cannot execute at the same instant as any reader's `has_edge`/`neighbours` call on the
+    /// *previous* generation of this same relation.
+    pub fn publish(self, ctx: &Context, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Result<PublishedStructuralRelation> {
+        let matrix = {
+            let _write_guard = guard.write().expect("relation guard poisoned");
+            container::publish(ctx, self.matrix)?
+        };
+        Ok(PublishedStructuralRelation {
+            matrix,
+            capacity: self.capacity,
+            guard,
+        })
+    }
+}
+
+impl PublishedStructuralRelation {
+    /// Reverse of [`StructuralRelation::publish`], but **non-destructively**: duplicates the
+    /// published matrix into a fresh, independently-owned, mutable [`Matrix<bool>`]
+    /// (`PublishedMatrix::dup_to_owned`, real `GrB_Matrix_dup`) rather than unloading `self`
+    /// in place, so `self` (and every other `Arc` holder sharing the same published matrix,
+    /// e.g. concurrent readers of the snapshot this came from) is left completely untouched.
+    /// This is the "clone of the current published state" step of `Database::commit`'s
+    /// unload -> owned reload -> mutate -> republish write lifecycle
+    /// (`docs/design/03-topology-storage.md` §2).
+    ///
+    /// Takes `self.guard`'s **exclusive** lock around the `dup_to_owned` call -- see the
+    /// struct doc comment for the real, empirically-found hazard this closes. Blocks until
+    /// every reader currently inside `has_edge`/`neighbours` on this relation (or the writer's
+    /// own upcoming [`StructuralRelation::publish`] on the relation this produces) has
+    /// finished, and blocks new ones from starting until this call is done.
+    pub fn to_mutable(&self, ctx: &Context) -> Result<StructuralRelation> {
+        let _write_guard = self.guard.write().expect("relation guard poisoned");
+        Ok(StructuralRelation {
+            matrix: self.matrix.dup_to_owned(ctx)?,
+            capacity: self.capacity,
+        })
     }
 }
 
@@ -607,6 +802,145 @@ impl IdentifiedRelation {
         self.by_ts.retain(|_, inner| !inner.is_empty());
 
         self.rebuild_matrix_dropping(|r, c| r == idx || c == idx)
+    }
+}
+
+/// T-034: the read-only, genuinely-`Sync` counterpart of [`IdentifiedRelation`]. Every read
+/// method [`Snapshot`](crate::snapshot::Snapshot) needs (`edges_between`/`has_edge`/
+/// `neighbours_out`/`neighbours_in`/`degree_out`/`degree_in`) is answered entirely by the
+/// side tables (`by_st`/`by_ts`) -- plain `HashMap`/`Vec` data, already `Sync` -- exactly like
+/// [`IdentifiedRelation`]'s own equivalents (see the module doc comment: "`Identified` has no
+/// matrix-based neighbour query"). The published `matrix` field is carried along purely so
+/// [`Self::to_mutable`] can hand it back for the writer's next mutation; no read method here
+/// touches it.
+///
+/// `Sync` for free, same reasoning as [`PublishedStructuralRelation`]: `PublishedMatrix<
+/// EdgeIdRaw>` is `Sync` (`graphblas::container`'s audited impl, generic over any
+/// `GraphBlasType`, `EdgeIdRaw` included), `u64`/`HashMap<u64, HashMap<u64, Vec<EdgeId>>>`, and
+/// `Arc<RwLock<()>>` are ordinary `Sync` data -- no `unsafe impl` needed here.
+///
+/// **`guard` is carried here too, even though no *read* method ever touches `self.matrix` --
+/// this is not a leftover, it is required by what this task actually found.** An earlier
+/// draft reasoned "no reader touches this matrix, so no guard is needed at all" -- true only
+/// for the *read* side. [`PublishedStructuralRelation`]'s doc comment records the real,
+/// empirically-confirmed hazard this whole `guard` mechanism exists for: this vendored,
+/// OpenMP-less GraphBLAS build is not safe for two threads calling GraphBLAS functions that
+/// do real work at the same instant, **even against unrelated objects** -- not narrowly "the
+/// same matrix". [`Self::to_mutable`]'s `dup_to_owned` and [`IdentifiedRelation::publish`]'s
+/// `container::publish` both still call into that same shared, non-reentrant engine, so they
+/// still need to be excluded from running at the same time as any other relation's reader
+/// accessors -- hence `guard` is the *same* database-wide `Arc` every other relation in this
+/// `Snapshot` shares, threaded forward by [`crate::snapshot::WorkingSnapshot::publish`] (the
+/// same way it threads it into [`StructuralRelation::publish`]), just never `read()`-locked
+/// here, since nothing on the read side needs to wait for it.
+pub struct PublishedIdentifiedRelation {
+    matrix: PublishedMatrix<EdgeIdRaw>,
+    capacity: u64,
+    by_st: HashMap<u64, HashMap<u64, Vec<EdgeId>>>,
+    by_ts: HashMap<u64, HashMap<u64, Vec<EdgeId>>>,
+    guard: std::sync::Arc<std::sync::RwLock<()>>,
+}
+
+impl PublishedIdentifiedRelation {
+    /// The matrix's dimension at the time it was published.
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// All edges `s -> t` (empty if none).
+    pub fn edges_between(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Vec<EdgeId>> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        Ok(self
+            .by_st
+            .get(&s_idx)
+            .and_then(|inner| inner.get(&t_idx))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Whether at least one `s -> t` edge exists.
+    pub fn has_edge(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
+        Ok(!self.edges_between(verts, s, t)?.is_empty())
+    }
+
+    /// Distinct vertices `v` has an outgoing edge to.
+    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self
+            .by_st
+            .get(&v_idx)
+            .map(|inner| inner.keys().map(|&t| verts.id(Slot::from_index(t))).collect())
+            .unwrap_or_default())
+    }
+
+    /// Distinct vertices with an outgoing edge to `v`.
+    pub fn neighbours_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self
+            .by_ts
+            .get(&v_idx)
+            .map(|inner| inner.keys().map(|&s| verts.id(Slot::from_index(s))).collect())
+            .unwrap_or_default())
+    }
+
+    /// Out-degree of `v`, including parallel edges.
+    pub fn degree_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self
+            .by_st
+            .get(&v_idx)
+            .map(|inner| inner.values().map(|l| l.len() as u64).sum())
+            .unwrap_or(0))
+    }
+
+    /// In-degree of `v`, including parallel edges.
+    pub fn degree_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self
+            .by_ts
+            .get(&v_idx)
+            .map(|inner| inner.values().map(|l| l.len() as u64).sum())
+            .unwrap_or(0))
+    }
+}
+
+impl IdentifiedRelation {
+    /// Publishes this relation's matrix (D-33''/T-019'') and returns the read-only,
+    /// genuinely-`Sync` [`PublishedIdentifiedRelation`] a [`Snapshot`](crate::snapshot::Snapshot)
+    /// actually stores. See [`StructuralRelation::publish`]'s doc comment for the lifecycle,
+    /// and [`PublishedIdentifiedRelation`]'s own doc comment for why `guard` is threaded
+    /// through here even though no *read* method on the published form ever needs it.
+    pub fn publish(self, ctx: &Context, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Result<PublishedIdentifiedRelation> {
+        let matrix = {
+            let _write_guard = guard.write().expect("relation guard poisoned");
+            container::publish(ctx, self.matrix)?
+        };
+        Ok(PublishedIdentifiedRelation {
+            matrix,
+            capacity: self.capacity,
+            by_st: self.by_st,
+            by_ts: self.by_ts,
+            guard,
+        })
+    }
+}
+
+impl PublishedIdentifiedRelation {
+    /// Reverse of [`IdentifiedRelation::publish`], non-destructively -- see
+    /// [`PublishedStructuralRelation::to_mutable`]'s doc comment for why this dup-based
+    /// round trip (not [`container::PublishedMatrix::unpublish`]) is the right direction for
+    /// a writer's working copy, and for why `self.guard`'s exclusive lock is taken around the
+    /// `dup_to_owned` call even though nothing reads `self.matrix` concurrently -- the
+    /// empirically-found hazard this closes is engine-wide, not specific to this matrix.
+    pub fn to_mutable(&self, ctx: &Context) -> Result<IdentifiedRelation> {
+        let _write_guard = self.guard.write().expect("relation guard poisoned");
+        Ok(IdentifiedRelation {
+            matrix: self.matrix.dup_to_owned(ctx)?,
+            capacity: self.capacity,
+            by_st: self.by_st.clone(),
+            by_ts: self.by_ts.clone(),
+        })
     }
 }
 

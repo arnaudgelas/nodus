@@ -2374,3 +2374,281 @@ close.
   specifically for this module.** Any other future caller wanting a deep copy of one of
   these types (not just the snapshot machinery) can reuse it directly rather than
   reimplementing the `GrB_Matrix_dup` pattern.
+
+## 20. Snapshot backed by published relations, `Sync` for real (T-034) — `nodus-core`
+
+**This is Option A**, named and deferred by §19's Addendum and by the "`unsafe impl Sync for
+PublishedMatrix<T>`" section above: route `relation.rs`/`hyper_relation.rs`'s matrix storage
+through the D-33''/T-019'' `PublishedMatrix` mechanism so `Snapshot` can be genuinely `Sync`
+and `Database::read()` can go back to being a cheap `Arc::clone` (O(1)) instead of a full
+`Snapshot::try_clone` (O(current state size)).
+
+What's built is entirely the READ side: a read-only, already-published-and-Sync counterpart for
+each relation kind, used by `Snapshot`, plus a non-destructive dup-based lifecycle for the
+writer's working copy. `commit`'s cost model is unchanged (still O(current state size), see below)
+— this task did not attempt to optimize writes, only to make reads genuinely O(1) and safely
+shared.
+
+### What's done: all three relation kinds, not just `StructuralRelation`
+
+The task's own governing prompt anticipated needing to scope down to just `StructuralRelation`
+if the full scope proved too large for one task, leaving `IdentifiedRelation`/`HyperRelation`
+as documented next steps. That scope-down turned out **not** to be necessary — all three got
+the full treatment, because the actual read APIs involved are small, and because
+`IdentifiedRelation`'s read path doesn't even touch its own matrix (see below):
+
+- **`StructuralRelation`** (`crates/nodus-core/src/relation.rs`): new
+  `PublishedStructuralRelation`, wrapping a `graphblas::container::PublishedMatrix<bool>`
+  instead of a plain `Matrix<bool>`. Exposes `has_edge`/`neighbours_out`/`neighbours_in`/
+  `degree_out`/`degree_in`/`capacity`, reading through `PublishedMatrix::extract_element`
+  (new, see below) and two new `graphblas::ops` functions, `vxm_published`/`mxv_published`,
+  that accept a `&PublishedMatrix<T>` as the `A` operand instead of `&Matrix<T>`.
+  `StructuralRelation::publish(self, ctx, guard)` produces one; `PublishedStructuralRelation::
+  to_mutable(&self, ctx)` reverses it non-destructively (see "The lifecycle" below).
+  `StructuralRelation` itself is **completely unchanged** — same fields, same methods, same
+  oracle tests (`oracle_structural_matches_reference_hashmap_across_50_seeds` still passes
+  unmodified).
+- **`IdentifiedRelation`** (same file): new `PublishedIdentifiedRelation`. Its read methods
+  (`edges_between`/`has_edge`/`neighbours_out`/`neighbours_in`/`degree_out`/`degree_in`) are
+  **verbatim copies** of `IdentifiedRelation`'s own equivalents, because none of them ever
+  touched the matrix in the first place — `IdentifiedRelation`'s own module doc comment
+  already noted this ("`Identified` has no matrix-based neighbour query"; the matrix is only
+  read-modify-write plumbing for D-06's structural-semirings-only rule). The published
+  `matrix` field exists purely so `to_mutable` can hand it back for the writer's next
+  mutation. `IdentifiedRelation` itself is unchanged; its oracle test
+  (`oracle_identified_matches_reference_hashmap_across_50_seeds`) passes unmodified.
+- **`HyperRelation`** (`crates/nodus-core/src/hyper_relation.rs`): new
+  `PublishedHyperRelation`, one `PublishedMatrix<bool>` per declared role (`HashMap<String,
+  PublishedMatrix<bool>>`). Exposes `roles`/`vertex_capacity`/`edge_capacity`/`is_member`/
+  `incident`/`members`, the same pattern as `StructuralRelation`'s, once per role.
+  `HyperRelation` itself is unchanged; its oracle test
+  (`oracle_matches_reference_hashmap_across_50_seeds`) passes unmodified.
+
+`Snapshot` (`crates/nodus-core/src/snapshot.rs`) now holds these three published forms
+(`HashMap<String, PublishedStructuralRelation>` etc.) plus `Column` (T-030, already ordinary
+owned Rust data, unchanged) instead of the mutable relation types.
+
+### The design: `Snapshot` / `WorkingSnapshot` split
+
+Exactly the split the governing prompt suggested, under the names actually used in code:
+
+- **`Snapshot`**: immutable, holds the *published* relation forms. What `Database::read()`
+  hands out (as a shared `Arc<Snapshot>`, see below).
+- **`WorkingSnapshot`** (new type; this *is* what the old, pre-T-034 `Snapshot` used to be,
+  field-for-field and method-for-method): holds the *mutable* relation forms
+  (`StructuralRelation`/`IdentifiedRelation`/`HyperRelation`, their existing APIs, completely
+  unchanged). A `Database::commit` mutation closure now takes `&mut WorkingSnapshot`, not
+  `&mut Snapshot` — the only call-site-visible signature change from a caller's perspective.
+  All of `WorkingSnapshot`'s methods (`insert_structural`/`structural_mut`/
+  `vertex_allocator_mut`/etc.) are the same names, same behavior, as the old `Snapshot`'s.
+
+**The lifecycle** (exactly D-33''/§2's "unload → owned reload → mutate → republish", with the
+non-destructive variant the task anticipated might be needed):
+
+1. `Database::commit` calls `self.read()` (a cheap `Arc<Snapshot>` clone) to get the current
+   snapshot.
+2. `Snapshot::to_working(&self, ctx)` builds a `WorkingSnapshot` by calling `to_mutable(ctx)`
+   on every relation. `to_mutable` does **not** call `PublishedMatrix::unpublish` (which
+   consumes `self` and would be unsound to call on a matrix potentially still shared via
+   `Arc<Snapshot>` with concurrent readers). Instead, a new `PublishedMatrix::dup_to_owned`
+   (`crates/graphblas/src/container.rs`, real `GrB_Matrix_dup`, O(nnz)) produces a fresh,
+   independently-owned, mutable copy, leaving the published original — and every other `Arc`
+   holder sharing it — completely untouched.
+3. The caller's `mutate` closure runs against the private `WorkingSnapshot`, using every
+   existing mutable relation method unchanged.
+4. `WorkingSnapshot::publish(self, ctx)` calls `.publish(ctx, guard)` on every relation
+   (`StructuralRelation::publish`/`IdentifiedRelation::publish`/`HyperRelation::publish`, each
+   new, calling the existing `container::publish` under the hood) to build a fresh `Snapshot`.
+5. `Database::commit` takes the `Mutex` lock only for the final pointer swap
+   (`*guard = Arc::new(published)`).
+
+What changed is `Database::read`, covered next.
+
+### `Database::read()` is O(1) again
+
+```rust
+pub struct Database {
+    current: Mutex<Arc<Snapshot>>,
+    ctx: Context,
+}
+
+pub fn read(&self) -> Arc<Snapshot> {
+    Arc::clone(&self.current.lock().expect("snapshot lock poisoned"))
+}
+```
+
+No `Result` wrapper (nothing here can fail) and no deep clone — a `Mutex`-protected
+`Arc::clone`, restoring D-14's original "cheap Arc handoff" design intent for the first time
+since §19's Addendum walked it back. `commit_publishes_a_new_snapshot_old_reader_keeps_the_old_one`
+(adapted from the pre-existing test of the same name) confirms an `Arc<Snapshot>` read before
+a commit is completely unaffected by that commit, because nothing about it is ever mutated —
+`commit` only ever swaps the `Mutex`'s pointer to a *new* `Arc<Snapshot>`.
+
+### `Snapshot: Sync` — re-derived, not reasserted
+
+Every field of `Snapshot` is `Sync`: `VertexSlotAllocator`/`EdgeSlotAllocator` (`id.rs`, plain
+`Vec`-backed data, checked directly — no `Cell`/`RefCell`/atomic anywhere in that module),
+`HashMap<String, PublishedStructuralRelation>` / `..IdentifiedRelation` / `..HyperRelation`
+(all three `Sync`, see below), `HashMap<String, Column>` (T-030, ordinary owned data), and
+`Snapshot`'s own `guard: Arc<RwLock<()>>` field (see "The real bug" below — `Arc<RwLock<()>>`
+is `Sync` whenever its contents are `Send`, which `()` trivially is). **Every field being
+`Sync` means `Snapshot` is `Sync` via Rust's ordinary auto-trait derivation — there is no
+`unsafe impl Sync for Snapshot` anywhere in this module, unconditional or otherwise.** This is
+a stronger position than either of the two prior attempts at this (the original unconditional
+`unsafe impl`, found unsound; the walked-back "not `Sync`, deep-clone everything" stopgap):
+nothing is manually asserted here because the type genuinely, structurally satisfies `Sync`'s
+requirements — the actual interior-mutability/thread-safety work was already done and audited
+once (`PublishedMatrix`'s own `unsafe impl`, `crates/graphblas/src/container.rs`), and every
+type in `nodus-core` that wraps one merely inherits that already-justified guarantee, plus one
+additional, honestly-justified layer described next.
+
+### The real bug this task found — read this before trusting "PublishedMatrix is Sync" alone
+
+Per this file's own standing pattern ("the last two tasks both found real bugs" from
+concurrency re-testing; this task was warned to expect the same), **a genuinely new
+concurrency hazard was found and fixed here**, not merely inherited from prior sections:
+
+- **Round 1 (looked plausible, was wrong).** `PublishedMatrix::dup_to_owned` was added and
+  reasoned, in its own doc comment, to be "the same shape of read-only traversal as the
+  already-`Sync`-audited `extractTuples`/transpose" and therefore covered by
+  `PublishedMatrix`'s existing `unsafe impl Sync` (added the task immediately before this
+  one). A first version of the fix added a plain `RwLock<()>` *inside each published relation
+  instance*, read-locked by every accessor, write-locked around `to_mutable`'s
+  `dup_to_owned` call. **Running the new concurrency test (below) with this fix in place
+  still crashed, reliably** (`SIGTRAP`/`SIGSEGV`, confirmed across 5 consecutive runs).
+- **The actual mechanism, found by isolating it with two minimal repros.** A reader thread
+  calling `mxv`/`vxm`/`extractElement` against the *old* generation of a published relation,
+  and the writer thread's `Database::commit` calling `container::publish`'s `wait`/
+  unload-into-container/load-from-container/`wait` sequence to produce the *new* generation
+  of that relation (a **different**, freshly-created `GrB_Matrix` object) — sharing no Rust
+  object at all — still crashes. A per-instance `RwLock` created fresh for each new
+  generation cannot serialize against a lock some other, older instance's readers are
+  holding, because it is a different lock. This showed the hazard is not "concurrent calls
+  touching one specific `GrB_Matrix`" (T-015-P's framing, and this task's first assumption)
+  but **engine-wide**: this vendored, OpenMP-less GraphBLAS build is not safe for two threads
+  calling GraphBLAS functions that do real work (`wait`, `dup`, unload/load,
+  `mxv`/`vxm`/`extractElement`, etc.) at the same wall-clock instant, **even against
+  unrelated objects**. Two targeted repros confirmed this precisely: 8 reader threads sharing
+  one fixed, never-re-dup'd snapshot alongside an *unrelated* concurrent writer — solid,
+  never crashed; readers continuously re-reading the *same, currently-being-published-anew*
+  relation alongside that writer — crashed consistently within a handful of runs.
+- **The fix actually shipped: one database-wide `Arc<RwLock<()>>`, not one per relation
+  instance or even one per relation *name*.** `Snapshot`/`WorkingSnapshot` each carry a
+  single `guard: Arc<RwLock<()>>`, created once (`Snapshot::empty`) and threaded forward by
+  `Arc::clone` — never recreated — through every `to_working`/`publish` cycle for the whole
+  lifetime of a `Database`. Every relation's read methods (`has_edge`/`neighbours`/
+  `is_member`/`incident`/`members`) take a **shared** `read()` guard for their *entire*
+  GraphBLAS-touching sequence (not just the call against the relation's own matrix — private
+  `Vector::new`/`set_element`/`wait` calls needed covering too, another gap the first,
+  narrower-scoped guard missed). `to_mutable`'s `dup_to_owned` and every relation kind's
+  `publish`'s `container::publish` call take an **exclusive** `write()` guard on the *same*
+  `Arc`. `IdentifiedRelation`'s published form carries the same shared `guard` too and
+  write-locks it around its own `to_mutable`/`publish` calls, **even though no read method on
+  it ever touches its matrix** — because the hazard is engine-wide, not object-specific, its
+  writes still need to be excluded from any other relation's concurrent reads.
+  `RwLock<()>` guards no observable data (a pure FFI-thread-safety coordination primitive,
+  not interior mutability of anything a caller can read through it), so this does not change
+  `Snapshot`'s `Sync`-for-free status above.
+- **What this means for `docs/design/06-concurrency-v1.md` §1's "fallback: a per-relation
+  reader mutex, readers of one relation serialised"** — flagging this as decision-worthy per
+  the governing prompt's instruction, without editing the design doc itself: the fallback as
+  written anticipates a **per-relation** granularity. This task found the actual hazard is
+  **database-wide** (any two GraphBLAS-real-work calls from independent threads, regardless
+  of object) on this vendored, OpenMP-less build — a per-relation-only lock (this task's own
+  first attempt) does not close it. Whoever picks up real concurrent query execution (v1)
+  should treat "per-relation reader mutex" as too narrow a description of what's actually
+  needed on this build, and re-evaluate whether OpenMP (or a different vendored build) is
+  worth revisiting before investing further in fine-grained locking here.
+
+### What this doesn't change
+
+- `PublishedIdentifiedRelation`'s read side and `commit`'s O(state) write cost are unaffected
+  by the bug/fix above in any way that changes their own behavior — the bug was specifically
+  about the write **path** (`to_mutable`/`publish`) contending with concurrent readers, not
+  about correctness of any single-threaded read or write.
+- `crates/nodus-store/` was not touched.
+
+### Tests actually run
+
+`snapshot.rs`'s tests: `empty_database_has_no_vertices_and_no_relations`,
+`insert_with_a_name_already_taken_is_rejected` (unchanged), `commit_publishes_a_new_snapshot_
+old_reader_keeps_the_old_one` (adapted: asserts the `Arc<Snapshot>` read before a commit is
+untouched by it, rather than the pre-T-034 phrasing about an "owned clone"), new
+`snapshot_is_sync_by_construction_no_unsafe_impl_needed` (a compile-time `fn assert_sync<T:
+Sync>()` check — would fail to compile if `Snapshot` were not actually `Sync`), and the
+concurrency test replacing §19's `each_reader_gets_an_independent_correct_clone_verified_via_
+graphblas_accessors` (which specifically tested the deep-clone-per-reader design that no
+longer exists): **`readers_share_one_arc_snapshot_concurrent_graphblas_accessors_are_correct`**
+— 50 outer iterations, each with 1 writer thread doing 20 real commits and 4 reader threads
+doing 30 reads each, where **every read** takes a fresh `Arc<Snapshot>` via `db.read()` and
+calls real GraphBLAS-backed accessors (`has_edge`/`degree_out`) concurrently across all 4
+reader threads, checked against a writer-appended log for correctness (every edge provably
+committed before a given read must be present, with the right out-degree). Additionally, each
+reader thread also holds **one fixed `Arc<Snapshot>`, the same object across all 4 threads**,
+for the whole iteration, and cross-checks `degree_out`/`neighbours_out` agree with each other
+on it every read — the concrete "many threads sharing one shared, currently-being-superseded
+`Arc<Snapshot>`" scenario the bug above was found in.
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.53s
+```
+
+```
+$ cargo test --workspace -- --test-threads=1
+...
+test result: ok. 35 passed; 0 failed; ...   (graphblas, unchanged by this task)
+test result: ok. 1 passed; 0 failed; ...    (graphblas integration)
+test result: ok. 1 passed; 0 failed; ...    (graphblas-sys bindings)
+test result: ok. 58 passed; 0 failed; ...   (nodus-core: was 57 pre-task; +1 net -- the new
+                                              snapshot_is_sync_by_construction test; one old
+                                              test renamed/rewritten in place, not added)
+test result: ok. 29 passed; 0 failed; ...   (nodus-store, unchanged, not touched)
+```
+
+Repeated the concurrency test specifically (`cargo test -p nodus-core --lib -- --test-threads=1
+readers_share_one_arc_snapshot`) **5 times after the fix landed, 5/5 passed** (it had failed
+reliably, ~5/5, both before any fix and after the insufficient Round-1 fix above) — genuinely
+not flaky once the real, database-wide guard was in place. Also reran the whole `nodus-core`
+lib test suite 3 additional times (58/58 passing each time) and `graphblas`'s own lib suite 3
+additional times (35/35 passing each time, confirming this task's `container.rs` additions
+didn't destabilize anything there).
+
+```
+$ cargo clippy -p nodus-core --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 58.54s
+```
+Zero warnings from `nodus-core`'s own source files (`graphblas`/`graphblas-sys` show their
+same pre-existing, unrelated baseline: 4x `&PathBuf`-vs-`&Path` in `graphblas-sys/build.rs`,
+4x undocumented-unsafe-block from the `impl_graphblas_type!` macro expansion — confirmed by
+diffing against the pre-task warning list, no new entries).
+
+```
+$ cargo clippy -p graphblas --all-targets
+```
+Same pre-existing baseline exactly (the same 4 `&PathBuf` + 4 macro-expansion
+undocumented-unsafe warnings as every prior section in this file) — the new
+`PublishedMatrix::extract_element`/`dup_to_owned` and `ops::mxv_published`/`vxm_published`
+additions produce zero new clippy findings.
+
+```
+$ cargo deny check
+...
+advisories ok, bans ok, licenses ok, sources ok
+```
+Same pre-existing informational notices (unmatched license allowances, `shlex` at two
+versions from `bindgen` vs. `cmake`) as every prior section — no new external dependencies.
+
+### What's built vs. what remains (honest summary)
+
+- **Done, fully:** `StructuralRelation`, `IdentifiedRelation`, and `HyperRelation` all have a
+  working, tested published form; `Snapshot` stores all three; `Database::read()` is O(1)
+  again; `Snapshot` is genuinely `Sync` via auto-trait derivation, no `unsafe impl` anywhere
+  in `nodus-core`; the real concurrent-write-vs-read hazard this task's own verification
+  found is closed and re-verified, not just patched and trusted.
+- **Decision-worthy, flagged rather than silently absorbed:** the design docs' "per-relation
+  reader mutex" fallback (`docs/design/06-concurrency-v1.md` §1) undersells the granularity
+  actually required on this vendored GraphBLAS build — it needs to be database-wide, not
+  per-relation, per the real bug found and fixed in this task. Whoever picks up v1 real
+  concurrency should read this section's "The real bug" account before assuming per-relation
+  locking is sufficient.

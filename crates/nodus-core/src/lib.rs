@@ -15,13 +15,16 @@ pub mod snapshot;
 pub mod traversal;
 
 pub use columns::{Column, ColumnKind, Value};
-pub use hyper_relation::{HyperRelation, HyperRelationError};
+pub use hyper_relation::{HyperRelation, HyperRelationError, PublishedHyperRelation};
 pub use id::{
     EdgeId, EdgeKind, EdgeSlotAllocator, Id, IdError, Slot, SlotAllocator, StaleId, VertexId,
     VertexKind, VertexSlotAllocator, MAX_GEN, MAX_SLOT,
 };
-pub use relation::{IdentifiedRelation, RelationError, StructuralRelation};
-pub use snapshot::{Database, Snapshot, SnapshotError};
+pub use relation::{
+    IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation, RelationError,
+    StructuralRelation,
+};
+pub use snapshot::{Database, Snapshot, SnapshotError, WorkingSnapshot};
 pub use traversal::{
     k_hop, reach, two_hop_via_mxm, Direction, MaxHops, StructuralExpand, TraversalError,
 };

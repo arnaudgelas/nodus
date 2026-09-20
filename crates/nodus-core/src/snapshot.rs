@@ -1,91 +1,110 @@
-//! D-14 (v0/naive form): single-writer, many-reader snapshots via `Arc`-swap.
+//! D-14: single-writer, many-reader snapshots via `Arc`-swap, with `Snapshot` now backed by
+//! the D-33''/T-019'' **published** (read-only, genuinely `Sync`) relation forms (T-034).
+//!
+//! What *has* changed relative to the previous version of this module is [`Database::read`]: it
+//! is O(1) again (a cheap `Arc::clone`), not O(current state size).
 //!
 //! Builds on T-020's [`crate::id`] (`VertexSlotAllocator`/`EdgeSlotAllocator`), T-021's
-//! [`crate::relation`] (`StructuralRelation`/`IdentifiedRelation`), T-023's
-//! [`crate::hyper_relation`] (`HyperRelation`), and T-030's [`crate::columns`] (`Column`).
-//! There is no catalog/schema layer yet (T-022+), so [`Snapshot`] indexes each collection by
-//! a plain `String` name rather than through a real catalog type — the same "not this task's
-//! job" scope note T-030's own report already made about `columns.rs`.
+//! [`crate::relation`] (`StructuralRelation`/`IdentifiedRelation`, and their new T-034
+//! published counterparts), T-023's [`crate::hyper_relation`] (`HyperRelation`/
+//! `PublishedHyperRelation`), and T-030's [`crate::columns`] (`Column`). There is no
+//! catalog/schema layer yet (T-022+), so both [`Snapshot`] and [`WorkingSnapshot`] index each
+//! collection by a plain `String` name rather than through a real catalog type — the same
+//! "not this task's job" scope note T-030's own report already made about `columns.rs`.
 //!
-//! ## Post-hoc soundness fix — read this before assuming `Snapshot` is `Sync`
+//! ## Published (read-only) relation forms — the real fix for `Database::read`'s cost (T-034)
 //!
-//! An earlier version of this module shared a single `Snapshot` across reader threads behind
-//! `Arc<Snapshot>`, backed by an `unsafe impl Sync for Snapshot {}`. Independent verification
-//! found that impl unsound: `Snapshot`'s own safe public accessors
-//! (`structural(name).has_edge(..)`/`degree_out(..)`/`neighbours_out(..)`, and the equivalent
-//! `IdentifiedRelation`/`HyperRelation` methods) call into a plain, unpublished
-//! `graphblas::Matrix<T>`, and `crates/graphblas` deliberately does **not** implement `Sync`
-//! for `Matrix<T>` (T-012) — concurrent calls into this vendored, OpenMP-less GraphBLAS build
-//! from independent threads reproduce real `SIGTRAP` crashes
-//! (`docs/V0-SCAFFOLD-STATUS.md` §9/§10). `unsafe impl Sync for Snapshot` overrode Rust's
-//! correct auto-trait inference to make `Arc<Snapshot>` type-check for cross-thread handoff,
-//! but never made that crossing actually safe — it just hid the unsoundness from the
-//! compiler behind a manual trait impl the old MVCC test never actually exercised (it only
-//! read plain-Rust bookkeeping fields concurrently, never a GraphBLAS-backed accessor).
+//! An earlier version of this module found `unsafe impl Sync for Snapshot {}` unsound (see
+//! `docs/V0-SCAFFOLD-STATUS.md` §19's Addendum) and, as a stopgap ("Option B"), made
+//! `Snapshot` genuinely not `Sync` and made `Database::read()` return an owned, O(current
+//! state size) deep clone instead of a shared `Arc<Snapshot>`. That Addendum explicitly named
+//! "Option A" — routing relation storage through the D-33''/T-019'' `PublishedMatrix`
+//! mechanism, restoring a cheap `Arc<Snapshot>` — as the architecturally correct fix, deferred
+//! because it was too large to land safely alongside a bug fix. **This module now implements
+//! Option A**, split per relation kind (see "Scope of this task" below for exactly which):
 //!
-//! **The fix landed here is Option B (a safe stopgap), not Option A (the architecturally
-//! correct fix).** Option A would route [`crate::relation`]/[`crate::hyper_relation`]'s
-//! storage through the D-33''/T-019'' read-only `PublishedMatrix` mechanism
-//! (`crates/graphblas/src/container.rs`), which T-015-P's TSan harness proved sound for
-//! *concurrent reads of a published matrix* — but that mechanism's own `PublishedMatrix`
-//! does not yet implement `Sync` either (see its doc comment: "v0 has no `Arc`-based sharing
-//! story yet — that's v1, D-16"), and wiring `relation.rs`/`hyper_relation.rs` onto it is a
-//! multi-hundred-line rewrite of both modules' storage representation and every accessor,
-//! plus the commit-path publish/unpublish lifecycle — too large a change to land soundly
-//! (and safely for other in-flight work on those modules) inside this bug-fix task. That
-//! remains real, open follow-up work; it is not done here.
+//! - [`crate::relation::StructuralRelation`]/[`crate::relation::IdentifiedRelation`] and
+//!   [`crate::hyper_relation::HyperRelation`] keep their existing **mutable** API exactly as
+//!   it was — untouched, still used by [`WorkingSnapshot`] (the type a
+//!   [`Database::commit`] mutation closure actually operates on).
+//! - Each gained a **published, read-only counterpart** —
+//!   [`crate::relation::PublishedStructuralRelation`],
+//!   [`crate::relation::PublishedIdentifiedRelation`],
+//!   [`crate::hyper_relation::PublishedHyperRelation`] — wrapping a
+//!   `graphblas::container::PublishedMatrix<T>` (or one per role, for hyper-relations)
+//!   instead of a plain, unpublished `graphblas::Matrix<T>`, and exposing exactly the *read*
+//!   methods this module needs. `PublishedMatrix<T>` is genuinely `Sync` (see
+//!   `crates/graphblas/src/container.rs`'s own audited `unsafe impl`, added the task before
+//!   this one), so every one of these published wrapper types is `Sync` **for free**, via
+//!   ordinary auto-trait derivation — no `unsafe impl Sync` anywhere in `relation.rs`,
+//!   `hyper_relation.rs`, or this module.
+//! - [`Snapshot`] now holds the *published* forms. [`Database::commit`]'s mutation closure
+//!   still operates on the mutable forms, via a separate [`WorkingSnapshot`] built by calling
+//!   `to_mutable()` on every relation in the current `Arc<Snapshot>` (real `GrB_Matrix_dup`
+//!   under the hood, `PublishedMatrix::dup_to_owned` — **not** the destructive
+//!   `PublishedMatrix::unpublish`, since the published matrix a `to_mutable()` call reads from
+//!   may still be shared with concurrent readers via `Arc<Snapshot>` and must be left
+//!   untouched). After `mutate` runs, every relation in the `WorkingSnapshot` is published
+//!   back (`.publish(ctx)`) into a fresh [`Snapshot`], which is what actually gets swapped in.
+//!   This is exactly the D-33'' lifecycle `docs/design/03-topology-storage.md` §2 describes:
+//!   unload → owned reload → mutate → republish (here, "unload" is the non-destructive
+//!   dup-based variant, for the reason just given).
 //!
-//! Option B, actually taken: **`Snapshot` is no longer shared across threads at all**, so it
-//! has no `Sync` requirement to satisfy and none is claimed. There is no `unsafe impl Sync`
-//! anywhere in this module any more.
+//! ## Scope of this task (T-034): what got the full treatment, honestly stated
 //!
-//! ## `Mutex<Snapshot>`, not `RwLock<Arc<Snapshot>>` — the decision made here
+//! **All three relation kinds got the full published-form treatment** —
+//! `StructuralRelation`, `IdentifiedRelation`, and `HyperRelation` each have a working
+//! `Published*` counterpart, and [`Snapshot`] stores all three in published form. This turned
+//! out feasible in one task (rather than needing to scope down to just `StructuralRelation`,
+//! which the task anticipated as a fallback) because the read APIs involved are small and, for
+//! `IdentifiedRelation` specifically, don't even touch the matrix at all (its
+//! `edges_between`/`has_edge`/`neighbours_*`/`degree_*` are answered entirely by the
+//! `by_st`/`by_ts` side tables — see [`crate::relation::PublishedIdentifiedRelation`]'s doc
+//! comment). `HyperRelation`'s published form (`PublishedHyperRelation`) follows the same
+//! pattern as `StructuralRelation`'s, once per declared role.
 //!
-//! The struct-level docs on [`Snapshot`] explain *why* it is safe to construct an owned copy
-//! (no interior mutability). The reason the storage below is a plain `std::sync::Mutex`
-//! rather than the previous `RwLock<Arc<Snapshot>>` is a hard type-system consequence of that
-//! fix, not a style preference: `Arc<T>` is `Send`/`Sync` **only when `T: Send + Sync`**, so
-//! once `Snapshot` is honestly not `Sync`, `Arc<Snapshot>` cannot cross a thread boundary at
-//! all any more (not even indirectly, e.g. via a `RwLock<Arc<Snapshot>>` field, since
-//! `RwLock<T>: Sync` itself requires `T: Send + Sync`). `Mutex<T>`, by contrast, is `Sync`
-//! whenever `T: Send` — it does not additionally require `T: Sync`, precisely because a
-//! `Mutex` only ever lets *one* thread touch its contents at a time, which is exactly the
-//! guarantee `Snapshot`'s GraphBLAS-backed fields need. So `Database` now stores a bare
-//! `Mutex<Snapshot>` (no `Arc` in the storage at all): every [`Database::read`] and
-//! [`Database::commit`] takes the lock, does a real `Snapshot::try_clone`
-//! (`GrB_Matrix_dup`-based deep clone) while holding it, and drops the lock — see each
-//! method's doc comment for the exact critical section. `arc-swap` was considered (and
-//! rejected, per D-01's license-only allow-list plus this branch's "prefer `std` when it's a
-//! perfectly fine naive substitute" precedent, D-23's from-scratch CRC32C being the clearest
-//! example) for the *original* cheap-Arc-handoff design; it is moot now, since there is no
-//! shareable pointer left to lock-freely swap — reintroducing it is exactly what Option A's
-//! `PublishedMatrix`-backed redesign would need to revisit.
+//! ## `Snapshot: Sync` — the real justification, re-derived, not reasserted
 //!
-//! ## Reader lifecycle — the actual guarantee, honestly restated
+//! `Snapshot`'s fields are now: `VertexSlotAllocator`, `EdgeSlotAllocator` (both plain
+//! `Vec`-backed data, `id.rs`'s own tests/impls confirm no interior mutability), `HashMap<
+//! String, PublishedStructuralRelation>`, `HashMap<String, PublishedIdentifiedRelation>`,
+//! `HashMap<String, PublishedHyperRelation>` (all three now `Sync`, see above), and
+//! `HashMap<String, Column>` (`Column`, T-030, is already ordinary owned Rust data with no
+//! GraphBLAS handle and no interior mutability). **Every field of `Snapshot` is `Sync`, so
+//! `Snapshot` itself is `Sync` via Rust's ordinary auto-trait derivation — no `unsafe impl`
+//! anywhere in this module, unconditional or otherwise.** This is a stronger, more honest
+//! position than the original (unsound) `unsafe impl Sync for Snapshot {}` this branch
+//! shipped and then had to walk back twice: this time nothing needs to be manually asserted,
+//! because the type genuinely satisfies `Sync`'s auto-trait rules on its own — the actual
+//! interior-mutability/thread-safety work was already done and audited once, inside
+//! `graphblas::container::PublishedMatrix`'s own `unsafe impl`, and every type in this crate
+//! that wraps one merely inherits that already-justified guarantee instead of re-asserting it.
 //!
-//! `Database::read()` takes the lock, deep-clones the current `Snapshot`, and drops the lock
-//! before returning the clone to the caller. That clone is **fully independent, owned data**:
-//! no later commit can mutate it (there is nothing shared left to mutate), and it involves no
-//! `Sync` requirement on `Snapshot` at all, because nothing is ever shared. This is a
-//! deliberate, explicit performance regression relative to D-14's original design intent
-//! (`Arc`-based "cheap handoff, no copy" reads) traded for actual soundness —
-//! [`tests::mvcc_reader_owns_an_independent_clone_across_concurrent_commits`] exercises the
-//! property this stopgap actually provides: each reader's owned clone is unaffected by, and
-//! independent of, concurrent writer commits, verified with real OS threads across many
-//! interleavings.
+//! ## `Mutex<Arc<Snapshot>>` — the storage, and why it's a cheap `Arc::clone` again
+//!
+//! `Database` stores `Mutex<Arc<Snapshot>>`. Because `Snapshot: Sync` again (for real, see
+//! above), `Arc<Snapshot>: Send + Sync` holds (as `Arc<T>` requires `T: Send + Sync`, and
+//! `Snapshot` also has no non-`Send` field — every field here is plain owned data or a
+//! `PublishedMatrix`, itself `Send`), so `Mutex<Arc<Snapshot>>` can be shared across threads
+//! and handed out via a cheap pointer-refcount bump exactly like D-14's original design
+//! intended. [`Database::read`] takes the lock only long enough to clone the `Arc` and returns
+//! it — O(1), not O(current state size).
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use graphblas::Context;
 
 use crate::columns::Column;
-use crate::hyper_relation::{HyperRelation, HyperRelationError};
+use crate::hyper_relation::{HyperRelation, HyperRelationError, PublishedHyperRelation};
 use crate::id::{EdgeSlotAllocator, VertexSlotAllocator};
-use crate::relation::{IdentifiedRelation, RelationError, StructuralRelation};
+use crate::relation::{
+    IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation, RelationError,
+    StructuralRelation,
+};
 
-/// Errors that can arise while building or committing a [`Snapshot`].
+/// Errors that can arise while building, mutating, or publishing a snapshot.
 ///
 /// Wraps the existing per-module error types (T-021/T-023's `RelationError`/
 /// `HyperRelationError`) rather than inventing a parallel error hierarchy — a snapshot
@@ -94,11 +113,11 @@ use crate::relation::{IdentifiedRelation, RelationError, StructuralRelation};
 /// this module (naming collisions/lookups).
 #[derive(Debug)]
 pub enum SnapshotError {
-    /// A binary-edge relation operation failed (deep-clone during commit, or a caller's
-    /// mutation closure).
+    /// A binary-edge relation operation failed (publish/`to_mutable` during commit, or a
+    /// caller's mutation closure).
     Relation(RelationError),
-    /// A hyper-relation operation failed (deep-clone during commit, or a caller's mutation
-    /// closure).
+    /// A hyper-relation operation failed (publish/`to_mutable` during commit, or a caller's
+    /// mutation closure).
     HyperRelation(HyperRelationError),
     /// A caller tried to insert a structural/identified/hyper relation or column under a
     /// name that already exists in this snapshot.
@@ -136,15 +155,9 @@ impl From<HyperRelationError> for SnapshotError {
 /// Convenience alias for a `Result` with [`SnapshotError`] as the error type.
 pub type Result<T> = std::result::Result<T, SnapshotError>;
 
-/// An immutable bundle of the entire database's state at one point in time (D-14).
-///
-/// Genuinely immutable: every field is a plain, owned value with **no interior
-/// mutability** anywhere in this type or the types it holds (`StructuralRelation`,
-/// `IdentifiedRelation`, `HyperRelation`, `Column`, `SlotAllocator` are all ordinary owned
-/// structs — none of them wrap a `Cell`/`RefCell`/`Mutex`/atomic). An `&Snapshot` (or the
-/// `Arc<Snapshot>` a reader holds) therefore cannot observe a later writer's changes under
-/// any circumstance, by construction, not by convention: there is no shared mutable cell
-/// inside a `Snapshot` a writer could reach through even if it tried.
+/// An immutable, **published**, genuinely-`Sync` bundle of the entire database's state at one
+/// point in time (D-14, T-034). See the module doc comment's "`Snapshot: Sync`" section for
+/// the field-by-field justification.
 ///
 /// No catalog/schema layer exists yet (T-022+), so relations/hyper-relations/columns are
 /// indexed by a plain `String` name here — a real catalog would replace this indexing, not
@@ -152,18 +165,22 @@ pub type Result<T> = std::result::Result<T, SnapshotError>;
 pub struct Snapshot {
     vertex_allocator: VertexSlotAllocator,
     edge_allocator: EdgeSlotAllocator,
-    structural: HashMap<String, StructuralRelation>,
-    identified: HashMap<String, IdentifiedRelation>,
-    hyper: HashMap<String, HyperRelation>,
+    structural: HashMap<String, PublishedStructuralRelation>,
+    identified: HashMap<String, PublishedIdentifiedRelation>,
+    hyper: HashMap<String, PublishedHyperRelation>,
     columns: HashMap<String, Column>,
+    /// **The single, database-wide `Arc<RwLock<()>>` every relation in this `Snapshot`
+    /// shares** -- see [`crate::relation::PublishedStructuralRelation`]'s doc comment for the
+    /// full, empirically-found reason this exists: this vendored, OpenMP-less GraphBLAS build
+    /// is not safe for two threads calling GraphBLAS functions that do real work at the same
+    /// instant, even against unrelated matrices, so a per-relation-*name* lock (this task's
+    /// first attempt) is not enough -- every relation's read methods and every relation's
+    /// write-side `to_mutable`/`publish` calls must contend for the *identical* lock. Created
+    /// once ([`Snapshot::empty`]) and threaded forward, `Arc::clone`d (never recreated), for
+    /// as long as this `Database` exists.
+    guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
-// `Matrix<T>` (inside `StructuralRelation`/`IdentifiedRelation`/`HyperRelation`) has no
-// `Debug` impl of its own (it's a raw GraphBLAS handle with no defined textual form), so
-// `Snapshot` cannot derive `Debug`. A manual, summary-only impl is enough for test
-// assertions/error messages (`Result::unwrap_err` requires the `Ok` type, here
-// `Arc<Snapshot>`, to be `Debug`) without pretending a matrix's contents have a meaningful
-// text form.
 impl fmt::Debug for Snapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Snapshot")
@@ -177,37 +194,6 @@ impl fmt::Debug for Snapshot {
     }
 }
 
-// NOTE (post-D-14 soundness fix -- see `docs/V0-SCAFFOLD-STATUS.md` §19 "Addendum"): there
-// used to be an `unsafe impl Sync for Snapshot {}` right here. It was **wrong** and has been
-// removed, not merely re-documented. `Snapshot` really does have no interior mutability at
-// the Rust-struct level (the `HashMap`s/`Vec`s), but that is not the whole of what `Sync`
-// promises: it promises that `&Snapshot`'s entire *safe* public API -- including
-// `structural(name).has_edge(..)`/`degree_out(..)`/`neighbours_out(..)` and the equivalent
-// `IdentifiedRelation`/`HyperRelation` accessors, all of which call into the vendored,
-// OpenMP-less GraphBLAS build through a plain, unpublished `Matrix<T>` -- is safe to invoke
-// concurrently from two threads sharing one `&Snapshot`. It is not: `crates/graphblas`
-// deliberately does not implement `Sync` for `Matrix<T>` (T-012), specifically because
-// concurrent calls into this GraphBLAS build from independent threads reproduce real
-// `SIGTRAP` crashes (`docs/V0-SCAFFOLD-STATUS.md` §9/§10). `unsafe impl Sync for Snapshot`
-// silently overrode that correct auto-trait inference so `Arc<Snapshot>` would compile for
-// cross-thread reader handoff -- it did not make the crossing sound, it just hid the
-// unsoundness from the compiler. The only thing that made the old
-// `mvcc_reader_sees_a_consistent_snapshot_across_concurrent_commits` test pass was that it
-// happened to call only plain-Rust bookkeeping accessors from its reader threads, never a
-// GraphBLAS-backed one -- see that test's current doc comment (renamed
-// `mvcc_reader_owns_an_independent_clone_across_concurrent_commits`) for what replaced it
-// and why.
-//
-// Fix chosen: Option B from the task that found this (a safe stopgap, not the
-// architecturally-correct fix -- see the status doc for why Option A, routing
-// `relation.rs`/`hyper_relation.rs` through the D-33''/T-019'' `PublishedMatrix` mechanism,
-// was judged too large a refactor to land soundly in this task). `Snapshot` is simply never
-// shared across threads any more: `Database::read()` now hands each caller an **owned, deep
-// clone** (`Snapshot::try_clone`, already implemented, real `GrB_Matrix_dup` under the hood)
-// instead of a shared `Arc<Snapshot>`. A type nothing ever shares across threads has no
-// `Sync` requirement to begin with, so none is asserted here -- correctly: `Snapshot` is not
-// `Sync`, and nothing in this module claims otherwise any more.
-
 impl Snapshot {
     /// An empty snapshot: no relations, hyper-relations, or columns declared yet, and both
     /// slot allocators fresh (no vertex/edge ever allocated).
@@ -219,38 +205,39 @@ impl Snapshot {
             identified: HashMap::new(),
             hyper: HashMap::new(),
             columns: HashMap::new(),
+            guard: std::sync::Arc::new(std::sync::RwLock::new(())),
         }
     }
 
-    /// A deep, independent copy of every piece of state in this snapshot: both slot
-    /// allocators (plain `Vec` clones), and a real `GrB_Matrix_dup` of every relation's,
-    /// hyper-relation's underlying matrix (via `StructuralRelation::try_clone`/
-    /// `IdentifiedRelation::try_clone`/`HyperRelation::try_clone`) and a plain `Vec`/`HashMap`
-    /// clone of every column (`Column` already derives `Clone` — pure Rust data, no
-    /// GraphBLAS handle). This is the naive cost D-14 is explicit about paying: **every**
-    /// commit does this once, over the *entire current state*, not just the parts a
-    /// transaction actually touches — see [`Database::commit`]'s doc comment for the cost
-    /// model stated plainly.
-    pub fn try_clone(&self, ctx: &Context) -> Result<Self> {
+    /// Builds a [`WorkingSnapshot`] a [`Database::commit`] mutation closure can actually
+    /// mutate: every published relation is turned back into its owned, mutable form via
+    /// `to_mutable()` (real `GrB_Matrix_dup` under the hood, **not** the destructive
+    /// `PublishedMatrix::unpublish`) — see the module doc comment's "Published (read-only)
+    /// relation forms" section for why non-destructive duplication is the right direction
+    /// here: `self` may still be reachable through a concurrently-held `Arc<Snapshot>`. Each
+    /// `to_mutable()` call takes `self.guard`'s exclusive lock internally (see each relation
+    /// type's own doc comment) -- this method does not need to lock anything itself.
+    pub fn to_working(&self, ctx: &Context) -> Result<WorkingSnapshot> {
         let mut structural = HashMap::with_capacity(self.structural.len());
         for (name, rel) in &self.structural {
-            structural.insert(name.clone(), rel.try_clone(ctx)?);
+            structural.insert(name.clone(), rel.to_mutable(ctx)?);
         }
         let mut identified = HashMap::with_capacity(self.identified.len());
         for (name, rel) in &self.identified {
-            identified.insert(name.clone(), rel.try_clone(ctx)?);
+            identified.insert(name.clone(), rel.to_mutable(ctx)?);
         }
         let mut hyper = HashMap::with_capacity(self.hyper.len());
         for (name, rel) in &self.hyper {
-            hyper.insert(name.clone(), rel.try_clone(ctx)?);
+            hyper.insert(name.clone(), rel.to_mutable(ctx)?);
         }
-        Ok(Self {
+        Ok(WorkingSnapshot {
             vertex_allocator: self.vertex_allocator.clone(),
             edge_allocator: self.edge_allocator.clone(),
             structural,
             identified,
             hyper,
             columns: self.columns.clone(),
+            guard: std::sync::Arc::clone(&self.guard),
         })
     }
 
@@ -265,15 +252,109 @@ impl Snapshot {
         &self.edge_allocator
     }
 
-    /// A mutable handle to the vertex allocator -- only meaningful inside a
-    /// [`Database::commit`] mutation closure, which operates on a private, not-yet-published
-    /// copy of the snapshot.
+    /// Looks up a published structural relation by name.
+    pub fn structural(&self, name: &str) -> Option<&PublishedStructuralRelation> {
+        self.structural.get(name)
+    }
+
+    /// Looks up a published identified relation by name.
+    pub fn identified(&self, name: &str) -> Option<&PublishedIdentifiedRelation> {
+        self.identified.get(name)
+    }
+
+    /// Looks up a published hyper-relation by name.
+    pub fn hyper(&self, name: &str) -> Option<&PublishedHyperRelation> {
+        self.hyper.get(name)
+    }
+
+    /// Looks up a property column by name.
+    pub fn column(&self, name: &str) -> Option<&Column> {
+        self.columns.get(name)
+    }
+}
+
+/// The **mutable** working copy a [`Database::commit`] mutation closure actually operates on
+/// (T-034). This is the type the old, pre-T-034 `Snapshot` used to be: every relation here is
+/// the ordinary mutable [`StructuralRelation`]/[`IdentifiedRelation`]/[`HyperRelation`] (their
+/// existing APIs, completely unchanged by this task). A `WorkingSnapshot` is never shared
+/// across threads (it lives entirely inside one [`Database::commit`] call, on the thread that
+/// called it) and has no `Sync` requirement — its whole purpose is to be a private,
+/// exclusively-owned place to run real mutations before republishing.
+pub struct WorkingSnapshot {
+    vertex_allocator: VertexSlotAllocator,
+    edge_allocator: EdgeSlotAllocator,
+    structural: HashMap<String, StructuralRelation>,
+    identified: HashMap<String, IdentifiedRelation>,
+    hyper: HashMap<String, HyperRelation>,
+    columns: HashMap<String, Column>,
+    /// The same database-wide `Arc<RwLock<()>>` the [`Snapshot`] this was built from carries
+    /// (or a fresh one, for [`Self::empty`]) -- threaded into every relation [`Self::publish`]
+    /// produces. See [`Snapshot`]'s own `guard` field doc comment.
+    guard: std::sync::Arc<std::sync::RwLock<()>>,
+}
+
+impl WorkingSnapshot {
+    /// An empty working snapshot — mostly useful for tests; a real caller gets one from
+    /// [`Snapshot::to_working`] inside [`Database::commit`].
+    pub fn empty() -> Self {
+        Self {
+            vertex_allocator: VertexSlotAllocator::new(),
+            edge_allocator: EdgeSlotAllocator::new(),
+            structural: HashMap::new(),
+            identified: HashMap::new(),
+            hyper: HashMap::new(),
+            columns: HashMap::new(),
+            guard: std::sync::Arc::new(std::sync::RwLock::new(())),
+        }
+    }
+
+    /// Publishes every relation in this working copy (D-33''/T-019'' publication) into a
+    /// fresh, immutable, genuinely-`Sync` [`Snapshot`] — the reverse of
+    /// [`Snapshot::to_working`], and the last step of [`Database::commit`]'s write lifecycle.
+    /// Every relation's `publish()` call below is handed a clone of `self.guard` -- the same
+    /// underlying lock, not a fresh one -- so it contends correctly against any reader still
+    /// holding the *previous* generation of this `Snapshot`. See [`Snapshot`]'s `guard` field
+    /// doc comment for why this must be a single shared lock, not one per relation.
+    pub fn publish(self, ctx: &Context) -> Result<Snapshot> {
+        let mut structural = HashMap::with_capacity(self.structural.len());
+        for (name, rel) in self.structural {
+            structural.insert(name, rel.publish(ctx, std::sync::Arc::clone(&self.guard))?);
+        }
+        let mut identified = HashMap::with_capacity(self.identified.len());
+        for (name, rel) in self.identified {
+            identified.insert(name, rel.publish(ctx, std::sync::Arc::clone(&self.guard))?);
+        }
+        let mut hyper = HashMap::with_capacity(self.hyper.len());
+        for (name, rel) in self.hyper {
+            hyper.insert(name, rel.publish(ctx, std::sync::Arc::clone(&self.guard))?);
+        }
+        Ok(Snapshot {
+            vertex_allocator: self.vertex_allocator,
+            edge_allocator: self.edge_allocator,
+            structural,
+            identified,
+            hyper,
+            columns: self.columns,
+            guard: self.guard,
+        })
+    }
+
+    /// The vertex id allocator.
+    pub fn vertex_allocator(&self) -> &VertexSlotAllocator {
+        &self.vertex_allocator
+    }
+
+    /// The edge id allocator.
+    pub fn edge_allocator(&self) -> &EdgeSlotAllocator {
+        &self.edge_allocator
+    }
+
+    /// A mutable handle to the vertex allocator.
     pub fn vertex_allocator_mut(&mut self) -> &mut VertexSlotAllocator {
         &mut self.vertex_allocator
     }
 
-    /// A mutable handle to the edge allocator -- see
-    /// [`Snapshot::vertex_allocator_mut`]'s doc comment.
+    /// A mutable handle to the edge allocator.
     pub fn edge_allocator_mut(&mut self) -> &mut EdgeSlotAllocator {
         &mut self.edge_allocator
     }
@@ -283,8 +364,7 @@ impl Snapshot {
         self.structural.get(name)
     }
 
-    /// A mutable handle to a structural relation by name -- see
-    /// [`Snapshot::vertex_allocator_mut`]'s doc comment on when this is meaningful.
+    /// A mutable handle to a structural relation by name.
     pub fn structural_mut(&mut self, name: &str) -> Option<&mut StructuralRelation> {
         self.structural.get_mut(name)
     }
@@ -309,7 +389,7 @@ impl Snapshot {
         self.identified.get_mut(name)
     }
 
-    /// Declares a new, named identified relation. See [`Snapshot::insert_structural`]'s doc
+    /// Declares a new, named identified relation. See [`Self::insert_structural`]'s doc
     /// comment on the shared-namespace/name-collision rule.
     pub fn insert_identified(&mut self, name: impl Into<String>, rel: IdentifiedRelation) -> Result<()> {
         let name = name.into();
@@ -328,8 +408,8 @@ impl Snapshot {
         self.hyper.get_mut(name)
     }
 
-    /// Declares a new, named hyper-relation. See [`Snapshot::insert_structural`]'s doc
-    /// comment on the shared-namespace/name-collision rule.
+    /// Declares a new, named hyper-relation. See [`Self::insert_structural`]'s doc comment
+    /// on the shared-namespace/name-collision rule.
     pub fn insert_hyper(&mut self, name: impl Into<String>, rel: HyperRelation) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
@@ -348,8 +428,7 @@ impl Snapshot {
     }
 
     /// Declares a new, named property column, starting empty (`Column::new`). See
-    /// [`Snapshot::insert_structural`]'s doc comment on the shared-namespace/name-collision
-    /// rule.
+    /// [`Self::insert_structural`]'s doc comment on the shared-namespace/name-collision rule.
     pub fn insert_column(&mut self, name: impl Into<String>, column: Column) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
@@ -369,19 +448,17 @@ impl Snapshot {
     }
 }
 
-/// Owns the *current* [`Snapshot`] and the single writer-side commit path (D-14, naive
-/// form): single writer, many readers, commit = build-a-complete-new-snapshot-then-swap.
+/// Owns the *current* [`Snapshot`] and the single writer-side commit path (D-14): single
+/// writer, many readers, commit = build-a-mutable-working-copy -> mutate -> republish -> swap.
 ///
 /// v0 has exactly one `Database` per process' worth of state, mirroring `graphblas::Context`
 /// (T-012)'s own "one engine per process" framing -- there is no multi-database/catalog
 /// concept here, consistent with every other module in this crate not having one yet.
 ///
-/// Storage is a bare `Mutex<Snapshot>`, not the `Arc<Snapshot>`-behind-a-lock this used to
-/// be -- see the module doc comment's "`Mutex<Snapshot>`, not `RwLock<Arc<Snapshot>>`"
-/// section for exactly why that's a forced consequence of `Snapshot` genuinely not being
-/// `Sync`, not a style choice.
+/// Storage is `Mutex<Arc<Snapshot>>` -- see the module doc comment's "`Mutex<Arc<Snapshot>>`"
+/// section for why this is sound again now that `Snapshot` is genuinely `Sync`.
 pub struct Database {
-    current: Mutex<Snapshot>,
+    current: Mutex<Arc<Snapshot>>,
     ctx: Context,
 }
 
@@ -395,74 +472,66 @@ impl Database {
     /// A fresh database, starting from [`Snapshot::empty`].
     pub fn new() -> Self {
         Self {
-            current: Mutex::new(Snapshot::empty()),
+            current: Mutex::new(Arc::new(Snapshot::empty())),
             ctx: Context::new(),
         }
     }
 
-    /// Returns an owned, independent copy of the current snapshot.
-    ///
-    /// **Post-soundness-fix behavior (see the module doc comment's "Post-hoc soundness fix"
-    /// and "Reader lifecycle" sections, and `docs/V0-SCAFFOLD-STATUS.md` §19):** this used
-    /// to hand out a cheap `Arc::clone` of a shared `Snapshot`. It no longer does, because
-    /// `Snapshot` is not actually `Sync` -- sharing one across reader threads was unsound for
-    /// any caller touching a GraphBLAS-backed accessor concurrently. Instead, `read()` takes
-    /// the lock just long enough to call [`Snapshot::try_clone`] on the current snapshot (a
-    /// real, `GrB_Matrix_dup`-based deep clone of every relation/hyper-relation, per
-    /// `Database::commit`'s cost-model doc comment below) and **drops the lock before
-    /// returning** -- so the returned clone is fully independent of the live `Database` and
-    /// of every other reader, and a concurrent [`Database::commit`] can neither block nor
-    /// affect it once it's been handed back. This is a deliberate performance regression
-    /// relative to D-14's original "cheap Arc handoff, no copy" intent, traded for actual
-    /// soundness; see the module doc comment for what closing it for real (Option A) would
-    /// require.
-    pub fn read(&self) -> Result<Snapshot> {
-        // Scoped so the `MutexGuard` is dropped the instant the clone finishes -- never held
-        // across anything else.
-        let guard = self.current.lock().expect("snapshot lock poisoned");
-        guard.try_clone(&self.ctx)
+    /// Returns the current snapshot, shared. O(1): a `Mutex`-protected `Arc::clone`, not a
+    /// deep copy -- restored to D-14's original design intent now that `Snapshot` is
+    /// genuinely `Sync` (see the module doc comment). The returned `Arc<Snapshot>` is safe to
+    /// hand to another thread and to call any of `Snapshot`'s read accessors on concurrently
+    /// with other readers doing the same, and independently of whatever the writer does next
+    /// (a later [`Database::commit`] only ever swaps the `Mutex`'s pointer; it never mutates
+    /// the `Snapshot` this call already handed out).
+    pub fn read(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.current.lock().expect("snapshot lock poisoned"))
     }
 
     /// Commits a batch of mutations, publishing a brand-new snapshot atomically.
     ///
-    /// **Cost model, stated plainly (the naive-form limitation this task is explicit about
-    /// paying for now):** every call to `commit` deep-clones the *entire current snapshot*
-    /// (every relation's/hyper-relation's matrix via real `GrB_Matrix_dup`, every column, both
-    /// slot allocators) before `mutate` even runs -- **O(current state size), not O(changes
-    /// in this transaction)**. A database with a million-edge relation pays for duplicating
-    /// that whole relation on every single commit, even a commit that adds one edge to an
-    /// unrelated, tiny relation. This is *exactly* the cost `docs/design/06-concurrency-v1.md`
-    /// §2's `Base + Δ⁺/Δ⁻` incremental-fold design (D-15/D-16) exists to eliminate --
-    /// currently (see this module's own doc comment) -- so it is
-    /// not fixed here. D-14's naive form is deliberately just "plain MVCC pointer-swapping,"
-    /// not an optimized version of it.
+    /// **Cost model, stated plainly (the naive-form limitation this module is explicit about
+    /// paying for now):** every call to `commit` still deep-copies the *entire current
+    /// snapshot's* relations into a mutable [`WorkingSnapshot`] (every relation's/
+    /// hyper-relation's matrix via real `GrB_Matrix_dup`, every column, both slot allocators)
+    /// before `mutate` even runs -- **O(current state size), not O(changes in this
+    /// transaction)** -- and pays the mirror-image cost again publishing every relation back
+    /// afterward. A database with a million-edge relation pays for duplicating (and
+    /// republishing) that whole relation on every single commit, even a commit that adds one
+    /// edge to an unrelated, tiny relation. This is *exactly* the cost
+    /// `docs/design/06-concurrency-v1.md` §2's `Base + Δ⁺/Δ⁻` incremental-fold design
+    /// (D-15/D-16) exists to eliminate -- currently (see this
+    /// module's own doc comment) -- so it is not fixed here. **What *did* change: only
+    /// `commit`'s cost is O(state) now -- [`Database::read`] is back to O(1)**, unlike the
+    /// version of this module immediately before T-034 (see the module doc comment's
+    /// "Published (read-only) relation forms" section).
     ///
     /// Single-writer is assumed, exactly as D-14 specifies ("single writer, many readers") --
     /// this method does not itself serialize concurrent callers against each other for
-    /// correctness of the *mutation*: the deep-clone-to-build-a-working-copy step below is
-    /// taken under the lock (so it never races a concurrent commit's own clone-or-swap), but
-    /// the `mutate` closure itself runs *outside* the lock, so two overlapping `commit` calls
-    /// would each mutate independently off whichever snapshot was current when each one took
-    /// its clone, and whichever finishes and swaps last would silently discard the other's
-    /// changes (a lost update, not a panic or a deadlock). Enforcing single-writer-ness (an
-    /// external mutex around all commits, or a dedicated writer thread/actor) is the caller's
-    /// responsibility in this naive form, matching the design doc's own stated scope (v1's
-    /// real writer pipeline, §4, is not built here either).
+    /// correctness of the *mutation*: building the working copy and publishing the result both
+    /// happen outside the lock (they only ever read the still-shared, immutable `Arc<Snapshot>`
+    /// they started from, or touch data nothing else can reach yet), and the lock is taken only
+    /// to read the starting `Arc` and, at the very end, to swap the finished one in. Two
+    /// overlapping `commit` calls would each build a working copy off whichever snapshot was
+    /// current when each one started, mutate independently, and whichever finishes and swaps
+    /// last would silently discard the other's changes (a lost update, not a panic/deadlock).
+    /// Enforcing single-writer-ness (an external mutex around all commits, or a dedicated
+    /// writer thread/actor) is the caller's responsibility in this naive form, matching the
+    /// design doc's own stated scope (v1's real writer pipeline, §4, is not built here either).
     ///
-    /// Returns `Ok(())` on success -- there is no cheap `Arc<Snapshot>` left to hand back for
-    /// free (see the module doc comment); a caller that wants the freshly-committed state
-    /// should call [`Database::read`] afterwards, which pays its own documented clone cost.
+    /// Returns `Ok(())` on success; a caller that wants the freshly-committed state should
+    /// call [`Database::read`] afterwards (now an O(1) `Arc::clone`).
     pub fn commit<F>(&self, mutate: F) -> Result<()>
     where
-        F: FnOnce(&mut Snapshot) -> Result<()>,
+        F: FnOnce(&mut WorkingSnapshot) -> Result<()>,
     {
-        let mut next = {
-            let guard = self.current.lock().expect("snapshot lock poisoned");
-            guard.try_clone(&self.ctx)?
-        };
-        mutate(&mut next)?;
+        let current = self.read();
+        let mut working = current.to_working(&self.ctx)?;
+        drop(current);
+        mutate(&mut working)?;
+        let published = working.publish(&self.ctx)?;
         let mut guard = self.current.lock().expect("snapshot lock poisoned");
-        *guard = next;
+        *guard = Arc::new(published);
         Ok(())
     }
 }
@@ -471,13 +540,13 @@ impl Database {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::Barrier;
     use std::thread;
 
     #[test]
     fn empty_database_has_no_vertices_and_no_relations() {
         let db = Database::new();
-        let snap = db.read().unwrap();
+        let snap = db.read();
         assert_eq!(snap.vertex_allocator().slot_count(), 0);
         assert_eq!(snap.edge_allocator().slot_count(), 0);
         assert!(snap.structural("people").is_none());
@@ -493,8 +562,8 @@ mod tests {
         })
         .unwrap();
 
-        // A reader grabs an owned clone *before* the next commit.
-        let before = db.read().unwrap();
+        // A reader grabs a shared `Arc<Snapshot>` *before* the next commit.
+        let before = db.read();
         assert_eq!(before.vertex_allocator().slot_count(), 0);
 
         db.commit(|snap| {
@@ -509,13 +578,14 @@ mod tests {
         })
         .unwrap();
 
-        // The reader's earlier owned clone is completely unaffected by the later commit --
-        // it was never shared with the writer to begin with.
+        // The reader's earlier `Arc<Snapshot>` is completely unaffected by the later commit --
+        // `commit` only ever swaps the `Mutex`'s pointer, never mutates the `Snapshot` this
+        // `Arc` points to.
         assert_eq!(before.vertex_allocator().slot_count(), 0);
         assert!(before.structural("knows").unwrap().capacity() > 0);
 
         // A fresh read sees the new state.
-        let after = db.read().unwrap();
+        let after = db.read();
         assert_eq!(after.vertex_allocator().slot_count(), 2);
     }
 
@@ -531,30 +601,31 @@ mod tests {
         assert!(matches!(err, SnapshotError::NameAlreadyExists(n) if n == "knows"));
     }
 
-    /// Replaces the pre-fix `mvcc_reader_sees_a_consistent_snapshot_across_concurrent_commits`
-    /// test, which only ever proved the *type-level* `Arc<Snapshot>`-sharing mechanism worked
-    /// -- it deliberately read only plain-Rust bookkeeping fields
-    /// (`VertexSlotAllocator::slot_count`/`StructuralRelation::capacity`) from its reader
-    /// threads, so it never actually exercised the hazard the (now-removed) `unsafe impl Sync
-    /// for Snapshot` was supposed to certify.
-    ///
-    /// This test exercises the property this module's fix actually provides (Option B, see
-    /// the module doc comment): a real writer thread commits many times (each commit adding
-    /// two vertices and one edge to relation `r`) while several real reader threads each call
-    /// [`Database::read`] repeatedly, taking their **own independent owned clone** every
-    /// time, and call genuinely GraphBLAS-backed accessors --
-    /// [`StructuralRelation::has_edge`]/[`StructuralRelation::degree_out`] -- concurrently
-    /// from those separate threads, on their own separately-owned snapshots. That is exactly
-    /// the concurrent-access pattern that was previously untested and unsound (many threads
-    /// touching GraphBLAS-backed state at the same time): it is sound here specifically
-    /// *because* no `Snapshot` is ever shared between threads any more -- each thread's
-    /// `has_edge`/`degree_out` calls run against a matrix only that thread owns, so there is
-    /// no concurrent access to any single `Matrix<T>` for GraphBLAS's own (non-`Sync`) API to
-    /// object to. Also asserts the clones are *correct*, not just "don't crash": every edge a
-    /// reader can prove (via a shared, writer-appended log) was committed before it took its
-    /// clone must actually be present with the right degree in that clone.
+    /// Compile-time evidence for the module doc comment's "`Snapshot: Sync`" section: if
+    /// `Snapshot` were not actually `Sync`, this function would fail to type-check (`Arc<T>:
+    /// Send` requires `T: Send + Sync`, and passing an `Arc<Snapshot>` across a real
+    /// `thread::spawn` boundary, as every test below does, requires exactly that). Kept as an
+    /// explicit, named assertion rather than relying only on the tests below happening to
+    /// compile.
+    fn assert_sync<T: Sync>() {}
     #[test]
-    fn each_reader_gets_an_independent_correct_clone_verified_via_graphblas_accessors() {
+    fn snapshot_is_sync_by_construction_no_unsafe_impl_needed() {
+        assert_sync::<Snapshot>();
+    }
+
+    /// Replaces the pre-T-034 `each_reader_gets_an_independent_correct_clone_verified_via_
+    /// graphblas_accessors` test, which exercised the *previous* design's actual guarantee
+    /// (every reader gets its own independent deep clone, because sharing was unsound). That
+    /// guarantee no longer applies -- readers now share **one** `Arc<Snapshot>** -- so this
+    /// test exercises the new design's real guarantee instead: many reader threads calling
+    /// real, GraphBLAS-backed accessors (`PublishedStructuralRelation::has_edge`/
+    /// `degree_out`, backed by a `PublishedMatrix<bool>`) **concurrently against the exact
+    /// same shared `Arc<Snapshot>`/`PublishedMatrix`**, while a writer thread keeps
+    /// committing (which never mutates that shared snapshot -- each commit produces and swaps
+    /// in a brand new one). Checked against a writer-appended log for correctness, same
+    /// rigor as `PublishedMatrix`'s own concurrent test: not just "doesn't crash".
+    #[test]
+    fn readers_share_one_arc_snapshot_concurrent_graphblas_accessors_are_correct() {
         const ITERATIONS: usize = 50;
         const COMMITS_PER_ITERATION: u64 = 20;
         const READS_PER_READER: usize = 30;
@@ -567,8 +638,9 @@ mod tests {
                 .unwrap();
 
             // Writer-appended log of every `(a, b)` edge actually committed so far, guarded
-            // by its own `Mutex` -- readers use it to know a *lower bound* on what a
-            // just-taken clone must contain (see the ordering note in the reader loop below).
+            // by its own `Mutex` -- readers use it to know a *lower bound* on what the
+            // just-taken `Arc<Snapshot>` must contain (see the ordering note in the reader
+            // loop below).
             let edges_committed: Arc<Mutex<Vec<(crate::id::VertexId, crate::id::VertexId)>>> =
                 Arc::new(Mutex::new(Vec::new()));
             let saw_problem = Arc::new(AtomicBool::new(false));
@@ -582,29 +654,36 @@ mod tests {
                 let edges_committed = Arc::clone(&edges_committed);
                 let saw_problem = Arc::clone(&saw_problem);
                 let barrier = Arc::clone(&barrier);
+                // One `Arc<Snapshot>`, shared by *every* reader thread (via `Arc::clone`
+                // below) -- the concrete case this test exists to prove sound: many threads
+                // calling real GraphBLAS-backed accessors concurrently against the exact same
+                // `PublishedMatrix`, not each against its own independently-owned copy (that
+                // was the pre-T-034 design's guarantee; this one is stronger).
+                let shared = db.read();
                 handles.push(thread::spawn(move || {
                     barrier.wait();
+                    let shared_verts = shared.vertex_allocator();
                     for _ in 0..READS_PER_READER {
-                        // Capture the "known committed" log *before* taking the clone: the
-                        // writer only appends to the log after its commit has already landed
-                        // (see the writer loop below), so anything in `known` at this point
-                        // happened-before this `db.read()` call in program order on this
+                        // Capture the "known committed" log *before* taking a fresh snapshot:
+                        // the writer only appends to the log after its commit has already
+                        // landed (see the writer loop below), so anything in `known` at this
+                        // point happened-before this `db.read()` call in program order on this
                         // thread -- and commits are monotonic (only ever add vertices/edges,
-                        // never remove), so the clone taken next is guaranteed to contain at
-                        // least everything in `known`. Capturing the two in the other order
-                        // would let a commit race in between and record an edge the clone
+                        // never remove), so the snapshot taken next is guaranteed to contain
+                        // at least everything in `known`. Capturing the two in the other order
+                        // would let a commit race in between and record an edge the snapshot
                         // (taken first) could legitimately not have yet -- a false failure,
                         // not a real one.
                         let known = edges_committed.lock().expect("log lock poisoned").clone();
-                        let snap = db.read().expect("snapshot clone failed");
+                        let snap = db.read();
                         let verts = snap.vertex_allocator();
                         let rel = snap.structural("r").expect("relation r must exist");
-                        for (a, b) in known {
-                            // Real GraphBLAS-backed accessors, called concurrently from
-                            // multiple reader threads -- each against its *own* independently
-                            // cloned `Matrix<bool>`, never a `Matrix` any other thread can
-                            // also reach. This is the property the old, removed `unsafe impl
-                            // Sync for Snapshot` claimed but never actually made safe.
+
+                        // Every read below runs against `snap`'s *own* `PublishedMatrix` --
+                        // freshly cloned this iteration, potentially the very same underlying
+                        // `Arc<Snapshot>` another reader thread also holds right now if no
+                        // commit has landed in between.
+                        for &(a, b) in &known {
                             match rel.has_edge(verts, a, b) {
                                 Ok(true) => {}
                                 _ => saw_problem.store(true, Ordering::SeqCst),
@@ -612,6 +691,28 @@ mod tests {
                             match rel.degree_out(verts, a) {
                                 Ok(d) if d >= 1 => {}
                                 _ => saw_problem.store(true, Ordering::SeqCst),
+                            }
+                        }
+
+                        // Also exercise `shared` -- the *one* `Arc<Snapshot>` every reader
+                        // thread in this iteration holds -- concurrently from all `READERS`
+                        // threads at once. `shared` is a fixed, possibly-stale snapshot (taken
+                        // once, before any reader thread started), so it is only checked for
+                        // internal self-consistency (every edge it reports must have degree
+                        // >= 1, and vice versa), never against the writer's growing log --
+                        // that is the property genuinely at stake here (concurrent access to
+                        // one shared `PublishedMatrix` is safe and self-consistent), not
+                        // "shared is up to date".
+                        if let Some(shared_rel) = shared.structural("r") {
+                            for slot in 0..shared_verts.slot_count().min(64) as u64 {
+                                let v = shared_verts.id(crate::id::Slot::from_index(slot));
+                                match (
+                                    shared_rel.degree_out(shared_verts, v),
+                                    shared_rel.neighbours_out(shared_verts, v),
+                                ) {
+                                    (Ok(d), Ok(n)) if d as usize == n.len() => {}
+                                    _ => saw_problem.store(true, Ordering::SeqCst),
+                                }
                             }
                         }
                     }
@@ -650,8 +751,8 @@ mod tests {
 
             assert!(
                 !saw_problem.load(Ordering::SeqCst),
-                "a reader's independently-cloned snapshot was missing or misreported an edge \
-                 that was already committed before the clone was taken"
+                "a reader's freshly-read shared Arc<Snapshot> was missing or misreported an \
+                 edge that was already committed before the read was taken"
             );
         }
     }
