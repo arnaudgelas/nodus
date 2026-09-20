@@ -1,4 +1,4 @@
-# v0 scaffold status (T-001, T-002, T-010, T-011, T-012, T-016, T-020, T-021, T-023)
+# v0 scaffold status (T-001, T-002, T-010, T-011, T-012, T-016, T-020, T-021, T-023, T-024)
 
 **This is a status file for a subset of v0's scaffolding, not a decision record and not an
 edit to `docs/PLAN.md` or `docs/design/*.md`.** Those remain authoritative; this file is
@@ -36,7 +36,7 @@ A 7-crate Cargo workspace under `crates/`, matching
 |---|---|
 | `graphblas-sys` | Real: bindgen'd FFI over vendored SuiteSparse:GraphBLAS 10.5.1. See §3. |
 | `graphblas` | Real: `Context`, `Matrix<T>`/`Vector<T>`/`Scalar<T>` for `bool`/`f64`/`i64`/`i32`; `mxm`/`mxv`/`vxm`, element-wise, `apply`/`select`/`reduce`, `assign`/`extract`/`transpose`, `build`/`extractTuples`/`resize`/`dup`/`clear` (T-013, §6); the D-33'' read-only container publication mechanism (T-019'', §8) and the bulk I/O it doubles as (T-014, §7); a per-thread `GxB_Context` wrapper (`GxbContext`, T-016, §12). Descriptors (T-013) and sparsity control (T-019'') are covered; a lazy/cached transpose (D-08) is not — see §9. |
-| `nodus-core` | Real (as of T-020/T-021/T-023, §11/§13/§14): generation-tagged ids + slot allocator (D-05), `StructuralRelation`/`IdentifiedRelation` binary-edge storage (D-06) with D-10' doubling capacity, and `HyperRelation` role-typed hypergraph incidence storage (D-11/D-12). No longer a placeholder. |
+| `nodus-core` | Real (as of T-020/T-021/T-023/T-024, §11/§13/§14/§15): generation-tagged ids + slot allocator (D-05), `StructuralRelation`/`IdentifiedRelation` binary-edge storage (D-06) with D-10' doubling capacity, `HyperRelation` role-typed hypergraph incidence storage (D-11/D-12), and traversal primitives (frontier expansion, masked BFS/k-hop, `Reach` per D-29'', an `mxm`-chain composition) built on top of the relation storage. No longer a placeholder. |
 | `nodus-store`, `nodus-algo`, `nodus`, `nodus-py` | Stubs: a `Cargo.toml` + a documented `lib.rs` with one placeholder public function each, so the workspace is real and `cargo build --workspace` succeeds. No actual logic — that's later tasks, out of scope here. |
 
 Workspace `Cargo.toml`: `resolver = "2"`, `edition = "2021"` via `[workspace.package]`,
@@ -1224,3 +1224,218 @@ changes to any other package).
 - **`delete_hyperedge` does not free the hyperedge's `EdgeId` slot** — same split as T-021's
   `on_vertex_deleted` taking an already-freed `Slot`. T-022's cascade policy owns deciding when
   (if ever) to call `EdgeSlotAllocator::free` on a deleted hyperedge's id.
+
+## 15. Traversal primitives (T-024)
+
+`crates/nodus-core/src/traversal.rs`, exposed from `lib.rs` (`pub mod traversal;` plus a
+`pub use` of `Direction`/`MaxHops`/`StructuralExpand`/`TraversalError`/`k_hop`/`reach`/
+`two_hop_via_mxm`). Builds on T-021's `relation.rs` (`StructuralRelation`/
+`IdentifiedRelation`) per D-29''/D-13'' (`docs/design/04-query-and-operators.md` §3/§4).
+Per the scope boundary, `id.rs`/`relation.rs`/`hyper_relation.rs` were read but not
+modified — this had real, load-bearing consequences for how this module is built (below),
+not just a formality.
+
+### The real constraint this task ran into: neither relation kind exposes `A_R`
+
+T-021's `StructuralRelation`/`IdentifiedRelation` only expose vertex-at-a-time queries
+(`neighbours_out`/`neighbours_in`) — there is no `fn matrix(&self) -> &Matrix<bool>`. The
+task description's framing ("expand a frontier... via `vxm`/`mxv`", "OR their structural
+patterns together first... via `eWiseAdd` over `A_R`-shaped BOOL matrices") assumes that
+accessor exists. It doesn't, and adding it would mean editing `relation.rs`, explicitly out
+of scope. Two real design decisions followed from this, both documented in
+`traversal.rs`'s own module doc comment, restated here:
+
+1. **Frontier expansion (item 1) and `Reach` (item 3) are built by calling
+   `neighbours_out`/`neighbours_in` once per frontier vertex and unioning the results**,
+   rather than building a multi-hot `Vector<bool>` and calling `ops::vxm`/`ops::mxv`
+   directly against a matrix this module doesn't have access to. Every GraphBLAS call this
+   path makes happens *inside* `relation.rs`'s already-tested methods — `traversal.rs`
+   itself makes exactly one direct GraphBLAS call anywhere in its non-test code (see item
+   2 below). This literally follows the task's own "reuse that pattern, don't duplicate the
+   FFI calls if a suitable method already exists" instruction, but means "expand a
+   multi-hot frontier in one `vxm` call" is not what happens — it's N single-vertex `vxm`
+   calls unioned in Rust, where N is the frontier size.
+2. **The structural union of relations in `R` (D-29'') is computed at the vector level, not
+   the matrix level.** Rather than `eWiseAdd`-ing `A_R` matrices together and doing one
+   `vxm` against the union, `expand_union` computes each relation's frontier expansion
+   separately (each already a `vxm`/`mxv` call inside `relation.rs`) and takes the
+   `HashSet` union. This is semantically identical to the matrix-level union for the
+   `LOR_LAND_BOOL` semiring this whole design uses (`u' * (A1 ∨ A2) = (u' * A1) ∨ (u' *
+   A2)`, since boolean AND distributes over boolean OR) — verified directly by
+   `oracle_reach_multi_relation_union_matches_reference_across_50_seeds`, below. It's a
+   performance difference (more, smaller `vxm` calls) not a correctness one, and becomes
+   moot if a future task adds a raw `A_R` accessor to `relation.rs`.
+
+Item 4 (an `mxm`-chain composing two hops, not just chained `vxm`s) has no such
+vector-level equivalent — a real second `Matrix<bool>` operand is unavoidable for
+`A.mxm(A)`. `two_hop_via_mxm(relation, verts, domain)` builds one honestly: a
+**domain-induced structural copy** of a `StructuralRelation`'s pattern, restricted to a
+caller-supplied `&[VertexId]` domain, assembled via repeated `neighbours_out` calls (the
+same public method used everywhere else in this module) and `Matrix::set_element`, then
+calls `graphblas::ops::mxm` with `Semiring::lor_land_bool` on that copy directly — this *is*
+a genuine `mxm(A, A)` composition, exercising the real `ops::mxm` FFI path, just against a
+freshly-built copy rather than a live view into `relation.rs`'s own storage. **T-025+
+should know**: this is O(|domain| + touched edges) to build the copy every call, not O(1);
+if a hot path needs repeated 2-hop `mxm` composition over the same domain, either cache the
+copy or (better) get a raw `A_R` accessor added to `relation.rs` in a task that's allowed
+to touch it.
+
+### The type rule (D-06) — enforcement mechanism
+
+Every public function in `traversal.rs` accepts only `&StructuralRelation`/
+`&IdentifiedRelation` (or `&dyn StructuralExpand`, a local trait implemented by exactly
+those two types) — never a `Matrix<T>`, never a caller-supplied `Semiring`/`BinaryOp`
+parameter. The one semiring named anywhere in this module is
+`graphblas::ops::Semiring::lor_land_bool`, hardcoded, used exactly once (in
+`two_hop_via_mxm`). There is no generic `TAB: GraphBlasType`/semiring parameter on any
+public function — the type rule is enforced by the absence of an escape hatch in the API
+surface itself, not by a runtime check: a caller of this module has no way to run an
+arithmetic/value semiring against a relation's matrix even if they wanted to, because
+nothing in this module's signatures lets a matrix or semiring reach it from the outside.
+
+### What's built
+
+- `StructuralExpand` trait + impls for `StructuralRelation`/`IdentifiedRelation`:
+  `expand_out`/`expand_in`, each the union (over a `HashSet<VertexId>` frontier) of the
+  relation's own `neighbours_out`/`neighbours_in`.
+- `expand_frontier` (item 1): one hop, either direction, dispatching on `Direction`.
+- `k_hop` (item 2): masked BFS — visited-mask each iteration (so a cycle can't cause
+  revisiting or non-termination), returns vertices reached in exactly 1..=k hops,
+  excluding the seed set itself.
+- `reach` (item 3, D-29''): `Reach(S, R, min, max)`.
+  - `MaxHops::Bounded(max)`: exactly `max` iterations, WALK semantics — the frontier is
+    *not* masked between iterations (cycles are legal and can reintroduce an
+    already-reached vertex at a later, longer walk length), but the accumulated result is a
+    `HashSet` union across every qualifying `ℓ >= min`, so an endpoint reached at two
+    different lengths is still reported once.
+  - `MaxHops::Unbounded`: the visited-mask closure, terminating in <= |V| iterations, per
+    the design doc's explicit instruction for the unbounded case.
+  - **A real semantic edge case, documented in the code, not glossed over**: because the
+    unbounded case *must* mask by visited to terminate, an unbounded `Reach` with `min > 0`
+    can under-count relative to the bounded form's literal "every `ℓ` in `[min,max]`"
+    semantics — if a vertex's only walk of length `>= min` would need to revisit it after
+    an earlier, shorter (`< min`) walk already reached it, masking prevents that
+    "revisit-and-record-again." The design doc mandates masked closure for termination
+    without resolving this interaction with `min > 0`; this implementation takes the
+    literal instruction and documents the trade-off rather than silently choosing a
+    different (correct-but-possibly-non-terminating) unbounded semantics. **Worth a
+    decision-log look if D-29'' is revisited** — not fixed here, per this task's
+    instructions not to touch `docs/design/*.md`.
+  - `min == 0` includes every source in `S` itself (the length-0 walk).
+- `two_hop_via_mxm` (item 4): described above — a real `A.mxm(A)` over
+  `LOR_LAND_BOOL`, exercised by `two_hop_via_mxm_composes_two_edges` and
+  `two_hop_via_mxm_restricted_domain_hides_paths_through_excluded_vertices` (the latter
+  confirms a 2-hop path through a vertex excluded from `domain` is correctly invisible —
+  an intentional, documented consequence of "domain-induced", not a bug).
+- Type rule enforcement (D-06, item 5): see above.
+
+### Oracle differential tests (>= 50 seeds each, independent HashMap/HashSet reference)
+
+All in `traversal.rs`'s `#[cfg(test)] mod tests`, following `relation.rs`'s fixed-seed-LCG
+style (no external randomness crate):
+
+- `oracle_k_hop_matches_reference_across_60_seeds`: 60 seeds x random 10-vertex graphs x
+  k in 1..=4, checked against a from-scratch masked-BFS oracle over
+  `HashMap<VertexId, HashSet<VertexId>>` adjacency (not sharing code with `traversal.rs`).
+- `oracle_reach_bounded_matches_reference_across_60_seeds` /
+  `oracle_reach_unbounded_matches_reference_across_60_seeds`: 60 seeds each, several
+  `(min, max)` combinations (including `min=0`), checked against an independent
+  `oracle_reach` reference implementing the same bounded/unbounded split from scratch.
+- `oracle_reach_multi_relation_union_matches_reference_across_50_seeds`: 50 seeds, two
+  independently-random `StructuralRelation`s over the same vertex pool, `reach` called with
+  both — checked against an oracle built by unioning the two reference adjacency maps in
+  Rust first. This is the test that actually confirms the vector-level-union-instead-of-
+  matrix-level-union design choice (above) is correct, not just asserted.
+- `oracle_identified_relation_expand_matches_reference`: 50 seeds, same shape, but against
+  `IdentifiedRelation` (whose `neighbours_out`/`in` read side tables, not `A_R` at all —
+  confirms `StructuralExpand` is correct for both D-06 kinds, not just `Structural`).
+- **Dedup-per-endpoint, the specific case the task asked for by name**:
+  `reach_dedup_per_endpoint_two_different_length_walks` builds `a -> b` (length 1) and
+  `a -> c -> d -> b` (length 3) — `b` is reachable via two different walk lengths — and
+  asserts `reach(min=1, max=Bounded(3))` contains `b` exactly once
+  (`result.iter().filter(|&&v| v == b).count() == 1`, on top of the `HashSet` return type
+  making a literal duplicate structurally impossible). **Passes.**
+
+### Verification actually run
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 02s
+```
+
+```
+$ cargo test --workspace -- --test-threads=1
+...
+test result: ok. 33 passed; 0 failed; ...   (graphblas)
+test result: ok. 1 passed; 0 failed; ...    (graphblas integration)
+test result: ok. 1 passed; 0 failed; ...    (graphblas-sys bindings)
+test result: ok. 41 passed; 0 failed; ...   (nodus-core: 13 id + 8 relation + 8 hyper_relation
+                                              + 12 traversal, incl. all oracle tests above)
+test result: ok. 0 passed; ...              (nodus, nodus-algo, nodus-py, nodus-store —
+                                              still placeholders)
+```
+
+```
+$ cargo clippy -p nodus-core --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s)
+```
+No warnings from `nodus-core` itself (two `clippy::unnecessary_get_then_check` findings in
+this task's own tests were fixed during development). `graphblas`'s own pre-existing
+`clippy::undocumented_unsafe_blocks` warnings (in a macro this task didn't touch) are
+unchanged.
+
+```
+$ cargo deny check
+...
+advisories ok, bans ok, licenses ok, sources ok
+```
+Same pre-existing informational warnings as every prior section (license-allowance entries
+not yet encountered, `shlex` at two versions). **No new external dependencies** —
+`traversal.rs` uses only `std` collections plus `graphblas`/`nodus-core`'s own existing
+types.
+
+```
+$ git submodule update --init --depth 1 vendor/GraphBLAS
+```
+(Same starting-state gap every prior task's worktree hit — unrelated to this task's code.)
+
+### What T-025/T-026/T-027/T-029 need to know
+
+- **There is still no `Relation`/`TopologyRead`-style trait unifying `StructuralRelation`
+  and `IdentifiedRelation` in `relation.rs` itself.** This task added its own
+  narrow, traversal-only `StructuralExpand` trait in `traversal.rs` (two methods:
+  `expand_out`/`expand_in`, both `HashSet`-in-`HashSet`-out) specifically so `reach`/`k_hop`
+  could take `&[&dyn StructuralExpand]` without needing an enum or a wider trait. If T-025+
+  builds a real catalog/`Database` type that needs a broader relation-kind abstraction, this
+  trait is deliberately minimal and not meant to be that abstraction — it only covers what
+  traversal needs.
+- **Frontier expansion is N single-vertex `vxm`/`mxv` calls, not one batched multi-hot
+  call**, and `Reach`'s multi-relation union happens at the vector level, not by
+  `eWiseAdd`-ing `A_R` matrices — both are direct, load-bearing consequences of
+  `relation.rs` exposing no raw matrix accessor (see above). If a future task adds one
+  (`fn matrix(&self) -> &Matrix<bool>` or similar, requires editing `relation.rs`, which
+  this task's scope forbade), `traversal.rs`'s frontier expansion and `two_hop_via_mxm`
+  could both be rewritten to work directly against the live matrix instead of
+  per-vertex-query unions / a freshly-built copy — a performance change, not a semantics
+  change, per the distributivity argument above (checked by the multi-relation oracle
+  test).
+- **`two_hop_via_mxm` operates on a domain-induced copy, not the live matrix**, and is
+  O(|domain| + touched edges) per call — do not call it in a hot loop over the same domain
+  without caching, and do not expect it to see 2-hop paths through vertices outside the
+  supplied `domain` (tested, intentional, not a bug).
+- **Unbounded `Reach` with `min > 0` has a documented under-counting edge case** relative to
+  the bounded form's literal semantics, forced by the design doc's own masked-closure
+  requirement for termination — see the `reach` doc comment and the discussion above. This
+  is a real D-29'' semantic gap worth a decision-log look, not something this task's scope
+  allowed fixing in the design docs themselves.
+- **`Slot::from_index` and other `pub(crate)` id.rs internals were not needed here** —
+  `traversal.rs` never touches raw slot indices directly; everything goes through
+  `VertexId` and the relations' own already-public, already-stale-id-checked methods. No
+  new `pub(crate)` surface was needed on `id.rs`/`relation.rs`/`hyper_relation.rs` for this
+  task, consistent with the scope boundary.
+- **Co-membership (D-13'') and hyper-expand (`H_{T,to}`/`H_{T,from}` composition) are not
+  built here** — this task's item list was binary-relation traversal only (`StructuralRelation`/
+  `IdentifiedRelation`); `HyperRelation` (T-023) traversal composition is a natural next
+  step but out of scope for T-024 as instructed. `HyperRelation` already exposes
+  `incident`/`members` (T-023, §14) that a future task could wrap the same way this one
+  wraps `neighbours_out`/`neighbours_in`.
