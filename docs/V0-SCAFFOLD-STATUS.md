@@ -1755,3 +1755,150 @@ introduced no new finding.
 - Crash injection at every fsync/rename (a WS5 verification item in the original plan) was
   not attempted here — the torn-write tests simulate the *result* of a crash (a truncated or
   corrupted file) rather than injecting a crash during a real write.
+
+## 18. Recovery/replay (D-26) — the parts that don't need a real checkpoint, `nodus-store`
+
+`crates/nodus-store/src/recovery.rs`, exposed from `lib.rs`. Builds on D-23's `Log`/
+`replay()` (§17) rather than reimplementing any of its torn-tail/dangling-`Begin` handling.
+As flagged in §17's "what's still needed" list, D-24 (real checkpoint format) and v0's own
+`save`/`load` are still not built, so this section is necessarily partial: it builds
+everything of D-26 that doesn't require a real checkpoint to exist, and stubs the rest as a
+documented extension point rather than inventing a throwaway fake checkpoint format.
+
+Replay here is ordinary WAL replay — apply committed records to state one at a time, in log order,
+via an opaque caller callback. There is no matrix of any kind in `recovery.rs`, no pending/base
+split, and no threshold-triggered matrix-matrix accumulation step; `grep -i "matrix\|delta\|Δ"`
+over the module's actual code lines (as opposed to this doc-comment discussion of what was
+avoided) returns nothing. The retry-then-`NeedsReopen` policy (below) retries a *scalar apply
+callback*, not a matrix-matrix synchronize — it is unrelated to the fold mechanism's concurrency-
+control purpose; it exists purely to avoid looping forever on a replay that keeps failing to
+apply.
+
+**1. `RecoveryPlan` (the ordered committed-transaction records to replay).**
+`RecoveryPlan::from_empty(log, memory_limit)` takes a D-23 `Log` and produces the ordered
+`Data` records of every *committed* transaction, starting from "empty state" — there is no
+checkpoint loader yet, so "empty state" is the only starting point this task can build.
+Internally it calls `log::replay()` (unchanged) and then filters to `RecordKind::Data`
+only, since `Begin`/`Commit` are transaction framing, not operations to apply.
+`from_checkpoint(...)` is **not** implemented; its doc comment on `from_empty` sketches the
+intended signature (`checkpoint`, `log`, `memory_limit` → replay only the log records
+committed after the checkpoint's watermark, on top of the checkpoint's loaded state) and
+explains why it's left as a comment rather than a partial stub: D-24 hasn't settled how a
+checkpoint records "log position as of this checkpoint" yet, so there's nothing concrete
+to build against.
+
+**2. Apply-time failure handling: retry then `NeedsReopen`.** `Recovery::run(apply)` walks
+a plan's records in order, calling the caller-supplied `FnMut(&Record) -> Result<(), E>`.
+On failure it retries the *same record* once; if the retry also fails, `run` returns
+`RecoveryOutcome::NeedsReopen { applied, failed_at, error }` rather than panicking or
+silently skipping the record and moving on. This models `05-persistence.md` §4's "the
+writer first retries the apply once ... only if the retry also fails does the database
+enter `NeedsReopen`" at the level actually buildable today: there is no real
+writer/snapshot machinery yet (T-014/T-019''/`graphblas`'s container mechanism is the
+closest existing thing, per this task's brief), so "retry once, else `NeedsReopen`" is
+modeled directly on a fallible callback rather than on snapshot-draining semantics that
+don't exist yet. Real, deterministic tests exercise both paths:
+`recovery_retries_once_and_succeeds_on_retry` (fails once on a specific record, identified
+by content rather than a call-sequence counter since a retry re-invokes the callback for
+the same record; succeeds on retry and every other record) and
+`recovery_needs_reopen_when_retry_also_fails` (fails permanently from a given record
+onward; confirms `applied`/`failed_at` land on the right record and that records after the
+failure are never attempted).
+
+**3. Memory check before replay.** `MemoryLimit(u64)` (default 1 GiB) gates
+`RecoveryPlan::from_empty`: it sums the on-disk byte size of every segment file
+(`total_log_bytes`, reusing `segment::list_segments`) and returns
+`RecoveryPlanError::LogTooLarge` *before* calling `replay()` if that sum exceeds the limit,
+rather than attempting replay and OOMing. Documented explicitly, both in the type's doc
+comment and here, as a coarse proxy for D-26's "recovery runs with a memory check" —
+on-disk log bytes are not the same as in-memory decoded/applied size, and a precise memory
+predictor is future work once there's a concrete operation encoding and applied-state
+representation to measure. Tests cover over-limit (refused), and exactly-at-limit
+(allowed — the check is "exceeds", not "reaches or exceeds").
+
+**4. Read-only recovery mode.** `RecoveryMode::ReadOnly` vs. `RecoveryMode::ReadWrite` on
+`Recovery::new`/`Recovery::from_empty`. Since there is no real apply target yet (same gap
+as point 2), read-only mode is implemented and tested as the strongest thing actually
+provable right now: `Recovery::run` in `ReadOnly` mode **never invokes the apply callback
+at all**, returning `RecoveryOutcome::ReadOnlyReport { would_apply }` (the records that
+would have been applied, in order) instead. `read_only_recovery_never_invokes_the_apply_callback`
+asserts the callback's side effect never fires. This is documented on both the enum and
+the method as a placeholder for the real distinction once a writer exists (today,
+"read-only" and "never calls the write-shaped callback" are the same thing because there
+is only one callback and no separate read path to exercise).
+
+**Also added:** `Log::dir()` (`log.rs`), a small accessor so `recovery.rs` can locate a
+log's segments for the memory check and for calling `replay()` — the only change to
+`log.rs` itself; D-23's own logic is untouched.
+
+### Tests actually run
+
+```
+$ cargo test --workspace -- --test-threads=1
+...
+     Running unittests src/lib.rs (target/debug/deps/nodus_store-...)
+running 29 tests
+test crc32c::tests::empty_input ... ok
+test crc32c::tests::known_test_vector ... ok
+test crc32c::tests::single_bit_flip_changes_checksum ... ok
+test crc32c::tests::two_slice_matches_concatenated ... ok
+test fsync::tests::durable_flush_succeeds_on_a_real_file ... ok
+test log::tests::append_and_replay_round_trip ... ok
+test log::tests::property_many_records_across_segments_replay_in_order ... ok
+test log::tests::reopen_resumes_last_segment ... ok
+test log::tests::replay_on_truncated_file_returns_only_the_valid_prefix ... ok
+test log::tests::replay_stops_at_torn_record_and_still_returns_prior_valid_transactions ... ok
+test log::tests::replay_truncates_dangling_begin_with_no_commit ... ok
+test log::tests::rollover_creates_new_segment_at_threshold ... ok
+test record::tests::detects_checksum_mismatch ... ok
+test record::tests::detects_truncated_body ... ok
+test record::tests::detects_truncated_length_prefix ... ok
+test record::tests::detects_unknown_kind ... ok
+test record::tests::round_trips_begin_commit_data ... ok
+test recovery::tests::plan_from_empty_collects_data_records_in_commit_order ... ok
+test recovery::tests::plan_from_empty_refuses_when_log_exceeds_memory_limit ... ok
+test recovery::tests::plan_from_empty_still_returns_committed_records_before_a_torn_segment ... ok
+test recovery::tests::plan_from_empty_succeeds_exactly_at_the_limit ... ok
+test recovery::tests::read_only_recovery_never_invokes_the_apply_callback ... ok
+test recovery::tests::recovery_needs_reopen_when_retry_also_fails ... ok
+test recovery::tests::recovery_read_write_applies_every_record_in_order_on_the_happy_path ... ok
+test recovery::tests::recovery_retries_once_and_succeeds_on_retry ... ok
+test segment::tests::list_segments_on_missing_dir_is_empty ... ok
+test segment::tests::list_segments_sorted_and_filtered ... ok
+test segment::tests::scan_bytes_stops_at_truncated_tail ... ok
+test segment::tests::segment_naming_round_trips ... ok
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.17s
+```
+
+`cargo build --workspace`: clean (after `git submodule update --init --depth 1
+vendor/GraphBLAS`, which was not yet checked out in this worktree). `cargo clippy -p
+nodus-store --all-targets`: clean, no warnings. `cargo deny check`: `advisories ok, bans
+ok, licenses ok, sources ok`; same pre-existing informational notices as §17 (unmatched
+license allowances for licenses no dependency currently uses, and a `shlex` duplicate from
+`graphblas-sys`'s own build dependencies) — nothing new from this task, no new
+dependencies were added.
+
+### What's still needed before D-26 is actually complete
+
+- **A real checkpoint loader (D-24) and `from_checkpoint`.** Everything above starts from
+  empty state. Once D-24 lands, `from_checkpoint` needs a concrete "log position as of
+  this checkpoint" watermark to replay only the log tail, plus a way to apply records on
+  top of loaded (not empty) state.
+- **A real apply target.** `Recovery::run`'s callback is currently exercised only by test
+  doubles (`FnMut(&Record) -> Result<(), E>` closures over a `RefCell`/counter). The real
+  apply step — decoding a `Data` record's opaque payload into a `Relation`/`HyperRelation`/
+  `Column` mutation and applying it — depends on whoever builds the operation encoding
+  mentioned in §17's own "what's still needed" list; that encoding does not exist yet.
+  Read-only mode's guarantee ("never invokes the callback") is real and tested, but it is a
+  placeholder for the eventual read/write distinction a real writer would need.
+- **Snapshot-draining semantics for the retry.** D-26's actual wording is "retries the
+  apply once the current snapshots drain" — a v1 writer/snapshot concept. This module
+  retries immediately (no snapshot-drain wait), since there is no snapshot machinery to
+  wait on yet. When a real writer exists, the retry trigger condition (not just the
+  retry-once-then-`NeedsReopen` *shape*, which is what this task built) will need
+  revisiting.
+- **`Database::check()` / index rebuild** (the last two steps of the D-26 pipeline
+  diagram) are entirely out of scope here — they depend on `nodus-core` state this crate
+  (scoped to `nodus-store` only, per this task's boundary) does not have access to.
+- **Crash injection at fsync/rename during replay itself** (as opposed to during the
+  original write, already noted as outstanding in §17) was not attempted.

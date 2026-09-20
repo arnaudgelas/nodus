@@ -66,6 +66,12 @@ impl Log {
         self.current_index
     }
 
+    /// The directory this log's segments live in — used by [`crate::recovery`] to locate
+    /// the segments to replay and to size-check them before replay.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Appends `record` to the log: encode, write, durably flush ([`durable_flush`] —
     /// `F_FULLFSYNC` on macOS, plain `fsync` elsewhere), rolling over to a new segment
     /// first if the current one has already reached the configured size threshold.

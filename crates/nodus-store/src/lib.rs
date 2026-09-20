@@ -18,15 +18,23 @@
 //! - [`fsync`]: the durable-flush helper (`F_FULLFSYNC` on macOS, plain `fsync` elsewhere).
 //! - [`log`]: [`log::Log`] (append, with rollover) and [`log::replay`] (torn-tail-safe,
 //!   transaction-aware replay) tying the above together.
+//! - [`recovery`]: D-26 recovery/replay — [`recovery::RecoveryPlan`] (the ordered
+//!   committed-transaction records to replay, from empty state pending a real checkpoint
+//!   loader) and [`recovery::Recovery`] (apply-time retry-then-`NeedsReopen` policy, a
+//!   pre-replay memory check, and a read-only recovery mode).
 
 pub mod crc32c;
 pub mod fsync;
 pub mod log;
 pub mod record;
+pub mod recovery;
 pub mod segment;
 
 pub use log::{Log, LogConfig, ReplayResult, TornSegment};
 pub use record::{Record, RecordKind};
+pub use recovery::{
+    MemoryLimit, Recovery, RecoveryMode, RecoveryOutcome, RecoveryPlan, RecoveryPlanError,
+};
 
 /// Placeholder public item kept from the original T-001 scaffold so the crate's very first
 /// public symbol doesn't disappear out from under any doc/build tooling that already
