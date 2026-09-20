@@ -2689,3 +2689,291 @@ Verification after this correction (doc comments only, no code changes): `cargo 
 graphblas, 29 nodus-store, all passing); the `readers_share_one_arc_snapshot_concurrent_
 graphblas_accessors_are_correct` test re-run 8 additional times with no flakiness (13 total
 runs across this task and review, zero failures).
+
+## 21. Checkpoint format (D-24), `nodus-store` — v0's own save/load
+
+`crates/nodus-store/src/checkpoint.rs`, exposed from `lib.rs`. Implements
+`docs/design/05-persistence.md` §1 (the checkpoint format shared by v0's save/load and v1's
+eventual recovery) and wires the extension point §18/§20 left waiting:
+`crate::recovery::RecoveryPlan::from_checkpoint`. Dispatched now (a v0-labeled item) rather
+than in strict v0/v1 order because it is the one thing D-26 (recovery)'s `from_checkpoint`
+had nothing concrete to extend against.
+
+`grep -i "delta\|Δ\|fold\|threshold"` over `checkpoint.rs`'s actual code returns nothing. D-24's
+own "incremental by construction" bullet (reusing an unchanged object from the previous checkpoint
+rather than rewriting it) is **not** implemented — every `save` fully rewrites every
+relation/hyper-relation/column, exactly the "under uniform random writes every checkpoint is a
+full rewrite" case the design doc itself says is acceptable.
+
+### Real `nodus_core::Snapshot` integration — not scoped down to a stand-in
+
+The save/load round trip is against a real `nodus_core::snapshot::Snapshot` /
+`Database`, not a purpose-built mirror struct. This turned out feasible without a large
+`nodus-core` redesign, at the cost of a handful of small, individually-justified accessor
+additions (every one documented at its call site as "added for D-24"):
+
+- `crates/nodus-core/src/id.rs`: `SlotAllocator::from_parts`/`gens`/`free_list` — a
+  checkpoint's `generations` file is exactly a `(gens, free)` pair; restoring an allocator
+  needs a way in and out that isn't "replay every historical allocate/free call".
+- `crates/nodus-core/src/columns.rs`: `Column::set_at_index`/`iter_entries` — writing/
+  restoring a column's entries by raw slot index, since a checkpoint loader has no live
+  `SlotAllocator`/`Slot` to read `Column::get`/`set` through until the allocator itself has
+  been restored (and `Slot::from_index` is crate-private to `nodus-core`).
+- `crates/nodus-core/src/relation.rs`: `PublishedStructuralRelation::matrix` (exposes the
+  `PublishedMatrix<bool>` to stream from), `StructuralRelation::from_entries` (rebuild from
+  a `(row, col)` list), `PublishedIdentifiedRelation::edges`/`IdentifiedRelation::from_edges`
+  (the full `(s, t, EdgeId)` triple list — `IdentifiedRelation`'s own module doc comment
+  already established its matrix cell is a derived representative of `by_st`'s last entry,
+  so `by_st` alone is sufficient to reconstruct it exactly).
+- `crates/nodus-core/src/hyper_relation.rs`: `PublishedHyperRelation::role_matrix`,
+  `HyperRelation::from_role_entries` — the same pattern, once per declared role.
+- `crates/nodus-core/src/snapshot.rs`: `Snapshot::structural_iter`/`identified_iter`/
+  `hyper_iter`/`column_iter` — a checkpoint writer must enumerate *every* relation/column a
+  snapshot holds, and there is no catalog type yet for it to get that list from any other
+  way (see "The catalog stand-in" below).
+- `crates/graphblas/src/container.rs`: `IndexArray::len`/`is_empty` — decoding `Ap`/`Ai`
+  back into `(row, col)` pairs needs `Ap`'s length, and no existing accessor exposed it.
+
+Every one of these is a plain getter/constructor with no behavioral change to any existing
+method — `cargo test -p nodus-core -- --test-threads=1` (58/58, see below) confirms nothing
+already built moved.
+
+### The catalog stand-in
+
+`nodus-core` has no real catalog type yet (§9/§18/§20 already say so). `Catalog` (private to
+`checkpoint.rs`) is **not** that — it is the minimal stand-in the design doc's own §1
+anticipates: just the set of relation/hyper-relation/column **names**, each relation's
+**kind** (structural/identified/hyper, plus a hyper-relation's declared role names in
+order), and the capacity/dimension needed to reconstruct it. Sufficient to round-trip a
+`Snapshot` exactly (this module's own oracle-style test confirms that), but it is not a
+schema — no inferred column types beyond what `Column` itself already tracks, no
+constraints, no indexes — and should not be mistaken for the real thing a future catalog
+layer would add.
+
+### Directory layout — matches the design doc with two documented simplifications
+
+```text
+<db>/
+  MANIFEST              <- written last, by atomic rename; names the current checkpoint
+  snap/
+    <N>/
+      catalog             <- the catalog stand-in above
+      generations         <- vertex/edge SlotAllocator generation + free-list vectors
+      rel/<name>.grbmat     <- structural relations: a dense CSR image (Ap/Ai only)
+      rel/<name>.idmat      <- identified relations: a flat (s, t, EdgeId) triple list
+      inc/<name>__<role>.grbmat <- one CSR image per hyper-relation role
+      col/<name>.col        <- one file per property column
+```
+
+Two deviations from the design doc's literal layout, both flagged in `checkpoint.rs`'s own
+module doc comment, not silently substituted:
+
+- **One self-describing file per relation/column, not the literal `rel/<R>.{ap,ah,ai,ax}`
+  four-file split.** Each file is versioned and self-contained. `Ah` (the hypersparse
+  present-vector list) is not persisted at all — the writer resolves it into actual row ids
+  at save time (reading it directly off `PublishedMatrix::arena()`, real D-24 "streamed
+  from the read-only container arrays" behavior, not a copy-then-decode-later shortcut) and
+  re-derives a fresh **dense** `Ap`/`Ai` pair (`Ap.len() == nrows + 1` always, never
+  hypersparse) via `build_csr`. This avoids needing to persist or reconstruct GraphBLAS's
+  own hypersparse/iso/jumbled bookkeeping (`CsrArena`'s private `iso`/`jumbled` fields),
+  which would otherwise require new public API in `graphblas::container` well beyond the
+  one small, justified accessor this task actually added (`IndexArray::len`). Tradeoff,
+  stated plainly: a checkpoint of a very large, very sparse (hypersparse) relation stores a
+  dense `Ap` sized to its full row capacity rather than a compact present-vector list — a
+  real cost at extreme scale, not measured here, and not what v0's stated scope (a first,
+  honest save/load implementation) calls for optimizing.
+- **No `labels/` directory.** The design doc's layout includes `labels/<name>` (BOOL vector
+  index arrays for vertex labels), but `nodus-core` has no label concept anywhere in this
+  branch (confirmed by reading `id.rs`/`relation.rs`/`hyper_relation.rs`/`columns.rs`/
+  `snapshot.rs` in full, per this task's own reading assignment) — there is nothing to
+  checkpoint here yet. A gap inherited from `nodus-core`'s current scope, not something
+  this task worked around.
+
+Every BOOL matrix entry's actual value is never persisted (only its `(row, col)`
+existence): `StructuralRelation::add_edge`/`HyperRelation::add_member` only ever call
+`set_element(_, _, true)`, so a BOOL matrix's `Ax` carries no information `Ai` doesn't
+already have — confirmed, not assumed, by reading both call sites.
+
+### Compression: plain, uncompressed arrays — a documented, deliberate tradeoff
+
+`deny.toml`'s D-01 allow-list has no compression crate (`zstd`, the design doc's own
+suggestion for "streamed... to zstd-framed files", is not present). Adding one is a real
+licence/supply-chain review this task's scope does not call for just to get a working
+save/load round trip. Every array here is fixed-width `u32`/`u64`/`i64`/`f64`/`bool` or a
+length-prefixed byte string, written directly via a small hand-rolled binary format (the
+same "no new dependency for a small, fully-specified encoding" judgment call `record.rs`'s
+CRC32C made) — an honest, working first pass, at the cost of larger on-disk checkpoints
+than a zstd-framed version would produce. Revisiting this (adding `zstd` to `deny.toml`'s
+allow-list and this crate's dependencies) is future work, not attempted here.
+
+### Versioning
+
+Every file (`MANIFEST` included) starts with a 4-byte magic tag identifying the file kind
+and a `u32` format version (`FORMAT_VERSION = 1`, the only version this build can read). A
+mismatched magic is `CheckpointError::BadMagic`; a version other than `FORMAT_VERSION` is
+`CheckpointError::UnsupportedVersion` — both real, tested errors
+(`loading_a_bad_magic_file_is_a_clear_error_not_a_panic`,
+`loading_an_unknown_format_version_is_a_clear_error_not_a_guess`), never a guess.
+
+### `MANIFEST` by atomic rename
+
+`CheckpointStore::save` writes every `snap/<N>/*` file first (catalog, generations, every
+relation/hyper-relation/column file), then writes `MANIFEST`'s new content to a temp file
+in the same directory and `std::fs::rename`s it into place last (`atomic_write`) — a crash
+before that rename leaves the previous `MANIFEST` (if any) untouched and pointing at the
+previous, fully-written checkpoint; `rename(2)` on the same filesystem is atomic at the OS
+level, not something this module implements itself.
+
+### Orphan GC on open
+
+`CheckpointStore::open` (and every subsequent `save`) deletes any `snap/<N>` directory not
+referenced by the current `MANIFEST`. The real test D-24 asks for:
+`checkpoint_open_deletes_an_orphaned_checkpoint_dir` writes one real checkpoint via `save`,
+then *directly* creates a second `snap/<N+1>` directory with real-looking files (bypassing
+`save`, which would also perform the `MANIFEST` rename) — simulating exactly "a crash
+between writing a checkpoint and renaming its manifest in" — then confirms a fresh `open()`
+deletes the orphan while leaving the `MANIFEST`-referenced checkpoint completely intact,
+and that checkpoint still loads correctly afterward.
+
+### Save/load round trip — oracle-differential, not just "it loads without error"
+
+`save_then_load_round_trips_an_equivalent_snapshot` builds a small database with a real
+`Database`/`commit` (not test-only shortcuts): a structural relation, an identified
+relation with a genuine parallel edge (two distinct `EdgeId`s for the same `(s, t)` pair,
+confirmed distinct before saving), a two-role hyper-relation (`organizer`/`attendee`), and
+two property columns of different types (`I64`, `String`) with some slots deliberately left
+unset. It checkpoints that live `Database`'s snapshot, loads it back into a fresh
+`Snapshot`, and `assert_equivalent` compares **every** piece against the original
+(pre-checkpoint) snapshot — the same oracle-differential pattern this whole branch's tests
+use throughout, not a "loads without error" smoke test:
+
+- Vertex/edge `SlotAllocator` generation and free-list vectors, exactly (`assert_eq!` on
+  `gens()`/`free_list()`, not just `slot_count()`).
+- Every `(a, b)` pair's `has_edge`/`degree_out` on the structural relation, across every
+  vertex pair.
+- The identified relation's full parallel-edge list for `(s, t)` (both `EdgeId`s, in order)
+  — confirms the representative/multi-edge round trip, not just "an edge exists".
+- The hyper-relation's role list, `incident`/`members` for both roles, resolved through the
+  *loaded* snapshot's own restored vertex/edge allocators (not the original ones) — this is
+  the strongest form of the test: id resolution must work end-to-end through the restored
+  allocator state, not just data equality.
+- Both columns' values at every relevant slot, including confirming an explicitly-unset
+  slot reads back as `None` on both sides, not a false-empty-string/zero default.
+
+Also tested: an empty database round-trips to an empty snapshot
+(`empty_snapshot_round_trips_to_an_empty_snapshot`); a second `save` supersedes and GCs the
+first (`second_save_supersedes_the_first_and_gcs_it`); loading a store that was never saved
+to returns `None`, not an error (`load_on_a_never_saved_store_returns_none`).
+
+### Wiring `RecoveryPlan::from_checkpoint`
+
+`crates/nodus-store/src/recovery.rs`: `RecoveryPlan::from_checkpoint(watermark_txn_id, log,
+memory_limit)` (alongside the existing `from_empty`, now both routed through one private
+`plan_from` helper) filters `log::replay`'s committed `Data` records to only those with
+`txn_id > watermark_txn_id` — everything at or below the watermark is already reflected in
+the checkpoint's own restored state, per `LoadedCheckpoint::watermark_txn_id`'s doc comment.
+`CheckpointStore::save` takes a caller-supplied `watermark_txn_id` and persists it in
+`MANIFEST`; `LoadedCheckpoint::watermark_txn_id()` hands it back out.
+`loaded_checkpoint_watermark_wires_into_recovery_plan_from_checkpoint`
+(`checkpoint.rs`'s own tests) is the integration test: a log with two transactions already
+reflected in a checkpoint (its watermark) and a third committed after, load the checkpoint,
+feed its watermark straight into `RecoveryPlan::from_checkpoint`, and confirm only the
+post-checkpoint transaction's record survives the filter. `recovery.rs`'s own three new
+unit tests (`plan_from_checkpoint_only_includes_records_committed_after_the_watermark`,
+`..._at_the_latest_committed_txn_replays_nothing`, `..._watermark_zero_matches_from_empty`)
+cover the filter directly. Recovery still does not itself load a checkpoint or apply
+anything on top of it (unchanged from §18) — it only produces the filtered plan; a real
+writer would call `CheckpointStore::load` first and feed its watermark in, exactly as the
+integration test does.
+
+### Tests actually run
+
+```
+$ cargo test -p nodus-store -- --test-threads=1
+running 40 tests
+test checkpoint::tests::checkpoint_open_deletes_an_orphaned_checkpoint_dir ... ok
+test checkpoint::tests::empty_snapshot_round_trips_to_an_empty_snapshot ... ok
+test checkpoint::tests::load_on_a_never_saved_store_returns_none ... ok
+test checkpoint::tests::loaded_checkpoint_watermark_wires_into_recovery_plan_from_checkpoint ... ok
+test checkpoint::tests::loading_a_bad_magic_file_is_a_clear_error_not_a_panic ... ok
+test checkpoint::tests::loading_an_unknown_format_version_is_a_clear_error_not_a_guess ... ok
+test checkpoint::tests::save_then_load_round_trips_an_equivalent_snapshot ... ok
+test checkpoint::tests::second_save_supersedes_the_first_and_gcs_it ... ok
+... (crc32c/fsync/log/record/segment: unchanged, 21 tests, all passing)
+test recovery::tests::plan_from_checkpoint_at_the_latest_committed_txn_replays_nothing ... ok
+test recovery::tests::plan_from_checkpoint_only_includes_records_committed_after_the_watermark ... ok
+test recovery::tests::plan_from_checkpoint_watermark_zero_matches_from_empty ... ok
+... (recovery's pre-existing 8 tests: unchanged, all passing)
+test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.49s
+```
+
+(40 = the pre-existing 29 from §17/§18 + 8 new `checkpoint` tests + 3 new `recovery`
+`from_checkpoint` tests.)
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.74s
+```
+
+```
+$ cargo test --workspace -- --test-threads=1
+...
+test result: ok. 35 passed; 0 failed; ...   (graphblas, unchanged)
+test result: ok. 1 passed; 0 failed; ...    (graphblas integration, unchanged)
+test result: ok. 1 passed; 0 failed; ...    (graphblas-sys bindings, unchanged)
+test result: ok. 58 passed; 0 failed; ...   (nodus-core: unchanged count -- every addition
+                                              this task made was a new method, not a new
+                                              test; existing tests confirm nothing broke)
+test result: ok. 40 passed; 0 failed; ...   (nodus-store: was 29, +11 this task)
+```
+
+```
+$ cargo clippy -p nodus-store --all-targets
+```
+Zero new findings. The only warnings present are the pre-existing, already-documented
+baseline: 4x `&PathBuf`-vs-`&Path` in `graphblas-sys/build.rs`, 4x undocumented-unsafe-block
+from the `impl_graphblas_type!` macro expansion in `graphblas/src/lib.rs`, 1x from
+`graphblas-sys`'s generated bindings — all pre-existing, none in `nodus-store`.
+
+```
+$ cargo clippy -p nodus-core --all-targets
+```
+Same baseline, zero new findings — the new accessor methods (`SlotAllocator::from_parts`/
+`gens`/`free_list`, `Column::set_at_index`/`iter_entries`, the `Published*::matrix`/
+`from_entries`/`from_edges`/`role_matrix`/`from_role_entries` additions,
+`Snapshot::*_iter`) produce no new warnings.
+
+```
+$ cargo deny check
+...
+advisories ok, bans ok, licenses ok, sources ok
+```
+Same pre-existing informational notices as every other section (unmatched license
+allowances, `shlex` at two versions from `bindgen` vs. `cmake`) — no new external
+dependencies (`graphblas`/`nodus-core` are workspace-internal path dependencies newly added
+to `nodus-store`'s `Cargo.toml`, adding no new licence/supply-chain surface).
+
+### What's built vs. what remains (honest summary)
+
+- **Done, fully:** directory layout (with two documented, flagged simplifications: combined
+  per-relation files instead of the literal 4-array split, and no `labels/` since
+  `nodus-core` has no label concept); `MANIFEST` by atomic rename; per-file format
+  versioning with real, tested unknown-version/bad-magic errors; orphan GC on open, tested
+  against a real simulated crash; a real save/load round trip against `nodus_core::Snapshot`
+  itself (not a stand-in struct), verified oracle-differentially across every relation kind,
+  parallel edges, hyper-relation roles, columns, and slot-allocator generation state;
+  `RecoveryPlan::from_checkpoint` wired and tested end-to-end with a real
+  `CheckpointStore::load`.
+- **Deliberately not built:** compression (no `zstd` in the D-01 allow-list; documented
+  tradeoff); D-24's "incremental by construction" dirty-flag optimization (every `save` is
+  a full rewrite — matches the design doc's own stated acceptable-case framing); the
+  `labels/` directory (nothing in `nodus-core` to persist there yet); fuzzing the loader
+  (T-083 in the design doc, explicitly out of scope for this task); crash injection at the
+  actual `rename`/`fsync` syscalls (the orphan-GC test simulates the *result* of such a
+  crash, not the crash itself, matching §17/§18's own stated limitation for the log).
+- **Decision-worthy, flagged rather than silently absorbed:** persisting relations as dense
+  CSR (no hypersparse-aware present-vector list) means a checkpoint of an extremely large,
+  extremely sparse relation is not space-efficient at that scale — worth revisiting once a
+  real workload/benchmark motivates it, per the design doc's own T-051 "peak memory during
+  save is tested" and T-052 "timed at 10⁷ and 10⁸ edges" items (neither attempted here,
+  both out of this task's stated scope).
