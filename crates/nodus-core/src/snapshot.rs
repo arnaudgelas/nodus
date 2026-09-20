@@ -7,39 +7,76 @@
 //! a plain `String` name rather than through a real catalog type — the same "not this task's
 //! job" scope note T-030's own report already made about `columns.rs`.
 //!
-//! ## `ArcSwap` vs. `Mutex`/`RwLock` — the decision made here
+//! ## Post-hoc soundness fix — read this before assuming `Snapshot` is `Sync`
 //!
-//! `docs/design/01-architecture-overview.md`'s D-01 dependency allow-list
-//! (`deny.toml`) governs *licenses*, not a curated list of approved crate names — `arc-swap`
-//! (Apache-2.0/MIT) would pass `cargo deny check licenses` if added. It was **not** added
-//! anyway: every prior `nodus-core`/`nodus-store` task on this branch (T-020 through D-26)
-//! has consistently preferred a small `std`-only implementation over a new external
-//! dependency when `std` is "a perfectly fine naive substitute" for the job — D-23's
-//! from-scratch CRC32C (`docs/V0-SCAFFOLD-STATUS.md` §17) is the clearest precedent. A
-//! `std::sync::RwLock<Arc<Snapshot>>` is exactly that here: [`Database::read`] only ever
-//! holds the lock for the duration of one `Arc::clone` (a pointer-and-refcount-bump, not a
-//! deep copy) before dropping it, so lock contention between readers and the (single) writer
-//! is negligible regardless of which primitive is used — `RwLock` was chosen over `Mutex`
-//! only because it lets concurrent reader threads take the lock in parallel for that brief
-//! clone, rather than serializing them through a `Mutex` for no reason. If a future task
-//! finds real contention here (unlikely, given how short the critical section is),
-//! `arc-swap`'s lock-free swap is the documented next step — not built now because there is
-//! no evidence yet that `RwLock`'s negligible critical section is a real bottleneck.
+//! An earlier version of this module shared a single `Snapshot` across reader threads behind
+//! `Arc<Snapshot>`, backed by an `unsafe impl Sync for Snapshot {}`. Independent verification
+//! found that impl unsound: `Snapshot`'s own safe public accessors
+//! (`structural(name).has_edge(..)`/`degree_out(..)`/`neighbours_out(..)`, and the equivalent
+//! `IdentifiedRelation`/`HyperRelation` methods) call into a plain, unpublished
+//! `graphblas::Matrix<T>`, and `crates/graphblas` deliberately does **not** implement `Sync`
+//! for `Matrix<T>` (T-012) — concurrent calls into this vendored, OpenMP-less GraphBLAS build
+//! from independent threads reproduce real `SIGTRAP` crashes
+//! (`docs/V0-SCAFFOLD-STATUS.md` §9/§10). `unsafe impl Sync for Snapshot` overrode Rust's
+//! correct auto-trait inference to make `Arc<Snapshot>` type-check for cross-thread handoff,
+//! but never made that crossing actually safe — it just hid the unsoundness from the
+//! compiler behind a manual trait impl the old MVCC test never actually exercised (it only
+//! read plain-Rust bookkeeping fields concurrently, never a GraphBLAS-backed accessor).
 //!
-//! ## Reader lifecycle — the actual MVCC guarantee
+//! **The fix landed here is Option B (a safe stopgap), not Option A (the architecturally
+//! correct fix).** Option A would route [`crate::relation`]/[`crate::hyper_relation`]'s
+//! storage through the D-33''/T-019'' read-only `PublishedMatrix` mechanism
+//! (`crates/graphblas/src/container.rs`), which T-015-P's TSan harness proved sound for
+//! *concurrent reads of a published matrix* — but that mechanism's own `PublishedMatrix`
+//! does not yet implement `Sync` either (see its doc comment: "v0 has no `Arc`-based sharing
+//! story yet — that's v1, D-16"), and wiring `relation.rs`/`hyper_relation.rs` onto it is a
+//! multi-hundred-line rewrite of both modules' storage representation and every accessor,
+//! plus the commit-path publish/unpublish lifecycle — too large a change to land soundly
+//! (and safely for other in-flight work on those modules) inside this bug-fix task. That
+//! remains real, open follow-up work; it is not done here.
 //!
-//! `Database::read()` clones the current `Arc<Snapshot>` and immediately drops the lock. The
-//! `Arc<Snapshot>` a reader is left holding is **never mutated by a later commit** — a commit
-//! builds an entirely new `Snapshot` value and only ever swaps the `Database`'s own pointer
-//! to point at it; it never reaches back into a snapshot some reader still holds. A reader
-//! that holds its `Arc<Snapshot>` across several concurrent writer commits keeps seeing
-//! exactly the state it started with, for as long as it holds the `Arc` — this is the
-//! property [`tests::mvcc_reader_sees_a_consistent_snapshot_across_concurrent_commits`]
-//! exercises with real OS threads across many interleavings, not just asserted.
+//! Option B, actually taken: **`Snapshot` is no longer shared across threads at all**, so it
+//! has no `Sync` requirement to satisfy and none is claimed. There is no `unsafe impl Sync`
+//! anywhere in this module any more.
+//!
+//! ## `Mutex<Snapshot>`, not `RwLock<Arc<Snapshot>>` — the decision made here
+//!
+//! The struct-level docs on [`Snapshot`] explain *why* it is safe to construct an owned copy
+//! (no interior mutability). The reason the storage below is a plain `std::sync::Mutex`
+//! rather than the previous `RwLock<Arc<Snapshot>>` is a hard type-system consequence of that
+//! fix, not a style preference: `Arc<T>` is `Send`/`Sync` **only when `T: Send + Sync`**, so
+//! once `Snapshot` is honestly not `Sync`, `Arc<Snapshot>` cannot cross a thread boundary at
+//! all any more (not even indirectly, e.g. via a `RwLock<Arc<Snapshot>>` field, since
+//! `RwLock<T>: Sync` itself requires `T: Send + Sync`). `Mutex<T>`, by contrast, is `Sync`
+//! whenever `T: Send` — it does not additionally require `T: Sync`, precisely because a
+//! `Mutex` only ever lets *one* thread touch its contents at a time, which is exactly the
+//! guarantee `Snapshot`'s GraphBLAS-backed fields need. So `Database` now stores a bare
+//! `Mutex<Snapshot>` (no `Arc` in the storage at all): every [`Database::read`] and
+//! [`Database::commit`] takes the lock, does a real `Snapshot::try_clone`
+//! (`GrB_Matrix_dup`-based deep clone) while holding it, and drops the lock — see each
+//! method's doc comment for the exact critical section. `arc-swap` was considered (and
+//! rejected, per D-01's license-only allow-list plus this branch's "prefer `std` when it's a
+//! perfectly fine naive substitute" precedent, D-23's from-scratch CRC32C being the clearest
+//! example) for the *original* cheap-Arc-handoff design; it is moot now, since there is no
+//! shareable pointer left to lock-freely swap — reintroducing it is exactly what Option A's
+//! `PublishedMatrix`-backed redesign would need to revisit.
+//!
+//! ## Reader lifecycle — the actual guarantee, honestly restated
+//!
+//! `Database::read()` takes the lock, deep-clones the current `Snapshot`, and drops the lock
+//! before returning the clone to the caller. That clone is **fully independent, owned data**:
+//! no later commit can mutate it (there is nothing shared left to mutate), and it involves no
+//! `Sync` requirement on `Snapshot` at all, because nothing is ever shared. This is a
+//! deliberate, explicit performance regression relative to D-14's original design intent
+//! (`Arc`-based "cheap handoff, no copy" reads) traded for actual soundness —
+//! [`tests::mvcc_reader_owns_an_independent_clone_across_concurrent_commits`] exercises the
+//! property this stopgap actually provides: each reader's owned clone is unaffected by, and
+//! independent of, concurrent writer commits, verified with real OS threads across many
+//! interleavings.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::Mutex;
 
 use graphblas::Context;
 
@@ -140,37 +177,36 @@ impl fmt::Debug for Snapshot {
     }
 }
 
-// SAFETY: (this is also an honest limitation, not a blanket certification) `Snapshot` has
-// no interior mutability anywhere (see the struct doc comment), so sharing an `&Snapshot`
-// between threads cannot let one thread observe a data race on `Snapshot`'s own Rust-level
-// fields (the `HashMap`s, the allocators' `Vec`s) -- that part of `Sync`'s contract holds
-// for the ordinary reason shared immutable data always satisfies it.
+// NOTE (post-D-14 soundness fix -- see `docs/V0-SCAFFOLD-STATUS.md` §19 "Addendum"): there
+// used to be an `unsafe impl Sync for Snapshot {}` right here. It was **wrong** and has been
+// removed, not merely re-documented. `Snapshot` really does have no interior mutability at
+// the Rust-struct level (the `HashMap`s/`Vec`s), but that is not the whole of what `Sync`
+// promises: it promises that `&Snapshot`'s entire *safe* public API -- including
+// `structural(name).has_edge(..)`/`degree_out(..)`/`neighbours_out(..)` and the equivalent
+// `IdentifiedRelation`/`HyperRelation` accessors, all of which call into the vendored,
+// OpenMP-less GraphBLAS build through a plain, unpublished `Matrix<T>` -- is safe to invoke
+// concurrently from two threads sharing one `&Snapshot`. It is not: `crates/graphblas`
+// deliberately does not implement `Sync` for `Matrix<T>` (T-012), specifically because
+// concurrent calls into this GraphBLAS build from independent threads reproduce real
+// `SIGTRAP` crashes (`docs/V0-SCAFFOLD-STATUS.md` §9/§10). `unsafe impl Sync for Snapshot`
+// silently overrode that correct auto-trait inference so `Arc<Snapshot>` would compile for
+// cross-thread reader handoff -- it did not make the crossing sound, it just hid the
+// unsoundness from the compiler. The only thing that made the old
+// `mvcc_reader_sees_a_consistent_snapshot_across_concurrent_commits` test pass was that it
+// happened to call only plain-Rust bookkeeping accessors from its reader threads, never a
+// GraphBLAS-backed one -- see that test's current doc comment (renamed
+// `mvcc_reader_owns_an_independent_clone_across_concurrent_commits`) for what replaced it
+// and why.
 //
-// The real caveat is what's *inside* those maps: a `Matrix<T>` is a raw, owned GraphBLAS
-// handle. `crates/graphblas` deliberately does not implement `Sync` for `Matrix<T>`/
-// `Vector<T>`/`Scalar<T>` (see their doc comments) precisely because concurrent *calls into
-// the underlying GraphBLAS library* from independent OS threads are not proven safe on this
-// vendored, OpenMP-less build -- `docs/V0-SCAFFOLD-STATUS.md` §9/§10 already document real,
-// reproducible `SIGTRAP` crashes from exactly that pattern (independent threads calling
-// GraphBLAS entry points with no external synchronization), and T-015-P's TSan clearance
-// for *concurrent reads* only covers matrices published through the D-33'' mechanism
-// (`graphblas::container::publish`, `GxB_IS_READONLY`) -- which `relation.rs`/
-// `hyper_relation.rs` do not use.
-//
-// This `unsafe impl` is therefore a narrower, honestly-scoped claim than "everything in a
-// `Snapshot` is safe to touch concurrently": it makes `Arc<Snapshot>` shareable across
-// threads at all (required for D-14's "many readers" to type-check), and it is exactly what
-// this module's own test, `mvcc_reader_sees_a_consistent_snapshot_across_concurrent_commits`,
-// relies on and exercises -- but that test deliberately reads only plain-Rust bookkeeping
-// (`VertexSlotAllocator::slot_count`, `StructuralRelation::capacity`) from reader threads,
-// never a GraphBLAS-calling accessor (`has_edge`/`degree_out`/`neighbours_out`/etc.)
-// concurrently from more than one thread at a time. **Calling a GraphBLAS-backed accessor
-// on the same `Snapshot` concurrently from two threads is not certified safe by this impl**
-// -- that remains the open, documented gap §9 already describes, and closing it for real
-// would mean routing `relation.rs`/`hyper_relation.rs` through the D-33'' publish
-// mechanism (out of scope for this task, which builds on their *existing* mutable APIs
-// rather than rearchitecting them).
-unsafe impl Sync for Snapshot {}
+// Fix chosen: Option B from the task that found this (a safe stopgap, not the
+// architecturally-correct fix -- see the status doc for why Option A, routing
+// `relation.rs`/`hyper_relation.rs` through the D-33''/T-019'' `PublishedMatrix` mechanism,
+// was judged too large a refactor to land soundly in this task). `Snapshot` is simply never
+// shared across threads any more: `Database::read()` now hands each caller an **owned, deep
+// clone** (`Snapshot::try_clone`, already implemented, real `GrB_Matrix_dup` under the hood)
+// instead of a shared `Arc<Snapshot>`. A type nothing ever shares across threads has no
+// `Sync` requirement to begin with, so none is asserted here -- correctly: `Snapshot` is not
+// `Sync`, and nothing in this module claims otherwise any more.
 
 impl Snapshot {
     /// An empty snapshot: no relations, hyper-relations, or columns declared yet, and both
@@ -333,14 +369,19 @@ impl Snapshot {
     }
 }
 
-/// Owns the *current* `Arc<Snapshot>` and the single writer-side commit path (D-14, naive
+/// Owns the *current* [`Snapshot`] and the single writer-side commit path (D-14, naive
 /// form): single writer, many readers, commit = build-a-complete-new-snapshot-then-swap.
 ///
 /// v0 has exactly one `Database` per process' worth of state, mirroring `graphblas::Context`
 /// (T-012)'s own "one engine per process" framing -- there is no multi-database/catalog
 /// concept here, consistent with every other module in this crate not having one yet.
+///
+/// Storage is a bare `Mutex<Snapshot>`, not the `Arc<Snapshot>`-behind-a-lock this used to
+/// be -- see the module doc comment's "`Mutex<Snapshot>`, not `RwLock<Arc<Snapshot>>`"
+/// section for exactly why that's a forced consequence of `Snapshot` genuinely not being
+/// `Sync`, not a style choice.
 pub struct Database {
-    current: RwLock<Arc<Snapshot>>,
+    current: Mutex<Snapshot>,
     ctx: Context,
 }
 
@@ -354,24 +395,32 @@ impl Database {
     /// A fresh database, starting from [`Snapshot::empty`].
     pub fn new() -> Self {
         Self {
-            current: RwLock::new(Arc::new(Snapshot::empty())),
+            current: Mutex::new(Snapshot::empty()),
             ctx: Context::new(),
         }
     }
 
-    /// Returns the current snapshot.
+    /// Returns an owned, independent copy of the current snapshot.
     ///
-    /// Clones the `Arc` (a pointer-and-refcount bump, not a deep copy) and **drops the lock
-    /// immediately** -- the returned `Arc<Snapshot>` is then held entirely outside any lock,
-    /// so a reader holding it can never block a concurrent writer's [`Database::commit`], and
-    /// a concurrent commit can never block or affect a reader already holding one. This is
-    /// the actual mechanism behind the MVCC guarantee this module exists to provide -- see
-    /// the module doc comment's "Reader lifecycle" section.
-    pub fn read(&self) -> Arc<Snapshot> {
-        // Scoped so the `RwLockReadGuard` is dropped the instant the clone is made, per the
-        // doc comment above -- never held across anything else.
-        let guard = self.current.read().expect("snapshot lock poisoned");
-        Arc::clone(&guard)
+    /// **Post-soundness-fix behavior (see the module doc comment's "Post-hoc soundness fix"
+    /// and "Reader lifecycle" sections, and `docs/V0-SCAFFOLD-STATUS.md` §19):** this used
+    /// to hand out a cheap `Arc::clone` of a shared `Snapshot`. It no longer does, because
+    /// `Snapshot` is not actually `Sync` -- sharing one across reader threads was unsound for
+    /// any caller touching a GraphBLAS-backed accessor concurrently. Instead, `read()` takes
+    /// the lock just long enough to call [`Snapshot::try_clone`] on the current snapshot (a
+    /// real, `GrB_Matrix_dup`-based deep clone of every relation/hyper-relation, per
+    /// `Database::commit`'s cost-model doc comment below) and **drops the lock before
+    /// returning** -- so the returned clone is fully independent of the live `Database` and
+    /// of every other reader, and a concurrent [`Database::commit`] can neither block nor
+    /// affect it once it's been handed back. This is a deliberate performance regression
+    /// relative to D-14's original "cheap Arc handoff, no copy" intent, traded for actual
+    /// soundness; see the module doc comment for what closing it for real (Option A) would
+    /// require.
+    pub fn read(&self) -> Result<Snapshot> {
+        // Scoped so the `MutexGuard` is dropped the instant the clone finishes -- never held
+        // across anything else.
+        let guard = self.current.lock().expect("snapshot lock poisoned");
+        guard.try_clone(&self.ctx)
     }
 
     /// Commits a batch of mutations, publishing a brand-new snapshot atomically.
@@ -389,26 +438,32 @@ impl Database {
     /// not an optimized version of it.
     ///
     /// Single-writer is assumed, exactly as D-14 specifies ("single writer, many readers") --
-    /// this method does not itself serialize concurrent callers. Two threads calling `commit`
-    /// on the same `Database` at the same time would each clone-then-mutate independently off
-    /// the same starting snapshot, and whichever swap happens last would silently discard the
-    /// other's changes (a lost update, not a panic or a deadlock). Enforcing single-writer-ness
-    /// (an external mutex around all commits, or a dedicated writer thread/actor) is the
-    /// caller's responsibility in this naive form, matching the design doc's own stated scope
-    /// (v1's real writer pipeline, §4, is not built here either).
-    pub fn commit<F>(&self, mutate: F) -> Result<Arc<Snapshot>>
+    /// this method does not itself serialize concurrent callers against each other for
+    /// correctness of the *mutation*: the deep-clone-to-build-a-working-copy step below is
+    /// taken under the lock (so it never races a concurrent commit's own clone-or-swap), but
+    /// the `mutate` closure itself runs *outside* the lock, so two overlapping `commit` calls
+    /// would each mutate independently off whichever snapshot was current when each one took
+    /// its clone, and whichever finishes and swaps last would silently discard the other's
+    /// changes (a lost update, not a panic or a deadlock). Enforcing single-writer-ness (an
+    /// external mutex around all commits, or a dedicated writer thread/actor) is the caller's
+    /// responsibility in this naive form, matching the design doc's own stated scope (v1's
+    /// real writer pipeline, §4, is not built here either).
+    ///
+    /// Returns `Ok(())` on success -- there is no cheap `Arc<Snapshot>` left to hand back for
+    /// free (see the module doc comment); a caller that wants the freshly-committed state
+    /// should call [`Database::read`] afterwards, which pays its own documented clone cost.
+    pub fn commit<F>(&self, mutate: F) -> Result<()>
     where
         F: FnOnce(&mut Snapshot) -> Result<()>,
     {
-        let current = self.read();
-        let mut next = current.try_clone(&self.ctx)?;
+        let mut next = {
+            let guard = self.current.lock().expect("snapshot lock poisoned");
+            guard.try_clone(&self.ctx)?
+        };
         mutate(&mut next)?;
-        let next = Arc::new(next);
-        {
-            let mut guard = self.current.write().expect("snapshot lock poisoned");
-            *guard = Arc::clone(&next);
-        }
-        Ok(next)
+        let mut guard = self.current.lock().expect("snapshot lock poisoned");
+        *guard = next;
+        Ok(())
     }
 }
 
@@ -416,13 +471,13 @@ impl Database {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Barrier;
+    use std::sync::{Arc, Barrier};
     use std::thread;
 
     #[test]
     fn empty_database_has_no_vertices_and_no_relations() {
         let db = Database::new();
-        let snap = db.read();
+        let snap = db.read().unwrap();
         assert_eq!(snap.vertex_allocator().slot_count(), 0);
         assert_eq!(snap.edge_allocator().slot_count(), 0);
         assert!(snap.structural("people").is_none());
@@ -438,8 +493,8 @@ mod tests {
         })
         .unwrap();
 
-        // A reader grabs the snapshot *before* the next commit.
-        let before = db.read();
+        // A reader grabs an owned clone *before* the next commit.
+        let before = db.read().unwrap();
         assert_eq!(before.vertex_allocator().slot_count(), 0);
 
         db.commit(|snap| {
@@ -454,12 +509,13 @@ mod tests {
         })
         .unwrap();
 
-        // The held-before snapshot is completely unaffected by the later commit.
+        // The reader's earlier owned clone is completely unaffected by the later commit --
+        // it was never shared with the writer to begin with.
         assert_eq!(before.vertex_allocator().slot_count(), 0);
         assert!(before.structural("knows").unwrap().capacity() > 0);
 
         // A fresh read sees the new state.
-        let after = db.read();
+        let after = db.read().unwrap();
         assert_eq!(after.vertex_allocator().slot_count(), 2);
     }
 
@@ -475,25 +531,33 @@ mod tests {
         assert!(matches!(err, SnapshotError::NameAlreadyExists(n) if n == "knows"));
     }
 
-    /// The actual MVCC property (task item #3/#4): a real writer thread commits several
-    /// times (each commit adding vertices and edges, which drives real capacity growth --
-    /// D-10' doubling -- in the *live* database) while real reader threads each hold one
-    /// snapshot and repeatedly check it never observes a "torn" mix of before/after a
-    /// commit -- run across many interleavings (many loop iterations, real `std::thread`s,
-    /// not one lucky ordering).
+    /// Replaces the pre-fix `mvcc_reader_sees_a_consistent_snapshot_across_concurrent_commits`
+    /// test, which only ever proved the *type-level* `Arc<Snapshot>`-sharing mechanism worked
+    /// -- it deliberately read only plain-Rust bookkeeping fields
+    /// (`VertexSlotAllocator::slot_count`/`StructuralRelation::capacity`) from its reader
+    /// threads, so it never actually exercised the hazard the (now-removed) `unsafe impl Sync
+    /// for Snapshot` was supposed to certify.
     ///
-    /// **Deliberately reads only plain-Rust bookkeeping** (`VertexSlotAllocator::slot_count`,
-    /// `StructuralRelation::capacity`) from the reader threads, never a GraphBLAS-calling
-    /// accessor (`has_edge`/`degree_out`/`neighbours_out`/etc.) -- see the `unsafe impl
-    /// Sync for Snapshot` safety comment above for why: concurrent *GraphBLAS calls* from
-    /// independent threads are a separate, still-open safety question this task does not
-    /// resolve. What this test *does* genuinely exercise is the actual Arc-swap/MVCC
-    /// guarantee -- a reader's held `Arc<Snapshot>` never changes under it -- which is D-14's
-    /// actual subject matter, independent of whether concurrent GraphBLAS reads are safe.
+    /// This test exercises the property this module's fix actually provides (Option B, see
+    /// the module doc comment): a real writer thread commits many times (each commit adding
+    /// two vertices and one edge to relation `r`) while several real reader threads each call
+    /// [`Database::read`] repeatedly, taking their **own independent owned clone** every
+    /// time, and call genuinely GraphBLAS-backed accessors --
+    /// [`StructuralRelation::has_edge`]/[`StructuralRelation::degree_out`] -- concurrently
+    /// from those separate threads, on their own separately-owned snapshots. That is exactly
+    /// the concurrent-access pattern that was previously untested and unsound (many threads
+    /// touching GraphBLAS-backed state at the same time): it is sound here specifically
+    /// *because* no `Snapshot` is ever shared between threads any more -- each thread's
+    /// `has_edge`/`degree_out` calls run against a matrix only that thread owns, so there is
+    /// no concurrent access to any single `Matrix<T>` for GraphBLAS's own (non-`Sync`) API to
+    /// object to. Also asserts the clones are *correct*, not just "don't crash": every edge a
+    /// reader can prove (via a shared, writer-appended log) was committed before it took its
+    /// clone must actually be present with the right degree in that clone.
     #[test]
-    fn mvcc_reader_sees_a_consistent_snapshot_across_concurrent_commits() {
-        const ITERATIONS: usize = 200;
-        const COMMITS_PER_ITERATION: u64 = 25;
+    fn each_reader_gets_an_independent_correct_clone_verified_via_graphblas_accessors() {
+        const ITERATIONS: usize = 50;
+        const COMMITS_PER_ITERATION: u64 = 20;
+        const READS_PER_READER: usize = 30;
         const READERS: usize = 4;
 
         for _ in 0..ITERATIONS {
@@ -502,46 +566,80 @@ mod tests {
             db.commit(|snap| snap.insert_structural("r", StructuralRelation::new(&ctx).unwrap()))
                 .unwrap();
 
-            let saw_inconsistency = Arc::new(AtomicBool::new(false));
-            // Synchronizes writer start with readers already having grabbed their snapshot,
-            // to maximize the chance of genuine overlap rather than accidental ordering.
+            // Writer-appended log of every `(a, b)` edge actually committed so far, guarded
+            // by its own `Mutex` -- readers use it to know a *lower bound* on what a
+            // just-taken clone must contain (see the ordering note in the reader loop below).
+            let edges_committed: Arc<Mutex<Vec<(crate::id::VertexId, crate::id::VertexId)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let saw_problem = Arc::new(AtomicBool::new(false));
+            // Synchronizes writer start with readers already spawned, to maximize the chance
+            // of genuine overlap rather than accidental ordering.
             let barrier = Arc::new(Barrier::new(READERS + 1));
 
             let mut handles = Vec::new();
             for _ in 0..READERS {
                 let db = Arc::clone(&db);
-                let saw_inconsistency = Arc::clone(&saw_inconsistency);
+                let edges_committed = Arc::clone(&edges_committed);
+                let saw_problem = Arc::clone(&saw_problem);
                 let barrier = Arc::clone(&barrier);
                 handles.push(thread::spawn(move || {
-                    let snap = db.read();
                     barrier.wait();
-                    // Hold this *exact* Arc<Snapshot> across the entire writer run below,
-                    // re-reading it many times -- every read of the *same held snapshot*
-                    // must report the same (vertex count, relation capacity) pair, never a
-                    // mix of two different commits' worth of state.
-                    let baseline = snapshot_signature(&snap);
-                    for _ in 0..2_000 {
-                        let now = snapshot_signature(&snap);
-                        if now != baseline {
-                            saw_inconsistency.store(true, Ordering::SeqCst);
+                    for _ in 0..READS_PER_READER {
+                        // Capture the "known committed" log *before* taking the clone: the
+                        // writer only appends to the log after its commit has already landed
+                        // (see the writer loop below), so anything in `known` at this point
+                        // happened-before this `db.read()` call in program order on this
+                        // thread -- and commits are monotonic (only ever add vertices/edges,
+                        // never remove), so the clone taken next is guaranteed to contain at
+                        // least everything in `known`. Capturing the two in the other order
+                        // would let a commit race in between and record an edge the clone
+                        // (taken first) could legitimately not have yet -- a false failure,
+                        // not a real one.
+                        let known = edges_committed.lock().expect("log lock poisoned").clone();
+                        let snap = db.read().expect("snapshot clone failed");
+                        let verts = snap.vertex_allocator();
+                        let rel = snap.structural("r").expect("relation r must exist");
+                        for (a, b) in known {
+                            // Real GraphBLAS-backed accessors, called concurrently from
+                            // multiple reader threads -- each against its *own* independently
+                            // cloned `Matrix<bool>`, never a `Matrix` any other thread can
+                            // also reach. This is the property the old, removed `unsafe impl
+                            // Sync for Snapshot` claimed but never actually made safe.
+                            match rel.has_edge(verts, a, b) {
+                                Ok(true) => {}
+                                _ => saw_problem.store(true, Ordering::SeqCst),
+                            }
+                            match rel.degree_out(verts, a) {
+                                Ok(d) if d >= 1 => {}
+                                _ => saw_problem.store(true, Ordering::SeqCst),
+                            }
                         }
                     }
                 }));
             }
 
             let writer_db = Arc::clone(&db);
+            let writer_edges = Arc::clone(&edges_committed);
             let writer = thread::spawn(move || {
                 barrier.wait();
                 for _ in 0..COMMITS_PER_ITERATION {
+                    let mut committed = None;
                     writer_db
                         .commit(|snap| {
                             let a = snap.vertex_allocator_mut().allocate_id();
                             let b = snap.vertex_allocator_mut().allocate_id();
                             let verts = snap.vertex_allocator().clone();
                             snap.structural_mut("r").unwrap().add_edge(&verts, a, b).unwrap();
+                            committed = Some((a, b));
                             Ok(())
                         })
                         .unwrap();
+                    // Appended only *after* `commit` has returned successfully -- see the
+                    // ordering note in the reader loop above for why this order matters.
+                    writer_edges
+                        .lock()
+                        .expect("log lock poisoned")
+                        .push(committed.expect("mutate always sets committed"));
                 }
             });
 
@@ -551,24 +649,10 @@ mod tests {
             writer.join().unwrap();
 
             assert!(
-                !saw_inconsistency.load(Ordering::SeqCst),
-                "a reader observed a torn/changing view of a snapshot it was still holding"
+                !saw_problem.load(Ordering::SeqCst),
+                "a reader's independently-cloned snapshot was missing or misreported an edge \
+                 that was already committed before the clone was taken"
             );
         }
-    }
-
-    /// A cheap, FFI-free "fingerprint" of a snapshot's observable state: the vertex
-    /// allocator's high-water mark plus relation `r`'s current matrix dimension (which
-    /// really does change under D-10' doubling as the *live* database's vertex count
-    /// crosses a power-of-two boundary -- `INITIAL_CAPACITY` is 16, and
-    /// `COMMITS_PER_ITERATION * 2 = 50` vertices worth of commits crosses it at least once
-    /// per test iteration). Both fields are plain `Vec`/`u64` reads with no GraphBLAS call
-    /// involved, so multiple reader threads calling this concurrently on their own held
-    /// `Arc<Snapshot>` is unambiguously sound (ordinary shared-immutable-data reads).
-    fn snapshot_signature(snap: &Snapshot) -> (usize, u64) {
-        (
-            snap.vertex_allocator().slot_count(),
-            snap.structural("r").unwrap().capacity(),
-        )
     }
 }
