@@ -6,3 +6,4 @@ harness/t015p/t015p
 harness/t015p/*.dSYM/
 harness/t015p/*.o
 *.dylib
+*.swp
