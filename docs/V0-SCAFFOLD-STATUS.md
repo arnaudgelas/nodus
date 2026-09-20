@@ -387,6 +387,156 @@ command in this file that runs `graphblas`/`graphblas-sys` tests was actually ru
 `-- --test-threads=1`; running `cargo test --workspace` (or `-p graphblas`) without it is
 not a reliable reproduction of this branch's "passing" state.
 
+### Addendum — `unsafe impl Sync for PublishedMatrix<T>` (post-T-015-P follow-up)
+
+**What changed.** `PublishedMatrix<T>` in `crates/graphblas/src/container.rs` now carries a
+real `unsafe impl<T: GraphBlasType> Sync for PublishedMatrix<T> {}`, in addition to its
+pre-existing `Send` impl. This is the D-16-adjacent follow-up the original §8 text (and
+§19's Addendum below) deferred: "nothing found [in T-015-P] would block adding it later."
+Scoped entirely to `crates/graphblas/src/container.rs`; no other file changed.
+
+**Audit (step 1 of the task, findings stated even where nothing was wrong).**
+`PublishedMatrix`'s public methods were checked one by one for anything that could break
+`Sync`'s contract:
+
+- `arena()` and every `CsrArena` accessor (`ap`/`ah`/`ai`/`ax`/`format`/`rows`/`raw_addrs`)
+  make **no GraphBLAS call at all** -- plain immutable-slice indexing over `IndexArray`/
+  `RawArray` buffers, neither of which has a `Cell`/`RefCell`/atomic/raw-pointer-based
+  interior-mutability path, and neither of which has any `&mut self` method. These are
+  narrower than anything T-015-P needed to test.
+- `nrows()`/`ncols()` are plain field reads (`u64`, `Copy`).
+- `as_raw()` returns the same read-only handle T-015-P's harness called every tested
+  operation on; the method itself performs no GraphBLAS call and introduces no new risk
+  beyond what a caller already does with the handle (already true, and already the
+  caller's own `unsafe` obligation, before this change).
+- `assert_invariants()` calls `GrB_Matrix_get_INT32` three times
+  (`GxB_IS_READONLY`/`GxB_WILL_WAIT`/`GxB_SPARSITY_STATUS`). **Explicit finding: these three
+  calls are not literally in T-015-P's tested op list**
+  (`extractElement`/`mxv`/`vxm`/`mxm`/transpose/row-iteration/`extractTuples`). They are
+  simple get-only attribute queries against fields fixed at publication time, structurally
+  unlike the hash-sensitive structural operations T-015-P was probing -- the `Sync`
+  justification (below) relies on that structural argument for this one method rather than
+  claiming T-015-P measured it directly. Not treated as a blocker, but called out rather
+  than silently folded into "covered."
+- `unpublish(self)` takes `self` by value, so it is unreachable through a shared
+  `&PublishedMatrix<T>`/`Arc<PublishedMatrix<T>>` regardless of `Sync` -- irrelevant to the
+  audit, not a gap in it.
+- No method found that calls a GraphBLAS function outside T-015-P's tested set (other than
+  the `assert_invariants` attribute-getter case above, which is called out rather than
+  assumed covered).
+
+**The `unsafe impl` and its safety comment** (verbatim from `container.rs`, immediately
+above `unsafe impl<T: GraphBlasType> Sync for PublishedMatrix<T> {}`): cites T-015-P's
+specific tested configurations (sparse/hypersparse x 4/8/16 threads x
+`GxB_HYPER_HASH` enabled/disabled, 5 repeats of the highest-risk hypersparse/hash-enabled/
+8-thread case, zero TSan-detected races) and its specific tested op list, states the audit
+findings above (including the `assert_invariants` carve-out) inline, and restates T-015-P's
+own honest limitation ("no observed race" is not a formal proof of absence, since
+`GxB_unpack_HyperHash` -- the one call that could confirm `Y`'s internal state -- is itself
+refused as a mutation on read-only objects).
+
+**The new test (step 3): real concurrent reads from real `std::thread`s, not just trusting
+the C harness.** Two new tests in `container::tests`, both sharing one
+`Arc<PublishedMatrix<bool>>` across 8 real `std::thread`s and checking every value read
+against hand-computed expected results (not just "doesn't crash"):
+
+- `published_matrix_is_sync_concurrent_reads_are_correct_sparse`: `small_bool_matrix`'s
+  fixed 5x5 adjacency (confirmed `GxB_SPARSE`, not hypersparse), 8 threads x 50 iterations
+  each, every iteration exercising all seven of T-015-P's tested op families against the
+  shared matrix: `extractElement` (`GraphBlasType::matrix_extract_element`), row iteration
+  (`CsrArena::rows` via the existing `slot_for_row`/`rows_by_id` test helpers -- pure Rust
+  reads, no FFI), `extractTuples` (`matrix_extract_tuples`), transpose-as-input
+  (`GrB_transpose`, published matrix as `A`, output to a private per-call matrix), `mxv`/
+  `vxm` (`GrB_mxv`/`GrB_vxm`, published matrix as `A`, a shared-across-both-calls private
+  `u` vector, output to private vectors), and `mxm` (`GrB_mxm`, published matrix as **both**
+  `A` and `B` -- two concurrent reads of the same shared object in one call, the heaviest
+  case).
+- `published_matrix_is_sync_concurrent_reads_are_correct_hypersparse`: same op coverage,
+  same 8 threads x 25 iterations, but on a ~2^40-dimension matrix with two entries
+  (`(5,7)` and a `(huge-1,huge-1)` self-loop) -- the same dimension scale
+  `huge_dimensions_produce_real_64_bit_indices` (§8 above) and T-015-P's own harness used to
+  force real hypersparse storage, confirmed via `assert_eq!(published.arena().format(),
+  ffi::GxB_HYPERSPARSE as i32)`. This is deliberately the highest-risk shape T-015-P
+  flagged: `Y` absent at publication, hash left at its default enabled state.
+
+  One implementation pitfall hit and fixed while building this: an earlier draft checked
+  `mxv`/`vxm`/`mxm` results by scanning every index `0..dims` -- fine at `dims=5`, but at
+  `dims=2^40` this made each test spin at ~650% CPU for many minutes before being killed
+  (not a hang, just an astronomically large loop). Fixed by checking a small, explicit list
+  of hand-computed `(index, expected)`/`(row, col, expected)` spot checks instead, the same
+  pattern already used for `extract_checks`/`row_checks`/`transpose_checks`.
+
+  A second bug caught by the test itself (not by inspection): the driver reuses one shared
+  `u` vector for both `mxv` (`A*u`) and `vxm` (`u'*A`) in the same iteration, matching how a
+  real caller would size a single query vector -- but `mxv`/`vxm` read `u` in opposite roles
+  (columns-reached-by vs. rows-that-reach), so a `u` chosen only against `mxv`'s expected
+  result had a stale, wrong `vxm` expectation in the hypersparse test's first draft (`vxm`
+  col 7 expected `true`, got `false` -- correctly caught by the test failing every single
+  run). Recomputed by hand and fixed; both tests now hand-verified consistent.
+
+**Repeated-run results, per the task's flakiness concern (this is timing-sensitive):**
+
+```
+$ cargo build -p graphblas --tests
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.08s
+$ for i in 1 2 3 4 5; do cargo test -p graphblas --lib -- --test-threads=1 published_matrix_is_sync; done
+running 2 tests
+test container::tests::published_matrix_is_sync_concurrent_reads_are_correct_hypersparse ... ok
+test container::tests::published_matrix_is_sync_concurrent_reads_are_correct_sparse ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.01s
+```
+(All 5 runs: `ok. 2 passed; 0 failed`, each finishing in 0.00-0.01s -- no flakiness observed
+across 5 repeats, each repeat itself running 8 threads x (50+25) iterations x 7 ops.)
+
+```
+$ cargo test --workspace -- --test-threads=1
+...
+test result: ok. 35 passed; 0 failed; ...   (graphblas -- was 33 in the original §8 text,
+                                              +2 for the new Sync-concurrency tests)
+test result: ok. 1 passed; 0 failed; ...    (graphblas integration)
+test result: ok. 1 passed; 0 failed; ...    (graphblas-sys bindings)
+test result: ok. 57 passed; 0 failed; ...   (nodus-core, unchanged by this task)
+test result: ok. 29 passed; 0 failed; ...   (nodus-store, unchanged by this task)
+```
+
+```
+$ cargo clippy -p graphblas --all-targets
+```
+Warning counts identical to this file's already-documented baseline: 4x `writing &PathBuf
+instead of &Path` (graphblas-sys build script, pre-existing, untouched by this task) and 6x
+`unsafe block missing a safety comment` (4 from the `impl_graphblas_type!` macro expansion
+in `lib.rs`, 1 from `graphblas-sys`'s generated bindings, 1 from the
+`matrix_ffi_roundtrip` integration test -- all pre-existing, none in `container.rs`). The
+new `unsafe impl Sync` itself produces **zero** clippy findings -- its safety comment starts
+with the literal token `SAFETY:` (see §19's own note on why that exact prefix matters for
+`clippy::undocumented_unsafe_blocks` to recognize a comment at all).
+
+```
+$ cargo deny check
+...
+advisories ok, bans ok, licenses ok, sources ok
+```
+Same pre-existing `shlex`-duplicate-version and license-not-encountered informational
+warnings as every other section in this file. No new dependencies.
+
+**What is and is not now true -- read this before assuming more than was built:**
+
+- **`PublishedMatrix<T>` is now genuinely, justifiably `Sync`,** with a real Rust-level
+  concurrency test (not just T-015-P's C harness) backing it, for both sparse and
+  hypersparse matrices.
+- **`Snapshot`/`relation.rs`/`hyper_relation.rs`/`Database::read()` do NOT use
+  `PublishedMatrix` yet.** This task did not touch any of those files (per its own scope --
+  see §19's Addendum, which explicitly named "route `Snapshot` through `PublishedMatrix`" as
+  separate, larger, not-started future work, and this task did not start it either).
+  `Database::read()` is still the O(current total state size) `Snapshot::try_clone` §19's
+  Addendum describes, not O(1). Nobody should read this section as "the D-14 soundness fix
+  is now resolved for real" -- it resolves a narrower, prerequisite question
+  (`PublishedMatrix` itself is safe to share) that the eventual real fix will depend on, but
+  the real fix (rewriting `relation.rs`/`hyper_relation.rs`'s storage representation to use
+  `PublishedMatrix` instead of plain mutable `Matrix<T>`, restoring O(1) `Database::read()`)
+  is unstarted, ~1,600 lines of storage-representation rewrite per §19's own estimate, and
+  out of scope here by explicit instruction.
+
 ## 9. What's still needed before T-020/T-021 (relation storage) could start
 
 - **D-10 (dimension policy) is still unresolved** — this was explicitly out of scope for

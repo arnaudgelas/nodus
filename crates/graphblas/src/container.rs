@@ -505,10 +505,86 @@ pub struct PublishedMatrix<T: GraphBlasType> {
 // struct alone owns; moving it to another thread with no concurrent access
 // from the original thread is sound, same reasoning as `Matrix<T>::Send`.
 // T-015-P additionally stress-tested *concurrent shared* access to exactly
-// this kind of object (see its report) -- `PublishedMatrix` itself is not
-// `Sync` here since v0 has no `Arc`-based sharing story yet (that's v1,
-// D-16), but nothing found there would block adding it later.
+// this kind of object (see its report) -- see the `Sync` impl below, added
+// once that sharing story (v1, D-16-adjacent `Arc<PublishedMatrix<T>>` use)
+// actually needed it.
 unsafe impl<T: GraphBlasType> Send for PublishedMatrix<T> {}
+
+// SAFETY: D-33''/T-019'' follow-up -- see `docs/V0-SCAFFOLD-STATUS.md` §8.
+//
+// `PublishedMatrix<T>`'s entire public API is either (a) a plain Rust read
+// with no FFI call at all -- `arena()`, `CsrArena::ap`/`ah`/`ai`/`ax`/
+// `format`/`rows`/`raw_addrs`, `nrows`/`ncols` -- over `IndexArray`/
+// `RawArray` buffers that have no `Cell`/`RefCell`/atomic/raw-pointer-based
+// interior mutability and no `&mut self` method anywhere in this module
+// that could mutate them through a shared reference; or (b) a read-only
+// GraphBLAS call against a matrix the library itself refuses to mutate
+// (`GxB_IS_READONLY`, asserted at publication by `assert_invariants` and
+// confirmed unbreakable for real against the linked library by this file's
+// own `published_setelement_via_raw_ffi_is_refused_readonly` test).
+//
+// T-015-P (`docs/phase-p-decision-records/T015P-REPORT.md`) is the actual
+// evidence this leans on: its C/TSan harness shared ONE published read-only
+// matrix across 4/8/16 real threads and had them concurrently call
+// `extractElement`, `mxv`, `vxm`, `mxm`, transpose-as-input, row iteration,
+// and `extractTuples` against it -- sparse and hypersparse, with
+// `GxB_HYPER_HASH` left enabled and explicitly disabled, including 5
+// repeats of the highest-risk configuration (hypersparse, hash enabled, 8
+// threads, so the hyper-hash `Y` is absent at publication and must not be
+// lazily (re)built in a racy way on first concurrent use) -- and found
+// **zero TSan-detected races** in every run. `container::tests::
+// published_matrix_is_sync_concurrent_reads_are_correct_{sparse,
+// hypersparse}` below re-runs that same scenario at the Rust level, through
+// this crate's real linked library, sharing one `Arc<PublishedMatrix<bool>>`
+// across real `std::thread`s and checking every value read against
+// hand-computed expected results (not just "doesn't crash").
+//
+// **What this justification does and does not cover (the audit, stated
+// honestly, not just "should be fine"):**
+// - Covered, matching T-015-P's tested op list exactly: `extractElement`
+//   (via `GraphBlasType::matrix_extract_element`), `extractTuples` (via
+//   `matrix_extract_tuples`), `mxv`/`vxm`/`mxm` (via `GrB_mxv`/`GrB_vxm`/
+//   `GrB_mxm` with the published matrix as an input operand, output written
+//   to a private, per-call, exclusively-owned `Matrix`/`Vector`), and
+//   transpose-as-input (`GrB_transpose`, published matrix as `A`, output to
+//   a private matrix). None of these write through the published matrix's
+//   handle -- GraphBLAS's own read-only guard is what makes that true, not
+//   an assumption.
+// - `CsrArena`'s accessors (`rows`, `ap`/`ah`/`ai`/`ax`) make no GraphBLAS
+//   call whatsoever -- they are narrower than anything T-015-P needed to
+//   test, being plain immutable-slice indexing over memory this struct
+//   alone owns and never mutates.
+// - **Explicit gap found by this audit, not silently assumed covered:**
+//   `assert_invariants` calls `GrB_Matrix_get_INT32` three times
+//   (`GxB_IS_READONLY`/`GxB_WILL_WAIT`/`GxB_SPARSITY_STATUS`). These are not
+//   literally in T-015-P's tested op list. They are, however, simple
+//   get-only attribute queries on the matrix header -- structurally
+//   unrelated to the hyper-hash lazy-rebuild hazard T-015-P was probing
+//   (they read flags already fixed at publication time, not row/column
+//   structure) -- so this impl relies on that structural argument for
+//   `assert_invariants` specifically, rather than claiming T-015-P measured
+//   it directly. If a future caller adds a method that calls a GraphBLAS
+//   function outside T-015-P's tested list (or outside this "plain
+//   attribute getter" carve-out), that new method needs its own
+//   justification before this `Sync` impl still covers it.
+// - `as_raw()` returns the same read-only handle T-015-P called all of the
+//   above on; it performs no GraphBLAS call itself, so it adds no risk
+//   beyond what a caller does with the handle -- already true (and already
+//   the caller's own `unsafe` obligation) before this impl existed.
+// - `unpublish(self)` takes `self` by value, not `&self`, so it is
+//   unreachable through a shared `&PublishedMatrix<T>` (or
+//   `Arc<PublishedMatrix<T>>`) regardless of `Sync` -- irrelevant to this
+//   contract, not a hole in it.
+//
+// **Honest limitation carried over from T-015-P itself:** "no TSan-detected
+// race across every configuration tried" is strong empirical evidence, not
+// a formal proof of absence -- the one introspection call that could fully
+// confirm `Y`'s internal state (`GxB_unpack_HyperHash`) is itself refused
+// as a mutation on read-only objects, so neither T-015-P's harness nor this
+// crate's tests can observe what's behind that curtain. This `Sync` impl is
+// made on that basis, matching the rigor T-015-P's own decision record
+// applied to the D-32'' policy it evaluated.
+unsafe impl<T: GraphBlasType> Sync for PublishedMatrix<T> {}
 
 impl<T: GraphBlasType> PublishedMatrix<T> {
     /// Direct Rust-side arena access (no FFI): `Ap`/`Ah`/`Ai`/`Ax` and
@@ -905,7 +981,8 @@ pub fn publish<T: GraphBlasType>(ctx: &Context, mut m: Matrix<T>) -> Result<Publ
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Context;
+    use crate::{ops, Context, Vector};
+    use std::sync::Arc;
 
     fn small_bool_matrix(ctx: &Context) -> Matrix<bool> {
         let mut m = Matrix::<bool>::new(ctx, 5, 5).unwrap();
@@ -1138,5 +1215,321 @@ mod tests {
                 None => Vec::new(),
             }
         }
+    }
+
+    // --- `unsafe impl Sync for PublishedMatrix<T>`: real concurrent reads
+    // from real threads, mirroring T-015-P's own scenario -------------------
+    //
+    // T-015-P's C/TSan harness is not re-run here (it lives in `harness/
+    // t015p/`, outside this crate) -- what's exercised here is the same
+    // *scenario* at the Rust level, through this crate's real linked
+    // GraphBLAS, sharing one `Arc<PublishedMatrix<bool>>` across genuinely
+    // separate `std::thread`s and checking every value read against
+    // hand-computed expected results, not just "doesn't crash."
+    //
+    // Shared driver: given a published matrix and hand-computed expected
+    // results for every op T-015-P's harness tested, spawn `nthreads` real
+    // threads, each running `iters` rounds of every op against the ONE
+    // shared `Arc`, and join them all. A single mismatched value anywhere,
+    // in any thread, in any round, fails the test.
+    #[allow(clippy::too_many_arguments)]
+    fn stress_shared_published_matrix(
+        published: Arc<PublishedMatrix<bool>>,
+        nthreads: usize,
+        iters: usize,
+        extract_checks: Vec<(u64, u64, bool)>,
+        row_checks: Vec<(u64, Vec<u64>)>,
+        expected_nvals: usize,
+        mxv_u_idx: Vec<u64>,
+        // (index, expected `true`/absent-treated-as-false) -- spot checks,
+        // not an exhaustive `0..dims` scan: `dims` is ~2^40 in the
+        // hypersparse case, so scanning every index would never finish.
+        mxv_checks: Vec<(u64, bool)>,
+        vxm_checks: Vec<(u64, bool)>,
+        transpose_checks: Vec<(u64, u64, bool)>,
+        mxm_checks: Vec<(u64, u64, bool)>,
+    ) {
+        let dims = published.nrows();
+        assert_eq!(dims, published.ncols(), "test matrices here are square");
+
+        let mut handles = Vec::with_capacity(nthreads);
+        for _ in 0..nthreads {
+            let published = Arc::clone(&published);
+            let extract_checks = extract_checks.clone();
+            let row_checks = row_checks.clone();
+            let mxv_u_idx = mxv_u_idx.clone();
+            let mxv_checks = mxv_checks.clone();
+            let vxm_checks = vxm_checks.clone();
+            let transpose_checks = transpose_checks.clone();
+            let mxm_checks = mxm_checks.clone();
+
+            handles.push(std::thread::spawn(move || {
+                // Each thread gets its own `Context` (cheap: `Context::new`
+                // just attests `GrB_init` already ran, guarded by a
+                // process-wide `Once`) and its own private output
+                // matrices/vectors -- only `published` is actually shared.
+                let ctx = Context::new();
+                let lor_land = ops::Semiring::lor_land_bool(&ctx);
+
+                for _ in 0..iters {
+                    // 1. extractElement -- T-015-P's textbook stress op.
+                    for &(r, c, expected_present) in &extract_checks {
+                        // SAFETY: `published.as_raw()` stays a valid,
+                        // live, read-only `GrB_Matrix` for as long as this
+                        // thread's `Arc<PublishedMatrix<bool>>` clone is
+                        // alive; `bool::matrix_extract_element` only reads.
+                        let (info, val) =
+                            unsafe { bool::matrix_extract_element(published.as_raw(), r, c) };
+                        if expected_present {
+                            assert_eq!(info, ffi::GrB_Info::GrB_SUCCESS);
+                            assert!(val, "expected ({r},{c}) present and true");
+                        } else {
+                            assert_eq!(
+                                info,
+                                ffi::GrB_Info::GrB_NO_VALUE,
+                                "expected ({r},{c}) absent"
+                            );
+                        }
+                    }
+
+                    // 2. Row iteration -- pure Rust slice reads, no FFI at
+                    // all; the narrowest possible read, strictly inside
+                    // what T-015-P's FFI-level stress already covers.
+                    let arena = published.arena();
+                    for (row, expected_neighbours) in &row_checks {
+                        let mut got = arena.rows_by_id(&published, *row);
+                        got.sort_unstable();
+                        assert_eq!(&got, expected_neighbours, "row {row} mismatch");
+                    }
+
+                    // 3. extractTuples.
+                    // SAFETY: see extractElement above; `expected_nvals`
+                    // matches the real, fixed `nvals` of the published
+                    // matrix (it never changes after publication).
+                    let (info, rows, cols, vals) = unsafe {
+                        bool::matrix_extract_tuples(published.as_raw(), expected_nvals)
+                    };
+                    assert_eq!(info, ffi::GrB_Info::GrB_SUCCESS);
+                    assert_eq!(rows.len(), expected_nvals);
+                    assert_eq!(cols.len(), expected_nvals);
+                    assert!(vals.iter().all(|&v| v), "every stored entry is `true`");
+
+                    // 4. Transpose, published matrix as the *input* operand
+                    // (`A`), output to a private, per-call matrix.
+                    let t = Matrix::<bool>::new(&ctx, dims, dims).unwrap();
+                    // SAFETY: `published.as_raw()` is used only as
+                    // `GrB_transpose`'s read-only input; `t.as_raw()` is a
+                    // freshly created matrix exclusively owned by this
+                    // stack frame.
+                    let info = unsafe {
+                        ffi::GrB_transpose(
+                            t.as_raw(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            published.as_raw(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    check(info).unwrap();
+                    for &(r, c, expected) in &transpose_checks {
+                        let got = t.extract_element(r, c).unwrap().unwrap_or(false);
+                        assert_eq!(got, expected, "transpose({r},{c}) mismatch");
+                    }
+
+                    // 5. mxv: `w = A * u` over `LOR_LAND_SEMIRING_BOOL`,
+                    // published matrix as `A`, everything else private.
+                    let mut u = Vector::<bool>::new(&ctx, dims).unwrap();
+                    for &idx in &mxv_u_idx {
+                        u.set_element(idx, true).unwrap();
+                    }
+                    let w = Vector::<bool>::new(&ctx, dims).unwrap();
+                    // SAFETY: `published.as_raw()` is read-only input `A`;
+                    // `w`/`u` are private, exclusively owned by this call.
+                    let info = unsafe {
+                        ffi::GrB_mxv(
+                            w.as_raw(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            lor_land.0,
+                            published.as_raw(),
+                            u.as_raw(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    check(info).unwrap();
+                    for &(row, expected) in &mxv_checks {
+                        let got = w.extract_element(row).unwrap().unwrap_or(false);
+                        assert_eq!(got, expected, "mxv row {row}");
+                    }
+
+                    // 6. vxm: `w' = u' * A`, published matrix as `A`.
+                    let w2 = Vector::<bool>::new(&ctx, dims).unwrap();
+                    // SAFETY: see mxv above.
+                    let info = unsafe {
+                        ffi::GrB_vxm(
+                            w2.as_raw(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            lor_land.0,
+                            u.as_raw(),
+                            published.as_raw(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    check(info).unwrap();
+                    for &(col, expected) in &vxm_checks {
+                        let got = w2.extract_element(col).unwrap().unwrap_or(false);
+                        assert_eq!(got, expected, "vxm col {col}");
+                    }
+
+                    // 7. mxm: two-step reachability `C = A . A`, published
+                    // matrix as *both* `A` and `B` -- the heaviest
+                    // concurrent-read case, two operand reads of the same
+                    // shared object in one call, from every thread at once.
+                    let c_mat = Matrix::<bool>::new(&ctx, dims, dims).unwrap();
+                    // SAFETY: `published.as_raw()` is read-only, used
+                    // twice as input; `c_mat` is private output.
+                    let info = unsafe {
+                        ffi::GrB_mxm(
+                            c_mat.as_raw(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            lor_land.0,
+                            published.as_raw(),
+                            published.as_raw(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    check(info).unwrap();
+                    for &(row, col, expected) in &mxm_checks {
+                        let got = c_mat.extract_element(row, col).unwrap().unwrap_or(false);
+                        assert_eq!(got, expected, "mxm({row},{col}) mismatch");
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    /// `unsafe impl Sync for PublishedMatrix<T>`, sparse case: `A` is
+    /// `small_bool_matrix`'s fixed 5x5 adjacency (`0->{1,4}`, `2->{0,3}`,
+    /// `4->{4}`, rows 1/3 empty), published in `GxB_SPARSE` format (see
+    /// `rows_accessor_matches_hand_built_matrix` above, which confirms this
+    /// exact matrix stays non-hypersparse). Every expected value below is
+    /// hand-computed from that fixed adjacency:
+    /// - two-step reachability (`mxm`, boolean OR-AND): row0->{4} (via
+    ///   1->nothing, 4->4), row2->{1,4} (via 0->{1,4}), row4->{4} (via
+    ///   4->4); rows 1/3 stay empty.
+    /// - `mxv`/`vxm` with `u` = indicator on `{1,4}`: `mxv` (`A*u`) is true
+    ///   for rows 0 and 4 (both have an edge into `{1,4}`); `vxm` (`u'*A`)
+    ///   is true for column 4 only (only row 4 is in `{1,4}` and has an
+    ///   outgoing edge, to 4).
+    /// - transpose: `(1,0)`, `(4,0)`, `(0,2)`, `(3,2)`, `(4,4)` present;
+    ///   `(0,0)` absent.
+    #[test]
+    fn published_matrix_is_sync_concurrent_reads_are_correct_sparse() {
+        let ctx = Context::new();
+        let m = small_bool_matrix(&ctx);
+        let published = publish(&ctx, m).unwrap();
+        assert_eq!(published.arena().format(), ffi::GxB_SPARSE as i32);
+        let published = Arc::new(published);
+
+        stress_shared_published_matrix(
+            published,
+            8,
+            50,
+            vec![
+                (0, 1, true),
+                (0, 4, true),
+                (2, 0, true),
+                (2, 3, true),
+                (4, 4, true),
+                (0, 0, false),
+                (1, 0, false),
+                (3, 3, false),
+            ],
+            vec![
+                (0, vec![1, 4]),
+                (1, vec![]),
+                (2, vec![0, 3]),
+                (3, vec![]),
+                (4, vec![4]),
+            ],
+            5,
+            vec![1, 4],
+            vec![(0, true), (4, true), (1, false), (2, false), (3, false)],
+            vec![(4, true), (0, false), (1, false), (2, false), (3, false)],
+            vec![(1, 0, true), (4, 0, true), (0, 2, true), (3, 2, true), (4, 4, true), (0, 0, false)],
+            vec![
+                (0, 0, false), (0, 1, false), (0, 2, false), (0, 3, false), (0, 4, true),
+                (1, 0, false), (1, 1, false), (1, 2, false), (1, 3, false), (1, 4, false),
+                (2, 0, false), (2, 1, true), (2, 2, false), (2, 3, false), (2, 4, true),
+                (3, 0, false), (3, 1, false), (3, 2, false), (3, 3, false), (3, 4, false),
+                (4, 0, false), (4, 1, false), (4, 2, false), (4, 3, false), (4, 4, true),
+            ],
+        );
+    }
+
+    /// `unsafe impl Sync for PublishedMatrix<T>`, hypersparse case: same
+    /// ~2^40-scale dimensions as `huge_dimensions_produce_real_64_bit_indices`
+    /// above (the threshold T-015-P's own harness used to force real
+    /// hypersparse storage and 64-bit indexing), with two entries:
+    /// `(5,7)` and `(huge-1,huge-1)` (a self-loop). Hand-computed expected
+    /// values:
+    /// - two-step reachability: row `5` reaches nothing in two steps (its
+    ///   only neighbour, `7`, has no outgoing edges); `huge-1` reaches
+    ///   itself again via its self-loop.
+    /// - `mxv`/`vxm` share the same `u` = indicator on `{7}` (mirroring the
+    ///   sparse test's shared-`u` pattern): `mxv` (`A*u`) is true only for
+    ///   row `5` (the only row with an edge into column `7`); `vxm` (`u'*A`)
+    ///   is false everywhere, since row `7` itself has no outgoing edges at
+    ///   all -- a genuinely different result from `mxv`, not a copy-paste,
+    ///   because `mxv`/`vxm` read the shared `u` in opposite roles
+    ///   (columns-into vs. rows-out-of).
+    /// - transpose: `(7,5)` and `(huge-1,huge-1)` present.
+    #[test]
+    fn published_matrix_is_sync_concurrent_reads_are_correct_hypersparse() {
+        let ctx = Context::new();
+        let huge = 1u64 << 40;
+        let mut m = Matrix::<bool>::new(&ctx, huge, huge).unwrap();
+        m.set_element(5, 7, true).unwrap();
+        m.set_element(huge - 1, huge - 1, true).unwrap();
+        m.wait().unwrap();
+
+        let published = publish(&ctx, m).unwrap();
+        assert_eq!(published.arena().format(), ffi::GxB_HYPERSPARSE as i32);
+        let published = Arc::new(published);
+
+        stress_shared_published_matrix(
+            published,
+            8,
+            25,
+            vec![
+                (5, 7, true),
+                (huge - 1, huge - 1, true),
+                (0, 0, false),
+                (5, 5, false),
+                (7, 7, false),
+            ],
+            vec![(5, vec![7]), (huge - 1, vec![huge - 1])],
+            2,
+            vec![7],
+            vec![(5, true), (0, false), (7, false), (huge - 1, false)],
+            // Same shared `u` (index 7) as mxv above; `vxm` activates rows
+            // in `u`, and row 7 has no outgoing edges at all, so every
+            // column is false here (a legitimately different result from
+            // `mxv` above, since `mxv`/`vxm` read `u` in opposite roles).
+            vec![(7, false), (0, false), (5, false), (huge - 1, false)],
+            vec![(7, 5, true), (huge - 1, huge - 1, true), (0, 0, false)],
+            vec![
+                (5, 7, false),
+                (5, 5, false),
+                (huge - 1, huge - 1, true),
+                (huge - 1, 5, false),
+            ],
+        );
     }
 }
