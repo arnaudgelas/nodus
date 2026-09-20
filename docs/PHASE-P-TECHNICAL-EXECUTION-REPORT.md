@@ -1,19 +1,23 @@
 # Phase P — technical execution report (partial)
 
-**Date:** 2026-09-20, updated same day with a larger-scale follow-up for S-02/S-04-lite.
+**Date:** 2026-09-20, updated same day with a larger-scale follow-up for S-02/S-04-lite,
+then again with the P-004 value-split experiment (exit criterion 4) and the Q-01 licence
+decision.
 **Where the evidence lives:** this report and the full decision-record write-ups are on
 `main` (`docs/phase-p-decision-records/`) as permanent artifacts; the throwaway code, raw
 CSVs, and TSan logs that produced them are on `phase-p-prototype` only, per the plan's own
 "throwaway code, decision records are permanent" framing (`docs/PLAN.md` Part 0 preamble).
-**Scope:** the four *technically executable* Phase P work items from `docs/PLAN.md` Part 0
-— P-002/P-003 (data model + operators), P-004's four experiments (S-02, S-03, S-05,
-S-04-lite), T-015-P (TSan harness), and a P-001 literature scan. Run by five agent tasks
-against real, installed software; every number below came from an actual timed run, not an
-estimate.
+**Scope:** the *technically executable* Phase P work items from `docs/PLAN.md` Part 0 —
+P-002/P-003 (data model + operators), all five of P-004's experiments (S-02, S-03, S-05,
+S-04-lite, and the value split), T-015-P (TSan harness), P-001's literature scan, and Q-01
+(the licence decision — the one item below that genuinely was the owner's call, not an
+agent's). Every number below came from an actual timed run, not an estimate.
 
-**Not done, and not attempted:** P-005 (≥5 external users) and Q-01 (the licence decision) are
-excluded by construction — no agent can be an external practitioner or make the owner's licence
-call, and simulating either would produce a fraudulent validation record.
+**Not done, and not attempted:** P-005 (≥5 external users) is excluded by construction — no agent
+can be an external practitioner, and simulating one would produce a fraudulent validation record.
+**Exit criteria 1 and 5 (`docs/PLAN.md` Part 0) cannot be declared met from this report, full
+stop** — both require P-005. Criteria 2 and 4 are addressed below; criterion 4 in particular was a
+genuine gap for a while (see §2) and is now closed.
 
 ---
 
@@ -22,7 +26,7 @@ call, and simulating either would produce a fraudulent validation record.
 | Deliverable | Decision record (on `main`) | Code / raw data (on `phase-p-prototype` only) | Verified independently |
 |---|---|---|---|
 | Data model + operators (P-002/P-003) | `docs/phase-p-decision-records/P002-P003-REPORT.md` | `prototype/nodus_proto/`, `prototype/tests/` | Reran `pytest prototype/tests -q` myself: **32 passed**, both before and after the S-0x follow-up changes. |
-| Benchmarks (S-02/S-03/S-05/S-04-lite + larger-scale follow-up) | `docs/phase-p-decision-records/S-experiments-DECISION-RECORDS.md` | `prototype/experiments/` | Confirmed scripts + result CSVs (original and follow-up rows, both preserved) exist with real timings; read the full follow-up write-ups before summarizing below. |
+| Benchmarks (S-02/S-03/S-05/S-04-lite + larger-scale follow-up + value split) | `docs/phase-p-decision-records/S-experiments-DECISION-RECORDS.md` | `prototype/experiments/` (incl. `value_split.py`, `results/value_split.csv`) | Confirmed scripts + result CSVs exist with real timings; independently reran `pytest prototype/tests -q` in the agent's own isolated worktree after its changes: **32 passed**; independently read the CSV and decision-record text before summarizing below. |
 | T-015-P TSan harness | `docs/phase-p-decision-records/T015P-REPORT.md` | `harness/t015p/` (binary/`.dSYM` gitignored, rebuild via `build.sh`) | Confirmed logs contain no `WARNING: ThreadSanitizer` / data-race string; binary builds. |
 
 Both branches are committed. `main` holds the plan, design docs, and every decision record;
@@ -106,6 +110,49 @@ does need to keep unfolded deltas from growing to a large fraction of the base r
 since that is reliably where cost jumps. The open item is narrower than before: characterize the
 k≈nnz jump's exact shape, not "is `GrB_wait` O(k) or O(nnz)."
 
+### Exit criterion 4 / value split — **a real gap, closed: 43.6% clears the 30% threshold, with real caveats**
+
+This experiment was **listed in the plan (P-004's "value split") but not actually run**
+during the first pass through Phase P's technical work — a genuine gap I found by checking
+the plan's own task list against what had actually been executed, not something flagged by
+an agent. It matters more than most items here: exit criterion 4 is the one that decides
+whether GraphBLAS is the right engine choice *at all* — below 30%, the plan's own text says
+the recommendation becomes a pure-Rust `vxm` kernel instead.
+
+Method: instrumented python-graphblas's shared lazy-evaluation hook
+(`BaseExpression.new`, the single point every `mxm`/`vxm`/`mxv` call passes through before
+materializing) to attribute wall-clock time by call type, with measured instrumentation
+overhead of -4.5% (noise-level). Ran every one of the 18 golden queries in
+`prototype/tests/` once each, on a scaled-up dataset (20,400 vertices, 156,616 edges).
+
+**Result: mxm-family fraction of (mxm + vxm/mxv) attributed time = 43.6%** (6.54 ms mxm vs
+8.47 ms vxm/mxv) — **clears** the plan's ≥30% threshold. All measured `mxm` time came from
+just 2 of 18 queries — both guarded co-membership (`H Hᵀ`) forms, the only `Matrix.mxm` call
+site anywhere in this codebase; every other operator, including multi-hop `hyper_expand` and
+k-hop `Reach`, is built entirely from chained `vxm`/`mxv`.
+
+**Caveats that keep this from being a closed question, stated as plainly as the headline
+number:**
+- This is a Python prototype's operator mix under Python/CFFI call overhead, not proof of
+  what a native Rust/C workload's relative timing would show — removing that overhead could
+  shrink the `vxm` bucket as much as the `mxm` bucket, not just one side.
+- Queries were run **equal-weighted** (once each), not weighted by real usage frequency.
+  The plan's own sequencing (P-004 before P-005) means real query-mix weights don't exist
+  yet; once P-005 happens, this number should be re-checked against actual usage, not
+  assumed to hold.
+- Real LAGraph time is not measurable from Python at all; the guarded-`mxm` proxy used here
+  is the closest reachable analogue, not LAGraph itself.
+- A more conservative denominator (mxm time / *total* wall time across all queries,
+  including non-GraphBLAS Python overhead) gives 7.9%, dominated by one outlier query whose
+  cost is a pure-Python per-element loop with zero GraphBLAS calls — reported for
+  transparency but correctly not treated as the headline number, since that loop isn't
+  "vxm work" either.
+
+**Recommendation: exit criterion 4 is met on this measurement**, supporting continued use of
+SuiteSparse/GraphBLAS over a pure-Rust kernel — but treat it as one supporting data point for
+the eventual go/no-go, not a closed question, given the equal-weighting and Python-timing
+caveats above.
+
 ### D-32'' / D-33'' / T-015-P — read-only container mechanism: **confirmed sound; doc wording needs a correction**
 
 Zero TSan warnings across sparse/hypersparse × 4/8/16 threads × hash-enabled/disabled ×
@@ -158,19 +205,27 @@ should inform the next plan revision or the real (non-agent) continuation of Pha
    narrower: a 3–5× cost jump once pending updates approach the base relation's size, not a
    fundamental cost-model problem.
 3. **`docs/design/03-topology-storage.md`'s API description of `GxB_IS_READONLY`/
-   `GxB_HYPER_HASH` should be corrected** to match the real 10.5.1 header (locations noted
-   above); the mechanism itself needs no design change.
-
-This list itself is a reminder of why Phase P exists before v0: the first S-04-lite pass would
-have sent a mistaken "real problem" finding into v0's design if it had been trusted after one
-run at one scale.
+   `GxB_HYPER_HASH` has been corrected** to match the real 10.5.1 header — done, see the
+   decision log (`docs/design/decision-log.md`, D-32''/D-33'').
+4. **Exit criterion 4 (value split) is met (43.6% ≥ 30%)**, closing a gap that existed simply
+   because the experiment had been listed in the plan but never run — not because it was hard.
+   Worth remembering alongside point 2: two of Phase P's numbers needed a second, more careful
+   pass before they could be trusted (one retracted an over-confident finding, one filled a
+   silent gap) — exactly the failure modes Phase P exists to catch before they reach v0.
 
 ## 4. What Phase P still needs before v0 can be funded
 
-- P-005: real external users — cannot be simulated, full stop.
-- Q-01: the licence decision — owner's call.
+- **P-005: real external users — cannot be simulated, full stop.** This is the one item nothing
+  in this report substitutes for, regardless of how thorough the technical work is.
+- ~~Q-01: the licence decision~~ — **decided** (Apache-2.0 + CLA; see `docs/PLAN.md` D-02',
+  `docs/design/decision-log.md`).
 - D-16's remaining open question (the exact shape of the k≈nnz cost jump) is narrow enough to
   leave for v1 design rather than blocking anything now.
 - D-10 remains an open, evidence-contradicted assumption; resolving the "wins on traversal"
   half needs either true Rust/production scale or reconsidering the claim itself — not another
   same-shape Python run.
+
+**Note on `v0-engine`:** initial v0 scaffolding (workspace, licence gate, GraphBLAS FFI) has
+started on the `v0-engine` branch **before** the above gaps closed — an explicit owner override
+of the plan's own funding gate, recorded plainly rather than implied to be compliant with it.
+See `docs/V0-SCAFFOLD-STATUS.md` (on `v0-engine`) once merged.
