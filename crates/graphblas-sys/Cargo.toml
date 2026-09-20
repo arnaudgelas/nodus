@@ -1,0 +1,22 @@
+[package]
+name = "graphblas-sys"
+description = "Raw FFI bindings to SuiteSparse:GraphBLAS 10.5.1 (vendored). Not the crates.io GraphBLAS bindings, which are CC BY-NC."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Link against a system-installed SuiteSparse:GraphBLAS (e.g. Homebrew's
+# `suite-sparse` formula) instead of building the vendored submodule via
+# CMake. See docs/V0-SCAFFOLD-STATUS.md for why this exists and how it is
+# currently used (as the primary path, not merely a fallback).
+system = []
+
+[build-dependencies]
+bindgen = "0.71"
+cmake = "0.1"
+
+[lints]
+workspace = true

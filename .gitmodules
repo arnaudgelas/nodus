@@ -1,0 +1,5 @@
+[submodule "vendor/GraphBLAS"]
+	path = vendor/GraphBLAS
+	url = https://github.com/DrTimothyAldenDavis/GraphBLAS.git
+	branch = v10.5.1
+	shallow = true
