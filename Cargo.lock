@@ -169,6 +169,10 @@ version = "0.0.0"
 [[package]]
 name = "nodus-core"
 version = "0.0.0"
+dependencies = [
+ "graphblas",
+ "graphblas-sys",
+]
 
 [[package]]
 name = "nodus-py"

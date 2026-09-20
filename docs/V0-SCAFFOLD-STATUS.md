@@ -1,4 +1,4 @@
-# v0 scaffold status (T-001, T-002, T-010, T-011, T-012, T-016, T-020, T-021)
+# v0 scaffold status (T-001, T-002, T-010, T-011, T-012, T-016, T-020, T-021, T-023)
 
 **This is a status file for a subset of v0's scaffolding, not a decision record and not an
 edit to `docs/PLAN.md` or `docs/design/*.md`.** Those remain authoritative; this file is
@@ -36,7 +36,7 @@ A 7-crate Cargo workspace under `crates/`, matching
 |---|---|
 | `graphblas-sys` | Real: bindgen'd FFI over vendored SuiteSparse:GraphBLAS 10.5.1. See §3. |
 | `graphblas` | Real: `Context`, `Matrix<T>`/`Vector<T>`/`Scalar<T>` for `bool`/`f64`/`i64`/`i32`; `mxm`/`mxv`/`vxm`, element-wise, `apply`/`select`/`reduce`, `assign`/`extract`/`transpose`, `build`/`extractTuples`/`resize`/`dup`/`clear` (T-013, §6); the D-33'' read-only container publication mechanism (T-019'', §8) and the bulk I/O it doubles as (T-014, §7); a per-thread `GxB_Context` wrapper (`GxbContext`, T-016, §12). Descriptors (T-013) and sparsity control (T-019'') are covered; a lazy/cached transpose (D-08) is not — see §9. |
-| `nodus-core` | Real (as of T-020/T-021, §11/§13): generation-tagged ids + slot allocator (D-05), and `StructuralRelation`/`IdentifiedRelation` binary-edge storage (D-06) with D-10' doubling capacity. No longer a placeholder. |
+| `nodus-core` | Real (as of T-020/T-021/T-023, §11/§13/§14): generation-tagged ids + slot allocator (D-05), `StructuralRelation`/`IdentifiedRelation` binary-edge storage (D-06) with D-10' doubling capacity, and `HyperRelation` role-typed hypergraph incidence storage (D-11/D-12). No longer a placeholder. |
 | `nodus-store`, `nodus-algo`, `nodus`, `nodus-py` | Stubs: a `Cargo.toml` + a documented `lib.rs` with one placeholder public function each, so the workspace is real and `cargo build --workspace` succeeds. No actual logic — that's later tasks, out of scope here. |
 
 Workspace `Cargo.toml`: `resolver = "2"`, `edition = "2021"` via `[workspace.package]`,
@@ -1027,3 +1027,200 @@ depends on `graphblas`/`graphblas-sys` by workspace path only.
   `HyperRelation` (T-023) also mints `EdgeId`s. Whatever owns the catalog/database should
   own the one shared `EdgeSlotAllocator` and hand out `&mut` to it, not give each relation
   its own.
+
+## 14. HyperRelation (T-023)
+
+`crates/nodus-core/src/hyper_relation.rs`, exposed from `lib.rs` (`pub mod hyper_relation;`
+plus a `pub use` of `HyperRelation`/`HyperRelationError`). Builds on T-020's `id.rs`
+(`VertexId`/`EdgeId`/`SlotAllocator`) and `graphblas`'s safe core (T-012/T-013), following
+T-021's conventions (D-10' doubling capacity via `Matrix::resize`, the `extractTuples` ->
+`clear` -> re-`set_element` removal workaround, the fixed-seed-LCG oracle-differential-test
+style) rather than inventing new ones. Per the scope boundary, `crates/nodus-core/src/id.rs`
+and `relation.rs` were not touched (only read) — a small helper (`grown_capacity`) that is
+private in `relation.rs` is duplicated here rather than made `pub(crate)` there.
+
+### The model (D-11)
+
+`HyperRelation` is one hyperedge type `T`'s worth of storage: one `Matrix<bool>` per declared
+role, all sharing one row (vertex) dimension and one column (this type's hyperedges)
+dimension, both doubling-capacity (D-10') exactly like `relation.rs`'s `A_R`. A hyperedge is a
+column index shared across every role's matrix; `add_member`/`remove_member`/`is_member` are
+plain cell reads/writes; `incident`/`members` are `ops::vxm`/`ops::mxv` directly against a
+one-hot vector, per the task's algebra (`incident(v,T,r) = vxm(v, H_{T,r})`,
+`members(e,T,r) = mxv(H_{T,r}, e)`).
+
+**Q-04 (membership ordinal) — left as a documented extension point, not built.** This module
+implements the plain `BOOL` iso form only. The module doc comment spells out exactly how a
+future task would add a `UINT32` ordinal: change the per-role element type, following
+`relation.rs`'s `EdgeIdRaw` pattern (a local newtype + a from-scratch `GraphBlasType` impl
+calling the already-bound `GrB_*_UINT32` functions directly, since `graphblas`'s own
+`GraphBlasType` impls don't cover `UINT32` as a *matrix* element type and widening
+`crates/graphblas` was out of scope here too).
+
+### The `EdgeId`-sharing decision (D-12) — same allocator instance, not a look-alike second one
+
+T-021 already set this up correctly for exactly this moment: `IdentifiedRelation::add_edge`
+takes `&mut EdgeSlotAllocator` from the *caller* rather than owning one, specifically (per its
+own report) so hyperedges could later mint from the same instance. `HyperRelation::create_hyperedge`
+does exactly that — takes `&mut EdgeSlotAllocator` and calls `allocate_id()` on it, the same
+call `IdentifiedRelation::add_edge` makes. **Whatever owns the catalog (T-024+) must hand every
+relation — binary or hyper — the one shared `EdgeSlotAllocator` it owns, not a second instance
+that merely produces the same `Id<EdgeKind>` type.** A second instance would let a binary edge
+and a hyperedge be minted with an identical `(gen, slot)` pair — two semantically different
+edges comparing equal as `EdgeId`s — which is exactly the aliasing D-12 exists to prevent.
+`hyper_relation::tests::shares_the_same_edge_id_space_as_binary_edges` exercises this directly:
+it mints one id the way `IdentifiedRelation::add_edge` would, then one via
+`HyperRelation::create_hyperedge` from the *same* allocator, and asserts they take
+consecutive, non-colliding slots.
+
+A direct consequence, called out in the module doc comment: a `HyperRelation`'s column indices
+(its hyperedges' slot values) are **not densely packed from 0** — they're whatever slice of
+the global `EdgeId` slot space this type's hyperedges happened to land in, interleaved with
+every other relation drawing from the same allocator. This module uses the raw slot value
+directly as the column index (exactly the convention `relation.rs` already uses for
+`VertexId`'s slot as a row/column index), rather than adding a second, densely-packed local
+column numbering with its own translation table. That keeps "one id space, used directly" true
+for edges the same way it already is for vertices, at the cost of a hyper-relation's column
+*dimension* potentially exceeding its actual hyperedge *count* by a wide margin (sparse
+columns) — the same trade-off D-10' already accepted on the vertex axis, now applied to the
+edge axis too. Not a new policy; flagging it so T-024's catalog wiring doesn't assume the two
+are the same number.
+
+### Membership CRUD and hyperedge lifecycle
+
+- `create_hyperedge(&mut self, edges: &mut EdgeSlotAllocator) -> Result<EdgeId>`: mints a
+  fresh `EdgeId`, reserves column capacity for it, creates no memberships. **Incremental
+  construction was chosen over one atomic "create with a role->vertices map" call** — it
+  mirrors `IdentifiedRelation::add_edge`'s one-edge-at-a-time shape, needs no variable-arity
+  argument type, and a caller wanting atomicity can just call `add_member` in a loop right
+  after (each call only ever touches one role's matrix, so there's no GraphBLAS-level
+  correctness or efficiency reason to prefer one shape over the other). Documented in the
+  module doc comment, per the task's "your call, document it."
+- `add_member`/`remove_member`/`is_member`: plain per-cell reads/writes on the named role's
+  matrix, with the same stale-id rejection (`StaleVertex`/`StaleEdge`) as T-021's relations.
+- `delete_hyperedge(&mut self, edges: &EdgeSlotAllocator, hyperedge: EdgeId) -> Result<()>`:
+  clears the hyperedge's column from **every** role's matrix (the task's stated requirement,
+  matching what the Phase P prototype's `remove_hyperedge` already got right in Python per
+  `docs/phase-p-decision-records/P002-P003-REPORT.md` — this is a fresh Rust implementation
+  against the real `graphblas` crate, not a port). **Does not free the `EdgeId` slot itself**
+  — same scope split as `on_vertex_deleted` taking an already-freed `Slot`: whether/when to
+  call `EdgeSlotAllocator::free` on a deleted hyperedge's id is T-022's cascade-policy
+  decision, not this module's.
+
+### Queries: `vxm`/`mxv` directly, per the task's algebra
+
+`incident(v, T, r)` builds a one-hot `Vector<bool>` over the vertex dimension and calls
+`graphblas::ops::vxm` against `H_{T,r}` (`w' = u' * H`); `members(e, T, r)` builds a one-hot
+vector over the edge dimension and calls `graphblas::ops::mxv` (`w = H * u`) — both exactly the
+T-013 wrappers the task named, no transpose involved (the row direction for `incident`, the
+column direction for `members`, both native to an untransposed `H_{T,r}`).
+
+### Vertex-delete awareness (task item #5)
+
+`on_vertex_deleted(&mut self, slot: Slot)` rebuilds every role's matrix dropping any entry in
+`slot`'s row — a freed vertex leaves no stale membership in this hyper-relation, in any role.
+Same scope statement as T-021's report: this is *this relation's* local guarantee, not the
+full cross-relation "drop the hyperedge vs. drop just the membership" cascade policy D-11 §4
+describes — that's T-022's job.
+
+### Known simplifications (same shape as T-021's, inherited by construction)
+
+- **No `GrB_Matrix_removeElement` binding** (T-021's finding #1, unchanged, not re-litigated
+  here): `remove_member`, `delete_hyperedge`, and `on_vertex_deleted` all rebuild the affected
+  role matrix/matrices via `extractTuples` -> `clear` -> re-`set_element` — O(nnz) per call.
+  T-024/T-025/T-026 should budget for this the same way T-021's report already told
+  T-022/T-023 to.
+- Unlike `IdentifiedRelation`, `HyperRelation` needed **no local newtype/`GraphBlasType` impl**
+  at all — every role matrix is a plain `Matrix<bool>`, already fully supported by
+  `graphblas`'s built-in `GraphBlasType for bool`. The `UINT64`-style workaround only becomes
+  necessary if/when a future task adds Q-04's `UINT32` ordinal.
+
+### Oracle differential tests (50 seeds, independent reference model)
+
+`hyper_relation::tests::oracle_matches_reference_hashmap_across_50_seeds`: 50 fixed seeds (the
+same LCG style as `id.rs`/`relation.rs`) x 120 random `create_hyperedge`/`add_member`/
+`remove_member`/`delete_hyperedge`/`is_member` operations over an 8-vertex pool and a 2-role
+(`buyer`/`seller`) type, checked against an independent
+`HashMap<(EdgeId, RoleName), HashSet<VertexId>>` reference built entirely by the test (no
+shared code with `hyper_relation.rs`'s own matrices). After all 120 ops each seed does a full
+cross-check of every live hyperedge x role x vertex `is_member`/`members`, plus every
+vertex x role `incident`, against the reference. All 50 seeds pass.
+
+### Verification actually run
+
+```
+$ git checkout v0-engine
+$ git submodule update --init --depth 1 vendor/GraphBLAS
+Submodule path 'vendor/GraphBLAS': checked out 'afbe9aaefe5df7632ca82b478d65d0f6c1e14db0'
+```
+(Same starting-state gap every prior task's worktree hit — unrelated to this task's own code.)
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 28s
+```
+
+```
+$ cargo test --workspace -- --test-threads=1
+...
+test result: ok. 33 passed; 0 failed; ...   (graphblas)
+test result: ok. 1 passed; 0 failed; ...    (graphblas integration)
+test result: ok. 1 passed; 0 failed; ...    (graphblas-sys bindings)
+test result: ok. 29 passed; 0 failed; ...   (nodus-core: 13 id + 8 relation + 8 hyper_relation,
+                                              incl. the oracle test above and T-021's own two)
+test result: ok. 0 passed; ...              (nodus, nodus-algo, nodus-py, nodus-store —
+                                              still placeholders)
+```
+
+```
+$ cargo clippy -p nodus-core --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s)
+```
+No warnings from `nodus-core` itself. `graphblas`/`graphblas-sys` still show their own
+pre-existing warnings (unsafe-block/`&PathBuf` lints in code this task didn't touch) —
+unrelated, unchanged.
+
+```
+$ cargo deny check
+...
+advisories ok, bans ok, licenses ok, sources ok
+```
+Same pre-existing informational warnings as §§2/11/13 (license-allowance entries not yet
+encountered, `shlex` at two versions). **No new external dependencies.**
+
+### A `Cargo.lock` gap from T-021, fixed here
+
+`Cargo.lock` was missing the `nodus-core -> graphblas, graphblas-sys` dependency-edge block
+entirely — present in `Cargo.toml` (T-021 added it) but never regenerated into the committed
+lockfile. `cargo build`/`cargo test` regenerated it locally as a side effect of this task's own
+build, and per this task's explicit instructions the corrected `Cargo.lock` is committed here
+(a 4-line addition, purely the missing `nodus-core` `dependencies = [...]` block — no version
+changes to any other package).
+
+### What T-022/T-024/T-025/T-026 need to know
+
+- **`HyperRelation` mints `EdgeId`s from the same `EdgeSlotAllocator` instance binary-edge
+  relations use — this is load-bearing, not incidental.** Whoever wires up the catalog/database
+  (T-024+) must own exactly one `EdgeSlotAllocator` and pass `&mut`/`&` to it into every
+  relation and hyper-relation that needs it. Constructing a second allocator "for hyperedges"
+  would silently violate D-12.
+- **A hyper-relation's column dimension is not its hyperedge count.** Because columns are
+  addressed by raw (globally shared) `EdgeId` slot, a type with few hyperedges minted late in
+  the global sequence will have a column dimension sized to the largest slot value it has seen,
+  not to its own hyperedge count. This is by design (see the D-12 section above) but is a real
+  planning input for anything estimating matrix memory/dimension from "how many hyperedges of
+  this type exist."
+- **Removal (member, hyperedge, or vertex-cascade) is O(nnz) per call**, same root cause as
+  T-021's finding #1 (no `removeElement` binding) — do not build anything performance-sensitive
+  on top of hyperedge/membership removal until that binding exists or removal is redesigned.
+- **`HyperRelation`'s vertex-delete cascade is local to itself**, exactly like T-021's binary
+  relations — T-022 still owns wiring "delete this vertex" to every relation *and*
+  hyper-relation in a database, and owns D-11 §4's actual per-type policy choice (drop the
+  hyperedge vs. drop just the membership) — nothing here picks that policy, it only guarantees
+  no relation/hyper-relation silently keeps a stale row.
+- **Q-04's membership ordinal is not built** — the module doc comment gives the exact
+  extension-point recipe (a `UINT32`-typed `GraphBlasType` newtype, `relation.rs`'s
+  `EdgeIdRaw` pattern) for whichever task picks it up.
+- **`delete_hyperedge` does not free the hyperedge's `EdgeId` slot** — same split as T-021's
+  `on_vertex_deleted` taking an already-freed `Slot`. T-022's cascade policy owns deciding when
+  (if ever) to call `EdgeSlotAllocator::free` on a deleted hyperedge's id.
