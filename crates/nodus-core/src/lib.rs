@@ -2,14 +2,17 @@
 //! algorithms, the embedded/server front ends). Its first real content is identity (T-020,
 //! D-05) — see [`id`] — binary-edge relation storage built on top of it (T-021, D-06/D-10') —
 //! see [`relation`] — role-typed hypergraph storage (T-023, D-11/D-12) — see
-//! [`hyper_relation`] — and traversal primitives built on top of relation storage (T-024,
-//! D-29''/D-13'') — see [`traversal`].
+//! [`hyper_relation`] — traversal primitives built on top of relation storage (T-024,
+//! D-29''/D-13'') — see [`traversal`] — and the property column store, orthogonal to
+//! topology (T-030, D-19–D-22) — see [`columns`].
 
+pub mod columns;
 pub mod hyper_relation;
 pub mod id;
 pub mod relation;
 pub mod traversal;
 
+pub use columns::{Column, ColumnKind, Value};
 pub use hyper_relation::{HyperRelation, HyperRelationError};
 pub use id::{
     EdgeId, EdgeKind, EdgeSlotAllocator, Id, IdError, Slot, SlotAllocator, StaleId, VertexId,

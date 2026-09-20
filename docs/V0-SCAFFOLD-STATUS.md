@@ -1,4 +1,4 @@
-# v0 scaffold status (T-001, T-002, T-010, T-011, T-012, T-016, T-020, T-021, T-023, T-024)
+# v0 scaffold status (T-001, T-002, T-010, T-011, T-012, T-016, T-020, T-021, T-023, T-024, T-030)
 
 **This is a status file for a subset of v0's scaffolding, not a decision record and not an
 edit to `docs/PLAN.md` or `docs/design/*.md`.** Those remain authoritative; this file is
@@ -36,7 +36,7 @@ A 7-crate Cargo workspace under `crates/`, matching
 |---|---|
 | `graphblas-sys` | Real: bindgen'd FFI over vendored SuiteSparse:GraphBLAS 10.5.1. See §3. |
 | `graphblas` | Real: `Context`, `Matrix<T>`/`Vector<T>`/`Scalar<T>` for `bool`/`f64`/`i64`/`i32`; `mxm`/`mxv`/`vxm`, element-wise, `apply`/`select`/`reduce`, `assign`/`extract`/`transpose`, `build`/`extractTuples`/`resize`/`dup`/`clear` (T-013, §6); the D-33'' read-only container publication mechanism (T-019'', §8) and the bulk I/O it doubles as (T-014, §7); a per-thread `GxB_Context` wrapper (`GxbContext`, T-016, §12). Descriptors (T-013) and sparsity control (T-019'') are covered; a lazy/cached transpose (D-08) is not — see §9. |
-| `nodus-core` | Real (as of T-020/T-021/T-023/T-024, §11/§13/§14/§15): generation-tagged ids + slot allocator (D-05), `StructuralRelation`/`IdentifiedRelation` binary-edge storage (D-06) with D-10' doubling capacity, `HyperRelation` role-typed hypergraph incidence storage (D-11/D-12), and traversal primitives (frontier expansion, masked BFS/k-hop, `Reach` per D-29'', an `mxm`-chain composition) built on top of the relation storage. No longer a placeholder. |
+| `nodus-core` | Real (as of T-020/T-021/T-023/T-024/T-030, §11/§13/§14/§15/§16): generation-tagged ids + slot allocator (D-05), `StructuralRelation`/`IdentifiedRelation` binary-edge storage (D-06) with D-10' doubling capacity, `HyperRelation` role-typed hypergraph incidence storage (D-11/D-12), traversal primitives (frontier expansion, masked BFS/k-hop, `Reach` per D-29'', an `mxm`-chain composition) built on top of the relation storage, and the property column store (D-19–D-22), orthogonal to topology. No longer a placeholder. |
 | `nodus-store`, `nodus-algo`, `nodus`, `nodus-py` | Stubs: a `Cargo.toml` + a documented `lib.rs` with one placeholder public function each, so the workspace is real and `cargo build --workspace` succeeds. No actual logic — that's later tasks, out of scope here. |
 
 Workspace `Cargo.toml`: `resolver = "2"`, `edition = "2021"` via `[workspace.package]`,
@@ -1439,3 +1439,211 @@ $ git submodule update --init --depth 1 vendor/GraphBLAS
   step but out of scope for T-024 as instructed. `HyperRelation` already exposes
   `incident`/`members` (T-023, §14) that a future task could wrap the same way this one
   wraps `neighbours_out`/`neighbours_in`.
+
+## 16. Property columns (T-030)
+
+`crates/nodus-core/src/columns.rs`, exposed from `lib.rs` (`pub mod columns;` plus a
+`pub use` of `Column`/`ColumnKind`/`Value`). Independent of `relation.rs`/`id.rs` beyond
+using `Slot` (T-020) as the index type — per this task's scope boundary, `relation.rs` and
+`id.rs` were not touched, and this module needs nothing from `relation.rs` at all (D-19's
+"keep topology and properties separate" holds in the code, not just in the design doc). No
+GraphBLAS/`graphblas`/`graphblas-sys` involvement — pure Rust data structures, no new
+dependency edges (`nodus-core`'s existing dependency on `graphblas`/`graphblas-sys`, from
+T-021, is unchanged and unused by this module).
+
+### What's built
+
+- **`Value` enum** (D-20): `Null, Bool(bool), I64(i64), F64(f64), String(String),
+  Bytes(Vec<u8>), Timestamp(i64)`. `Timestamp` is milliseconds since the Unix epoch (UTC) —
+  the design doc doesn't pin a unit down, so this is a documented judgment call, not a
+  correction of anything written elsewhere.
+- **`StringInterner`** (D-19's "String (interned)"): a plain `Vec<String>` +
+  `HashMap<String, u32>`, std-only, no external interning crate — `deny.toml`'s D-01
+  allow-list was not touched (no new dependency needed or added; confirmed by `cargo deny
+  check` below showing no new findings). **Scoped decision**: each `Column` owns its own
+  interner rather than sharing one across columns. A future catalog layer that wants
+  cross-column string sharing would need to hoist this into a catalog-level interner —
+  documented as an explicit "what a catalog would need" item below, not built here.
+- **`Column`** (D-19): chunked at `CHUNK_SIZE = 2^16` slots, `Vec<Option<Chunk>>` so an
+  untouched chunk allocates nothing (a single write at a huge slot index doesn't force
+  allocating every chunk before it) — each present `Chunk` holds a validity `Bitset`
+  (`Vec<u64>`, one bit per slot) plus typed backing storage (`ChunkStorage`, one variant per
+  primitive type, or `Any(Vec<Value>)`). Generic over `Slot` (T-020) only — not wired into
+  any catalog/schema (out of scope per the task; see "what a catalog layer needs" below).
+- **Type inference + widening** (D-19): a column starts `ColumnKind::Unset`; writing `Null`
+  to it is a no-op (never pins a type, never allocates a chunk if none exists yet); the
+  first non-null write commits the column to that value's primitive type. A later write of a
+  different-but-numeric-compatible type triggers widening: v0's widening lattice is exactly
+  `I64 -> F64` (the design doc's own example, and the only pair implemented —
+  `numeric_widen_target` in `columns.rs` documents this explicitly rather than trying to
+  invent a wider lattice the design doc doesn't specify). Widening rewrites every existing
+  chunk's storage array once (`Column::widen_to`, O(n) over the column's populated chunks,
+  not over the full slot space) and updates the column's committed type; a subsequent
+  narrower-typed write (e.g. `I64` onto an already-widened `F64` column) is simply cast down
+  on write, not re-widened.
+- **`Any` fallback** (D-19): two incompatible types (e.g. `Bool` then `I64`, or anything
+  paired with `String`/`Bytes`) convert the column to `ColumnKind::Any`
+  (`Column::convert_to_any`) — every existing chunk's typed array is rewritten into a
+  `Vec<Value>`, respecting each slot's validity bit (an invalid/unset slot becomes
+  `Value::Null` in the new representation, matching what it already read as). **Judgment
+  call, documented in `columns.rs`**: `Any` is represented as one `Value` per slot (the
+  simplest obviously-correct representation) rather than a tagged union of typed arrays plus
+  a separate type-tag array — the latter would be more compact but `Any` is explicitly v0's
+  "gave up being clever" escape hatch, not a path expected to be performance-sensitive.
+- **Validity bitmap semantics**: `Column::get` returns `None` for a slot that was never
+  written *or* was explicitly written `Value::Null` — the two are indistinguishable by
+  design, and both are distinct from `Some(Value::I64(0))`/`Some(Value::Bool(false))`/etc.
+  Real tests below exercise this directly, not just as an incidental side effect of other
+  tests.
+
+### Real tests actually run
+
+```
+$ cargo test -p nodus-core -- --test-threads=1
+...
+test columns::tests::any_fallback_preserves_unset_slots_as_null_not_a_default ... ok
+test columns::tests::explicit_null_clears_a_previously_written_slot ... ok
+test columns::tests::false_and_empty_values_are_distinguishable_from_unset ... ok
+test columns::tests::incompatible_types_fall_back_to_any_and_preserve_prior_values ... ok
+test columns::tests::null_first_write_does_not_pin_a_type ... ok
+test columns::tests::property_random_writes_across_thousands_of_slots_read_back_correctly ... ok
+test columns::tests::repeated_strings_intern_to_the_same_id_and_read_back_equal ... ok
+test columns::tests::unwritten_slot_is_none_not_a_zero_default ... ok
+test columns::tests::widening_across_a_chunk_boundary_rewrites_every_chunk ... ok
+test columns::tests::widening_i64_then_f64_reads_back_both_old_and_new_values_correctly ... ok
+test columns::tests::write_read_round_trip_straddling_chunk_boundary ... ok
+test columns::tests::writes_in_far_apart_chunks_do_not_allocate_everything_in_between ... ok
+...
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out   (nodus-core:
+                                                     13 id + 8 relation + 12 columns)
+```
+
+- `write_read_round_trip_straddling_chunk_boundary`/`writes_in_far_apart_chunks_do_not_allocate_everything_in_between`
+  cover chunk routing across the `2^16` boundary and confirm sparse allocation (a write at
+  chunk index 5 doesn't materialize chunks 0–4).
+- `widening_i64_then_f64_reads_back_both_old_and_new_values_correctly` and
+  `widening_across_a_chunk_boundary_rewrites_every_chunk` cover the widening trigger,
+  including across more than one chunk (both chunks get rewritten, not just the one being
+  written to at the moment widening triggers).
+- `incompatible_types_fall_back_to_any_and_preserve_prior_values`/
+  `any_fallback_preserves_unset_slots_as_null_not_a_default` cover the `Any` fallback path,
+  including that pre-existing values (and pre-existing unset slots) survive the conversion
+  correctly.
+- `unwritten_slot_is_none_not_a_zero_default`/`explicit_null_clears_a_previously_written_slot`/
+  `false_and_empty_values_are_distinguishable_from_unset` are the validity-bitmap correctness
+  tests the task asked for by name: a real zero/`false`/empty value reads back distinctly
+  from a slot that was never written.
+- `property_random_writes_across_thousands_of_slots_read_back_correctly`: 5,000 slots (minted
+  from a real `SlotAllocator`, not synthetic indices), written in a fixed-seed-LCG-shuffled
+  random order (same LCG constants/style as `id.rs`/`relation.rs`'s own property tests, no
+  external randomness crate) with a mix of `I64` writes and `Null` clears, checked at the end
+  against an independent ground-truth model built by the test itself. **Scoped deliberately
+  to `I64`+`Null` only** (not mixed with `F64`) — mixing numeric types into this test would
+  require the ground-truth model to reproduce `Column`'s own widening rewrite to stay
+  correct, turning the test into an indirect reimplementation of the code under test;
+  widening is covered independently by the two tests above. This test's job is routing/
+  validity correctness across many random slots, which it does exercise for real.
+- `repeated_strings_intern_to_the_same_id_and_read_back_equal` confirms two writes of the
+  same string share one interned id (not just that both read back `.eq()`-equal, which
+  wouldn't distinguish interning from just storing two separate equal `String`s).
+
+### Verification actually run
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 30s
+```
+(This worktree's `vendor/GraphBLAS` submodule was not yet checked out at the start of this
+task either — same starting-state gap §11/§13 already document, unrelated to this task's
+code — fixed via `git submodule update --init --depth 1 vendor/GraphBLAS`.)
+
+```
+$ cargo test --workspace -- --test-threads=1
+...
+test result: ok. 33 passed; 0 failed; ...   (graphblas)
+test result: ok. 1 passed; 0 failed; ...    (graphblas integration)
+test result: ok. 1 passed; 0 failed; ...    (graphblas-sys bindings)
+test result: ok. 41 passed; 0 failed; ...   (nodus-core: 13 id + 8 relation + 8 hyper_relation
+                                              + 12 columns)
+test result: ok. 0 passed; ...              (nodus, nodus-algo, nodus-py, nodus-store —
+                                              still placeholders)
+```
+
+```
+$ cargo clippy -p nodus-core --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s)
+```
+No warnings from `nodus-core`'s own code (two were found and fixed during this task: an
+`clippy::unusual_byte_groupings` finding in the property test's LCG seed literal, and a
+`clippy::manual_is_multiple_of` finding in the same test's `% 5 == 0` check —
+both style-only, no logic change). `missing_docs`/`clippy::undocumented_unsafe_blocks` both
+satisfied; `columns.rs` has no `unsafe` at all (pure safe Rust — bit-packing a `Vec<u64>`
+bitset and `Vec` indexing need none, same as `id.rs`). `graphblas`/`graphblas-sys` still show
+their own pre-existing warnings (unrelated, unchanged by this task — not touched).
+
+```
+$ cargo deny check
+...
+advisories ok, bans ok, licenses ok, sources ok
+```
+Same pre-existing informational warnings as §§2/11/13/14 (license-allowance entries not yet
+encountered, `shlex` at two versions). No new external dependencies — this task adds no
+`Cargo.toml` changes at all (`columns.rs` is pure `std`, using only `crate::id::Slot` from
+within the crate).
+
+### Design-doc ambiguities resolved with a documented judgment call
+
+1. **Numeric widening lattice**: the design doc gives exactly one example (`I64` widening to
+   `F64`) and doesn't specify a general lattice. Implemented exactly that one pair
+   (`numeric_widen_target` in `columns.rs`) rather than inventing a broader scheme (e.g.
+   promoting `Bool` to `I64`). A `Bool` column receiving an `I64` write falls back to `Any`,
+   not a widened numeric column — treated as "genuinely mixed data," which matches D-19's own
+   framing of `Any` as the catch-all for exactly that case.
+2. **`Timestamp` vs `I64`/`F64` interchangeability**: `Timestamp` is represented internally
+   as `i64`, but is *not* treated as numeric-widenable with `I64`/`F64` — writing an `I64` to
+   a `Timestamp` column (or vice versa) falls back to `Any`, since they're different semantic
+   types even though the underlying bits are the same width. The design doc doesn't address
+   this at all; documented in `numeric_widen_target`'s doc comment as a deliberate choice.
+3. **`Any`'s internal representation**: chose "one `Value` per slot" over a tagged-union of
+   typed arrays + a type-tag array. Documented as a real tradeoff (simplicity over
+   compactness) in `ColumnKind::Any`'s doc comment, not asserted as the only valid choice.
+4. **String interning scope**: per-column interner, not a shared/catalog-level one (no
+   catalog exists yet to share it with). Documented as the first thing a future catalog
+   layer would need to change if cross-column string sharing matters.
+5. **Timestamp unit**: milliseconds since the Unix epoch, UTC — the design doc doesn't specify
+   a unit; picked the ordinary default and documented it on `Value::Timestamp`'s variant.
+
+### What a future catalog/schema layer (not this task's job) would need from this
+
+- **`Column` has no concept of a name, an owning label/relation type, or a declared/expected
+  type** — it only tracks what it has actually seen written. A catalog mapping
+  `(label-or-relation, property-name) -> Column` is entirely unbuilt; this task deliberately
+  stopped at the column abstraction itself, per the task's own scope note ("not wired into a
+  catalog/schema yet ... unless trivially easy — your call").
+- **No staged/validate-then-apply bulk import** (D-19's "no mid-import type surprise can
+  leave a half-written column"). `Column::set` applies each write immediately/individually;
+  a catalog-level bulk-import API would need to pre-validate (or pre-plan the resulting
+  widening/Any-conversion) across an entire batch before calling `Column::set` on any of it,
+  if it wants the "all-or-nothing" guarantee D-19 describes. Nothing here prevents building
+  that on top — `Column::kind()` lets a caller check the current committed type before
+  deciding whether a batch would trigger widening/Any-conversion — but it isn't built.
+- **No predicate-to-mask compilation** (D-21) and **no indexes** (D-22) — both explicitly
+  deferred (D-22 is deferred out of v0 in the decision log already; D-21 was simply not asked
+  for by this task). A predicate evaluator working directly against `Column`'s arrays (the
+  design doc's "for small frontiers, evaluate directly against the Rust arrays") would read
+  `Column::kind()` to decide which typed array to iterate, or fall back to iterating `Any`'s
+  `Vec<Value>` — the accessors needed for that (`get`, and the internal typed arrays via a
+  new crate-visible accessor if the catalog layer ends up in the same crate) are not
+  currently exposed beyond `get`/`set`/`kind`, so a predicate compiler will likely need a
+  small new accessor added to `columns.rs` for anything beyond point lookups (e.g. "iterate
+  every valid slot in a chunk") — not a redesign, just more surface area than exists today.
+- **String interner is per-`Column`, not shared** — a catalog wanting one global string
+  table across every `String`-typed column in a database would need to change `Column` to
+  take a `&mut StringInterner` (or equivalent shared handle) rather than owning one, which is
+  a real (if small) API change from what's built here, not a pure addition.
+- **Sparse `Vec<Option<Chunk>>` at the `Column` level, not a sparse map of columns
+  themselves** — a database with many labels x properties, most rarely populated, would
+  still allocate one empty `Column` struct (three small `Vec`s, all empty until first write)
+  per (label, property) pair the catalog declares; that's cheap, but the catalog should not
+  assume `Column`s are free to create in the millions without at least checking this
+  assumption holds at that scale — not measured here.
