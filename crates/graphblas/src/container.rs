@@ -952,6 +952,14 @@ impl<T: GraphBlasType> PublishedMatrix<T> {
             (*container).ncols = arena.ncols;
             (*container).nvals = arena.ai.n();
             (*container).format = arena.format;
+            // `GxB_Container_new` pre-allocates empty `p`/`h`/`b`/`i`/`x`
+            // component vectors; free the four we replace, or every call
+            // leaks them (§29 finding; `b` is left in place and freed by
+            // `GxB_Container_free`).
+            ffi::GrB_Vector_free(&mut (*container).p);
+            ffi::GrB_Vector_free(&mut (*container).h);
+            ffi::GrB_Vector_free(&mut (*container).i);
+            ffi::GrB_Vector_free(&mut (*container).x);
             (*container).p = vp;
             (*container).h = vh.unwrap_or(std::ptr::null_mut());
             (*container).i = vi;
@@ -1041,6 +1049,14 @@ impl<T: GraphBlasType> PublishedMatrix<T> {
             (*container).ncols = arena.ncols;
             (*container).nvals = arena.ai.n();
             (*container).format = arena.format;
+            // `GxB_Container_new` pre-allocates empty `p`/`h`/`b`/`i`/`x`
+            // component vectors; free the four we replace, or every call
+            // leaks them (§29 finding; `b` is left in place and freed by
+            // `GxB_Container_free`).
+            ffi::GrB_Vector_free(&mut (*container).p);
+            ffi::GrB_Vector_free(&mut (*container).h);
+            ffi::GrB_Vector_free(&mut (*container).i);
+            ffi::GrB_Vector_free(&mut (*container).x);
             (*container).p = vp;
             (*container).h = vh.unwrap_or(std::ptr::null_mut());
             (*container).i = vi;
