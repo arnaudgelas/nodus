@@ -614,12 +614,10 @@ impl<T: GraphBlasType> CsrArena<T> {
                 .all(|w| ai[w[0] as usize..w[1] as usize].windows(2).all(|c| c[0] < c[1])),
             "CsrArena::from_csr: column indices must be strictly increasing within a row"
         );
-        // SAFETY (type constants): built-in `GrB_Type` handles, valid after init (which
-        // `graphblas_malloc_fn` -> `ensure_initialized` guarantees before any is read).
-        let (u64_ty, t_ty) = {
-            let _ = graphblas_malloc_fn()?;
-            unsafe { (ffi::GrB_UINT64, T::grb_type()) }
-        };
+        let _ = graphblas_malloc_fn()?;
+        // SAFETY: built-in `GrB_Type` handles, valid after init -- which the
+        // `graphblas_malloc_fn` -> `ensure_init` call just above guarantees.
+        let (u64_ty, t_ty) = unsafe { (ffi::GrB_UINT64, T::grb_type()) };
         let ap = IndexArray::U64(RawArray::from_slice_in_graphblas_memory(u64_ty, ap)?);
         let ai = IndexArray::U64(RawArray::from_slice_in_graphblas_memory(u64_ty, ai)?);
         let ax = RawArray::from_slice_in_graphblas_memory(t_ty, ax)?;

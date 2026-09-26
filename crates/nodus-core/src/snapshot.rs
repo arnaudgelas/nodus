@@ -832,4 +832,447 @@ mod tests {
             );
         }
     }
+
+    // ---------------------------------------------------------------------------------
+    // D-15'/D-16' Stage 1 (`docs/V0-SCAFFOLD-STATUS.md` §24): oracle-differential, MVCC,
+    // level reuse, and the informational commit-latency measurement.
+    // ---------------------------------------------------------------------------------
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+    }
+
+    type Ref = std::collections::HashSet<(crate::id::VertexId, crate::id::VertexId)>;
+
+    /// Every accessor of the published relation must agree with the reference set exactly,
+    /// for every vertex pair and every vertex, in both directions.
+    fn assert_matches_reference(snap: &Snapshot, name: &str, ids: &[crate::id::VertexId], reference: &Ref, ctx_msg: &str) {
+        let verts = snap.vertex_allocator();
+        let rel = snap.structural(name).expect("relation must exist");
+        assert_eq!(rel.levels().len(), 1, "{ctx_msg}: Stage 1 keeps exactly one level after every commit");
+        for &s in ids {
+            let mut expected_out: Vec<_> = ids.iter().copied().filter(|&t| reference.contains(&(s, t))).collect();
+            let mut expected_in: Vec<_> = ids.iter().copied().filter(|&t| reference.contains(&(t, s))).collect();
+            expected_out.sort();
+            expected_in.sort();
+            for &t in ids {
+                assert_eq!(
+                    rel.has_edge(verts, s, t).unwrap(),
+                    reference.contains(&(s, t)),
+                    "{ctx_msg}: has_edge({s:?},{t:?})"
+                );
+            }
+            let mut out = rel.neighbours_out(verts, s).unwrap();
+            out.sort();
+            assert_eq!(out, expected_out, "{ctx_msg}: neighbours_out({s:?})");
+            let mut inn = rel.neighbours_in(verts, s).unwrap();
+            inn.sort();
+            assert_eq!(inn, expected_in, "{ctx_msg}: neighbours_in({s:?})");
+            assert_eq!(rel.degree_out(verts, s).unwrap(), expected_out.len() as u64, "{ctx_msg}: degree_out({s:?})");
+            assert_eq!(rel.degree_in(verts, s).unwrap(), expected_in.len() as u64, "{ctx_msg}: degree_in({s:?})");
+        }
+    }
+
+    /// **Mandatory per the design doc:** randomized add/remove-edge commits against the
+    /// level-based `Database` and an independent `HashSet` reference, every accessor checked
+    /// after every commit, 60 fixed seeds, deletions weighted as heavily as insertions (that
+    /// is where merge bugs live), plus in-commit reads (the closure's `has_edge`/`neighbours`
+    /// over base+write-set) and occasional vertex-delete cascades. A second, never-touched
+    /// relation rides along to exercise the untouched-level reuse path.
+    #[test]
+    fn oracle_level_commits_match_reference_hashset_across_60_seeds() {
+        const SEEDS: u64 = 60;
+        const VERTICES: usize = 12;
+        const COMMITS: usize = 14;
+        const OPS_PER_COMMIT: usize = 24;
+
+        for seed in 0..SEEDS {
+            let mut rng = Lcg(0x1E5E_1000_0000_0000u64 ^ seed);
+            let db = Database::new();
+            let ctx = Context::new();
+            let mut ids = Vec::new();
+            db.commit(|w| {
+                w.insert_structural("r", StructuralRelation::new(&ctx).unwrap())?;
+                w.insert_structural("untouched", StructuralRelation::new(&ctx).unwrap())?;
+                for _ in 0..VERTICES {
+                    ids.push(w.vertex_allocator_mut().allocate_id());
+                }
+                Ok(())
+            })
+            .unwrap();
+            let mut reference: Ref = Ref::new();
+
+            for commit_no in 0..COMMITS {
+                let mut reference_next = reference.clone();
+                // Empty commits happen too (checks the "nothing changed -> reuse" path).
+                let ops = if rng.below(8) == 0 { 0 } else { OPS_PER_COMMIT };
+                let mut vertex_cascade: Option<crate::id::VertexId> = None;
+                let stats = db
+                    .commit_with_stats(|w| {
+                        let verts = w.vertex_allocator().clone();
+                        let rel = w.structural_mut("r").unwrap();
+                        for _ in 0..ops {
+                            let s = ids[rng.below(VERTICES)];
+                            let t = ids[rng.below(VERTICES)];
+                            match rng.below(5) {
+                                0 | 1 => {
+                                    let inserted = rel.add_edge(&verts, s, t).unwrap();
+                                    assert_eq!(inserted, reference_next.insert((s, t)), "seed {seed}: add_edge return");
+                                }
+                                2 | 3 => {
+                                    let removed = rel.remove_edge(&verts, s, t).unwrap();
+                                    assert_eq!(removed, reference_next.remove(&(s, t)), "seed {seed}: remove_edge return");
+                                }
+                                _ => {
+                                    // In-commit reads over base + write-set.
+                                    assert_eq!(rel.has_edge(&verts, s, t).unwrap(), reference_next.contains(&(s, t)), "seed {seed}: in-commit has_edge");
+                                    let mut out = rel.neighbours_out(&verts, s).unwrap();
+                                    out.sort();
+                                    let mut exp: Vec<_> = ids.iter().copied().filter(|&x| reference_next.contains(&(s, x))).collect();
+                                    exp.sort();
+                                    assert_eq!(out, exp, "seed {seed}: in-commit neighbours_out");
+                                    let mut inn = rel.neighbours_in(&verts, t).unwrap();
+                                    inn.sort();
+                                    let mut exp: Vec<_> = ids.iter().copied().filter(|&x| reference_next.contains(&(x, t))).collect();
+                                    exp.sort();
+                                    assert_eq!(inn, exp, "seed {seed}: in-commit neighbours_in");
+                                }
+                            }
+                        }
+                        // Occasionally cascade-delete every edge touching one vertex (the
+                        // slot stays allocated; we only exercise the relation's cascade).
+                        if ops > 0 && rng.below(4) == 0 {
+                            let v = ids[rng.below(VERTICES)];
+                            let slot = verts.resolve(v).unwrap();
+                            rel.on_vertex_deleted(slot).unwrap();
+                            reference_next.retain(|&(a, b)| a != v && b != v);
+                            vertex_cascade = Some(v);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                reference = reference_next;
+                let snap = db.read();
+                let msg = format!("seed {seed}, commit {commit_no}, cascade {vertex_cascade:?}");
+                assert_matches_reference(&snap, "r", &ids, &reference, &msg);
+                assert_eq!(snap.epoch(), commit_no as u64 + 2, "{msg}: epoch");
+                // The untouched relation is always reused, never re-merged.
+                assert!(stats.relations_reused >= 1, "{msg}: untouched relation must be reused");
+                assert!(snap.structural("untouched").unwrap().levels()[0].adds_nnz() == 0);
+            }
+        }
+    }
+
+    /// Untouched relations share their `Arc<Level>` with the previous snapshot (pointer
+    /// equality) -- a commit that changes one relation costs the others nothing and copies
+    /// nothing; a touched relation gets a brand-new level while the old one stays intact for
+    /// whoever still holds it.
+    #[test]
+    fn untouched_relation_reuses_the_same_arc_level_touched_one_gets_a_new_level() {
+        let db = Database::new();
+        let ctx = Context::new();
+        let mut ab = None;
+        db.commit(|w| {
+            w.insert_structural("a", StructuralRelation::new(&ctx).unwrap())?;
+            w.insert_structural("b", StructuralRelation::new(&ctx).unwrap())?;
+            let x = w.vertex_allocator_mut().allocate_id();
+            let y = w.vertex_allocator_mut().allocate_id();
+            ab = Some((x, y));
+            Ok(())
+        })
+        .unwrap();
+        let (x, y) = ab.unwrap();
+        let before = db.read();
+        let stats = db
+            .commit_with_stats(|w| {
+                let verts = w.vertex_allocator().clone();
+                w.structural_mut("a").unwrap().add_edge(&verts, x, y).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let after = db.read();
+        assert_eq!(stats.relations_merged, 1);
+        assert_eq!(stats.relations_reused, 1);
+        assert!(Arc::ptr_eq(&before.structural("b").unwrap().levels()[0], &after.structural("b").unwrap().levels()[0]));
+        assert!(!Arc::ptr_eq(&before.structural("a").unwrap().levels()[0], &after.structural("a").unwrap().levels()[0]));
+        // The old level is intact and still readable while `before` is alive.
+        assert!(!before.structural("a").unwrap().has_edge(before.vertex_allocator(), x, y).unwrap());
+        assert!(after.structural("a").unwrap().has_edge(after.vertex_allocator(), x, y).unwrap());
+        assert_eq!(after.structural("a").unwrap().levels()[0].epoch(), 2);
+        assert_eq!(after.structural("b").unwrap().levels()[0].epoch(), 1);
+    }
+
+    /// **The MVCC property, under real concurrency:** several reader threads each pin one
+    /// `Arc<Snapshot>` and keep calling real GraphBLAS-backed accessors on it while the writer
+    /// performs many commits that add *and delete* edges. Every pinned snapshot must keep
+    /// reporting *exactly* the edge set it was taken at (checked against a captured reference,
+    /// not just self-consistency), for as long as the reader holds it -- and the freshest
+    /// snapshot must match the writer's log. Same shape as
+    /// `readers_share_one_arc_snapshot_concurrent_graphblas_accessors_are_correct` above.
+    #[test]
+    fn reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level() {
+        const ITERATIONS: usize = 20;
+        const COMMITS: usize = 25;
+        const READERS: usize = 4;
+        const VERTICES: usize = 10;
+        const ROUNDS_PER_READER: usize = 40;
+
+        for iter in 0..ITERATIONS {
+            let db = Arc::new(Database::new());
+            let ctx = Context::new();
+            let mut ids = Vec::new();
+            db.commit(|w| {
+                w.insert_structural("r", StructuralRelation::new(&ctx).unwrap())?;
+                for _ in 0..VERTICES {
+                    ids.push(w.vertex_allocator_mut().allocate_id());
+                }
+                Ok(())
+            })
+            .unwrap();
+            let ids = Arc::new(ids);
+            // Writer log: after each commit, the exact reference set that snapshot holds.
+            let log: Arc<Mutex<Vec<Ref>>> = Arc::new(Mutex::new(vec![Ref::new()]));
+            let saw_problem = Arc::new(AtomicBool::new(false));
+            let barrier = Arc::new(Barrier::new(READERS + 1));
+
+            // Seed a few edges so the pinned snapshots are non-trivial, and record them.
+            let mut rng = Lcg(0xA11C_E000 ^ iter as u64);
+            {
+                let mut reference = Ref::new();
+                db.commit(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    for _ in 0..12 {
+                        let s = ids[rng.below(VERTICES)];
+                        let t = ids[rng.below(VERTICES)];
+                        w.structural_mut("r").unwrap().add_edge(&verts, s, t).unwrap();
+                        reference.insert((s, t));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                log.lock().unwrap().push(reference);
+            }
+
+            let mut handles = Vec::new();
+            for reader_no in 0..READERS {
+                let db = Arc::clone(&db);
+                let ids = Arc::clone(&ids);
+                let log = Arc::clone(&log);
+                let saw_problem = Arc::clone(&saw_problem);
+                let barrier = Arc::clone(&barrier);
+                // Pin: a snapshot and the exact reference set it must keep reporting.
+                let pinned = db.read();
+                let pinned_ref = log.lock().unwrap().last().unwrap().clone();
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    for round in 0..ROUNDS_PER_READER {
+                        // (1) The pinned snapshot never changes, whatever the writer does.
+                        let verts = pinned.vertex_allocator();
+                        let rel = pinned.structural("r").unwrap();
+                        for &s in ids.iter() {
+                            let mut out = rel.neighbours_out(verts, s).unwrap();
+                            out.sort();
+                            let mut exp: Vec<_> = ids.iter().copied().filter(|&t| pinned_ref.contains(&(s, t))).collect();
+                            exp.sort();
+                            if out != exp || rel.degree_in(verts, s).unwrap() != ids.iter().filter(|&&t| pinned_ref.contains(&(t, s))).count() as u64 {
+                                saw_problem.store(true, Ordering::SeqCst);
+                            }
+                            let t = ids[(reader_no + round) % VERTICES];
+                            if rel.has_edge(verts, s, t).unwrap() != pinned_ref.contains(&(s, t)) {
+                                saw_problem.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        // (2) A fresh snapshot matches *some* logged state at or after the
+                        // log length captured before the read (commits are logged after
+                        // they land, so the fresh snapshot is at least that new).
+                        let known_len = log.lock().unwrap().len();
+                        let fresh = db.read();
+                        let fresh_epoch = fresh.epoch() as usize; // == number of commits == log index + 1
+                        let expected = {
+                            let l = log.lock().unwrap();
+                            // epoch e corresponds to log[e - 1]; the log may lag by at most
+                            // the commits that landed since `known_len` was read.
+                            if fresh_epoch < known_len || fresh_epoch > l.len() {
+                                None
+                            } else {
+                                Some(l[fresh_epoch - 1].clone())
+                            }
+                        };
+                        if let Some(expected) = expected {
+                            let verts = fresh.vertex_allocator();
+                            let rel = fresh.structural("r").unwrap();
+                            for &s in ids.iter() {
+                                let mut out = rel.neighbours_out(verts, s).unwrap();
+                                out.sort();
+                                let mut exp: Vec<_> = ids.iter().copied().filter(|&t| expected.contains(&(s, t))).collect();
+                                exp.sort();
+                                if out != exp {
+                                    saw_problem.store(true, Ordering::SeqCst);
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+
+            let writer_db = Arc::clone(&db);
+            let writer_ids = Arc::clone(&ids);
+            let writer_log = Arc::clone(&log);
+            let writer = thread::spawn(move || {
+                barrier.wait();
+                let mut rng = Lcg(0xB0B0_0000 ^ iter as u64);
+                let mut reference = writer_log.lock().unwrap().last().unwrap().clone();
+                for _ in 0..COMMITS {
+                    let mut next = reference.clone();
+                    writer_db
+                        .commit(|w| {
+                            let verts = w.vertex_allocator().clone();
+                            let rel = w.structural_mut("r").unwrap();
+                            for _ in 0..6 {
+                                let s = writer_ids[rng.below(VERTICES)];
+                                let t = writer_ids[rng.below(VERTICES)];
+                                if rng.below(2) == 0 {
+                                    rel.add_edge(&verts, s, t).unwrap();
+                                    next.insert((s, t));
+                                } else {
+                                    rel.remove_edge(&verts, s, t).unwrap();
+                                    next.remove(&(s, t));
+                                }
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    reference = next;
+                    // Logged only after the commit landed (see the reader's ordering note).
+                    writer_log.lock().unwrap().push(reference.clone());
+                }
+            });
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            writer.join().unwrap();
+            assert!(!saw_problem.load(Ordering::SeqCst), "iteration {iter}: a pinned or fresh snapshot misreported its edge set");
+
+            // Final state matches the writer's last logged reference exactly.
+            let final_snap = db.read();
+            let final_ref = log.lock().unwrap().last().unwrap().clone();
+            assert_matches_reference(&final_snap, "r", &ids, &final_ref, &format!("iteration {iter}: final"));
+        }
+    }
+
+    /// **Informational, not a hard assertion:** commit latency at 10^5 edges (10^6 with
+    /// `NODUS_TIMING_LARGE=1`) for a single-edge add and a single-edge delete, and the fraction
+    /// of it spent holding the database-wide exclusive guard (the only time readers'
+    /// GraphBLAS-backed accessors are blocked). Prints, and only asserts the structural facts:
+    /// one level after each commit, the merged level's `nnz` is right, the guarded time is
+    /// bounded far below the total. Run with `--nocapture` (and `--release`) for the numbers
+    /// quoted in `docs/V0-SCAFFOLD-STATUS.md` §24.
+    #[test]
+    fn timing_commit_latency_and_guarded_fraction_at_scale() {
+        let edges: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() { 1_000_000 } else { 100_000 };
+        let vertices: u64 = (edges / 10).max(1024);
+        let db = Database::new();
+        let ctx = Context::new();
+        let mut ids = Vec::with_capacity(vertices as usize);
+        let t_bulk = std::time::Instant::now();
+        let bulk_stats = db
+            .commit_with_stats(|w| {
+                w.insert_structural("big", StructuralRelation::new(&ctx).unwrap())?;
+                for _ in 0..vertices {
+                    ids.push(w.vertex_allocator_mut().allocate_id());
+                }
+                let verts = w.vertex_allocator().clone();
+                let rel = w.structural_mut("big").unwrap();
+                let mut rng = Lcg(0x7177_1000);
+                let mut n = 0u64;
+                while n < edges {
+                    let s = ids[rng.below(vertices as usize)];
+                    let t = ids[rng.below(vertices as usize)];
+                    if rel.add_edge(&verts, s, t).unwrap() {
+                        n += 1;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let bulk_total = t_bulk.elapsed();
+        let nnz = db.read().structural("big").unwrap().levels()[0].adds_nnz();
+        assert_eq!(nnz, edges);
+
+        // Single-edge add commit against the 10^5/10^6-edge relation.
+        let a = ids[0];
+        let b = ids[1];
+        let (add_total, add_stats) = {
+            let t = std::time::Instant::now();
+            let st = db
+                .commit_with_stats(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    // Pick a pair not yet present.
+                    let rel = w.structural_mut("big").unwrap();
+                    let mut k = 2;
+                    loop {
+                        if rel.add_edge(&verts, a, ids[k]).unwrap() {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            (t.elapsed(), st)
+        };
+        let after_add = db.read();
+        assert_eq!(after_add.structural("big").unwrap().levels().len(), 1);
+        assert_eq!(after_add.structural("big").unwrap().levels()[0].adds_nnz(), edges + 1);
+
+        // Single-edge delete commit.
+        let (del_total, del_stats) = {
+            let t = std::time::Instant::now();
+            let st = db
+                .commit_with_stats(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    let rel = w.structural_mut("big").unwrap();
+                    // Delete the edge we just added (known present) -- and `b` may or may not
+                    // be a neighbour; only the known one counts.
+                    let outs = rel.neighbours_out(&verts, a).unwrap();
+                    assert!(!outs.is_empty());
+                    assert!(rel.remove_edge(&verts, a, outs[0]).unwrap());
+                    let _ = b;
+                    Ok(())
+                })
+                .unwrap();
+            (t.elapsed(), st)
+        };
+        let after_del = db.read();
+        assert_eq!(after_del.structural("big").unwrap().levels()[0].adds_nnz(), edges);
+        // The reader that pinned `after_add` still sees its own level.
+        assert_eq!(after_add.structural("big").unwrap().levels()[0].adds_nnz(), edges + 1);
+
+        let pct = |g: std::time::Duration, t: std::time::Duration| 100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12);
+        println!("[timing] edges={edges} vertices={vertices} (profile: {})", if cfg!(debug_assertions) { "debug" } else { "release" });
+        println!(
+            "[timing] bulk-load commit: total={bulk_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
+            bulk_stats.unguarded, bulk_stats.guarded, pct(bulk_stats.guarded, bulk_total)
+        );
+        println!(
+            "[timing] single-edge ADD commit @ nnz={edges}: total={add_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
+            add_stats.unguarded, add_stats.guarded, pct(add_stats.guarded, add_total)
+        );
+        println!(
+            "[timing] single-edge DELETE commit @ nnz={}: total={del_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
+            edges + 1, del_stats.unguarded, del_stats.guarded, pct(del_stats.guarded, del_total)
+        );
+        // Structural sanity only: the guard is held for the O(1) load, so it must be a small
+        // fraction of a commit that merges 10^5+ entries. Generous bound, not a benchmark.
+        assert!(add_stats.guarded < add_total / 2, "guarded time should be a small fraction of the commit");
+        assert!(del_stats.guarded < del_total / 2, "guarded time should be a small fraction of the commit");
+    }
 }

@@ -662,7 +662,7 @@ mod tests {
                 let n = rng.next() % 20;
                 for _ in 0..n {
                     let p = (rng.next() % dim, rng.next() % dim);
-                    let is_add = rng.next() % 2 == 0;
+                    let is_add = rng.next().is_multiple_of(2);
                     writes.insert(p, is_add);
                 }
                 for (&p, &a) in &writes {

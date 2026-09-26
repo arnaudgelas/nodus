@@ -453,8 +453,8 @@ fn level_column_or_row(matrix: &PublishedMatrix<bool>, dim: u64, v_idx: u64, dir
 }
 
 impl StructuralRelation {
-    /// Publishes this owned relation's matrix (D-33''/T-019'': `wait` + unload-into-container
-    /// + read-only reload, O(nnz), under `guard`'s exclusive lock) and wraps it as the single
+    /// Publishes this owned relation's matrix (D-33''/T-019'': `wait`, unload-into-container,
+    /// read-only reload -- O(nnz), under `guard`'s exclusive lock) and wraps it as the single
     /// level of a [`PublishedStructuralRelation`] at `epoch`. This is the *owned-matrix*
     /// route into the level structure; a commit's normal route is
     /// [`WorkingStructuralRelation::publish`], which never has an owned matrix.
