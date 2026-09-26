@@ -1575,6 +1575,228 @@ mod tests {
         assert_eq!(after2.identified("a").unwrap().matrix_representative(after2.vertex_allocator(), x, y).unwrap(), Some(e2), "pinned level unchanged");
     }
 
+    /// **Structural sharing of the side tables (§27).** Bulk-load a relation over many
+    /// sources, then commit one edge on a single source `s0` (target `t0`). In the new
+    /// snapshot's tables every *other* source's list map must be the very same `Arc` as in the
+    /// previous snapshot's (`by_st`), and likewise every other target's in `by_ts`; every chunk
+    /// other than `s0`'s (resp. `t0`'s) must be the same `Arc` too. `s0`'s own list map and
+    /// chunk must be *different* `Arc`s (copied, not written through), and the previous
+    /// snapshot's `s0` list must be unchanged.
+    #[test]
+    fn identified_commit_touching_one_source_shares_every_other_sources_side_table_by_arc() {
+        let db = Database::new();
+        let ctx = Context::new();
+        const VERTICES: usize = 2_000;
+        const EDGES: usize = 20_000;
+        let mut ids = Vec::with_capacity(VERTICES);
+        db.commit(|w| {
+            w.insert_identified("r", IdentifiedRelation::new(&ctx).unwrap())?;
+            for _ in 0..VERTICES {
+                ids.push(w.vertex_allocator_mut().allocate_id());
+            }
+            let verts = w.vertex_allocator().clone();
+            let mut edges = w.edge_allocator().clone();
+            let rel = w.identified_mut("r").unwrap();
+            let mut rng = Lcg(0x27A0_0001);
+            for _ in 0..EDGES {
+                let s = ids[rng.below(VERTICES)];
+                let t = ids[rng.below(VERTICES)];
+                rel.add_edge(&verts, &mut edges, s, t).unwrap();
+            }
+            *w.edge_allocator_mut() = edges;
+            Ok(())
+        })
+        .unwrap();
+        let before = db.read();
+        let (s0, t0) = (ids[7], ids[1_500]);
+        let s0_idx = before.vertex_allocator().resolve(s0).unwrap().index();
+        let t0_idx = before.vertex_allocator().resolve(t0).unwrap().index();
+        let before_s0_list = before.identified("r").unwrap().edges_between(before.vertex_allocator(), s0, t0).unwrap();
+        let before_s0_out = before.identified("r").unwrap().neighbours_out(before.vertex_allocator(), s0).unwrap();
+
+        let mut added = None;
+        db.commit(|w| {
+            let verts = w.vertex_allocator().clone();
+            let mut edges = w.edge_allocator().clone();
+            added = Some(w.identified_mut("r").unwrap().add_edge(&verts, &mut edges, s0, t0).unwrap());
+            *w.edge_allocator_mut() = edges;
+            Ok(())
+        })
+        .unwrap();
+        let after = db.read();
+        let (tb, ta) = (before.identified("r").unwrap().tables(), after.identified("r").unwrap().tables());
+        assert!(!Arc::ptr_eq(tb, ta), "touched relation publishes new tables");
+
+        // by_st: every source but s0 shares its list map; every chunk but s0's is shared.
+        let mut shared_sources = 0usize;
+        let mut shared_chunks = std::collections::BTreeSet::new();
+        for s in tb.by_st.outer_keys() {
+            let (b, a) = (tb.by_st.lists_arc(s).unwrap(), ta.by_st.lists_arc(s).unwrap());
+            if s == s0_idx {
+                assert!(!Arc::ptr_eq(b, a), "touched source's list map is a fresh copy");
+                assert!(!Arc::ptr_eq(tb.by_st.chunk_arc(s).unwrap(), ta.by_st.chunk_arc(s).unwrap()), "touched source's chunk is a fresh copy");
+            } else {
+                assert!(Arc::ptr_eq(b, a), "untouched source {s} must share its list map");
+                shared_sources += 1;
+                if s >> 8 != s0_idx >> 8 {
+                    assert!(Arc::ptr_eq(tb.by_st.chunk_arc(s).unwrap(), ta.by_st.chunk_arc(s).unwrap()), "untouched chunk must be shared");
+                    shared_chunks.insert(s >> 8);
+                }
+            }
+        }
+        assert!(shared_sources >= VERTICES - 1 - 50, "nearly every source is untouched: {shared_sources}");
+        assert!(shared_chunks.len() >= 6, "several untouched chunks: {}", shared_chunks.len());
+
+        // by_ts: the same for targets around t0.
+        for t in tb.by_ts.outer_keys() {
+            let (b, a) = (tb.by_ts.lists_arc(t).unwrap(), ta.by_ts.lists_arc(t).unwrap());
+            if t == t0_idx {
+                assert!(!Arc::ptr_eq(b, a));
+            } else {
+                assert!(Arc::ptr_eq(b, a), "untouched target {t} must share its list map");
+                if t >> 8 != t0_idx >> 8 {
+                    assert!(Arc::ptr_eq(tb.by_ts.chunk_arc(t).unwrap(), ta.by_ts.chunk_arc(t).unwrap()));
+                }
+            }
+        }
+
+        // Semantics: the pinned snapshot is unchanged; the new one has the edge appended as
+        // the pair's representative.
+        let added = added.unwrap();
+        assert_eq!(before.identified("r").unwrap().edges_between(before.vertex_allocator(), s0, t0).unwrap(), before_s0_list);
+        assert_eq!(before.identified("r").unwrap().neighbours_out(before.vertex_allocator(), s0).unwrap(), before_s0_out);
+        let mut expected = before_s0_list.clone();
+        expected.push(added);
+        assert_eq!(after.identified("r").unwrap().edges_between(after.vertex_allocator(), s0, t0).unwrap(), expected);
+        assert_eq!(after.identified("r").unwrap().representative(after.vertex_allocator(), s0, t0).unwrap(), Some(added));
+        assert_eq!(after.identified("r").unwrap().matrix_representative(after.vertex_allocator(), s0, t0).unwrap(), Some(added));
+        assert_eq!(before.identified("r").unwrap().edges().count(), EDGES);
+        assert_eq!(after.identified("r").unwrap().edges().count(), EDGES + 1);
+    }
+
+    /// **Copy-on-write, not in-place (§27).** A reader pins a snapshot; the writer then commits
+    /// several edits on the *same* source `s` (a parallel add, a removal of a base edge, a
+    /// removal of the representative, and a new target), under `EveryCommit` and both
+    /// `SizeTiered` policies. The reader's `neighbours_out(s)`, `degree_out(s)`,
+    /// `edges_between(s, *)`, `neighbours_in(t)`, `degree_in(t)` and `representative(s, t)`
+    /// must be identical before and after every commit -- if `Arc::make_mut` ever wrote
+    /// through to a shared node, the pinned reader would see the writer's edits.
+    fn identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_under(policy: CompactionPolicy) {
+        let db = Database::with_policy(policy);
+        let ctx = Context::new();
+        let mut v = Vec::new();
+        let mut base_edges = Vec::new();
+        db.commit(|w| {
+            w.insert_identified("r", IdentifiedRelation::new(&ctx).unwrap())?;
+            for _ in 0..6 {
+                v.push(w.vertex_allocator_mut().allocate_id());
+            }
+            let verts = w.vertex_allocator().clone();
+            let mut edges = w.edge_allocator().clone();
+            let rel = w.identified_mut("r").unwrap();
+            // s = v[0]: two parallel edges to v[1], one to v[2], one to v[3]; and v[4] -> v[1].
+            for (s, t) in [(0, 1), (0, 1), (0, 2), (0, 3), (4, 1)] {
+                base_edges.push(rel.add_edge(&verts, &mut edges, v[s], v[t]).unwrap());
+            }
+            *w.edge_allocator_mut() = edges;
+            Ok(())
+        })
+        .unwrap();
+        let pinned = db.read();
+        let s = v[0];
+        let view = |snap: &Snapshot| {
+            let r = snap.identified("r").unwrap();
+            let va = snap.vertex_allocator();
+            (
+                r.neighbours_out(va, s).unwrap(),
+                r.degree_out(va, s).unwrap(),
+                (1..6).map(|i| r.edges_between(va, s, v[i]).unwrap()).collect::<Vec<_>>(),
+                r.neighbours_in(va, v[1]).unwrap(),
+                r.degree_in(va, v[1]).unwrap(),
+                r.representative(va, s, v[1]).unwrap(),
+                r.matrix_representative(va, s, v[1]).unwrap(),
+                r.edges().collect::<std::collections::BTreeSet<_>>(),
+            )
+        };
+        let original = view(&pinned);
+        assert_eq!(original.0, vec![v[1], v[2], v[3]]);
+        assert_eq!(original.1, 4);
+        assert_eq!(original.2[0], vec![base_edges[0], base_edges[1]]);
+        assert_eq!(original.5, Some(base_edges[1]));
+
+        let mut new_ids = Vec::new();
+        // 1. parallel add on (s, v[1]) -- representative changes.
+        db.commit(|w| {
+            let verts = w.vertex_allocator().clone();
+            let mut edges = w.edge_allocator().clone();
+            new_ids.push(w.identified_mut("r").unwrap().add_edge(&verts, &mut edges, s, v[1]).unwrap());
+            *w.edge_allocator_mut() = edges;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(view(&pinned), original, "after parallel add");
+        // 2. remove a non-representative base edge of (s, v[1]).
+        db.commit(|w| {
+            let verts = w.vertex_allocator().clone();
+            assert!(w.identified_mut("r").unwrap().remove_edge(&verts, s, v[1], base_edges[0]).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(view(&pinned), original, "after non-representative removal");
+        // 3. remove the last edge of (s, v[2]) -- the pair disappears; and add (s, v[5]).
+        db.commit(|w| {
+            let verts = w.vertex_allocator().clone();
+            let mut edges = w.edge_allocator().clone();
+            let rel = w.identified_mut("r").unwrap();
+            assert!(rel.remove_edge(&verts, s, v[2], base_edges[2]).unwrap());
+            new_ids.push(rel.add_edge(&verts, &mut edges, s, v[5]).unwrap());
+            *w.edge_allocator_mut() = edges;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(view(&pinned), original, "after pair removal + new target");
+        // 4. remove the representative of (s, v[1]) and v[4] -> v[1] (touches by_ts[v[1]] twice).
+        db.commit(|w| {
+            let verts = w.vertex_allocator().clone();
+            let rel = w.identified_mut("r").unwrap();
+            assert!(rel.remove_edge(&verts, s, v[1], new_ids[0]).unwrap());
+            assert!(rel.remove_edge(&verts, v[4], v[1], base_edges[4]).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(view(&pinned), original, "after representative removal");
+
+        // The freshest snapshot reflects every edit.
+        let latest = db.read();
+        let fresh = view(&latest);
+        assert_eq!(fresh.0, vec![v[1], v[3], v[5]]);
+        assert_eq!(fresh.1, 3);
+        assert_eq!(fresh.2[0], vec![base_edges[1]], "(s, v1): base[0] removed, new_ids[0] removed, base[1] remains");
+        assert_eq!(fresh.2[1], Vec::<crate::id::EdgeId>::new());
+        assert_eq!(fresh.2[4], vec![new_ids[1]]);
+        assert_eq!(fresh.3, vec![s]);
+        assert_eq!(fresh.4, 1);
+        assert_eq!(fresh.5, Some(base_edges[1]));
+        assert_eq!(fresh.6, Some(base_edges[1]));
+        assert_eq!(fresh.7.len(), 3);
+        // And the pinned tables were never the same object as any later snapshot's.
+        assert!(!Arc::ptr_eq(pinned.identified("r").unwrap().tables(), latest.identified("r").unwrap().tables()));
+        drop(pinned);
+        assert_eq!(view(&latest), fresh, "dropping the pinned reader changes nothing");
+    }
+
+    #[test]
+    fn identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source() {
+        identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_under(CompactionPolicy::EveryCommit);
+    }
+
+    #[test]
+    fn identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_size_tiered() {
+        for policy in TIERED_POLICIES {
+            identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_under(policy);
+        }
+    }
+
     /// **The MVCC property for identified relations, under real concurrency:** several reader
     /// threads each pin one `Arc<Snapshot>` and keep calling `edges_between`/`neighbours_out`
     /// (side tables) and `matrix_representative` (a real GraphBLAS `extractElement` on the
@@ -2992,14 +3214,19 @@ mod tests {
         assert!(full_stats.guarded < full_total / 2);
     }
 
-    /// The same measurement for an identified relation: a single-edge add under tiering pays
-    /// the O(changes) level path but still the O(edges) side-table clone-and-apply (§25's
-    /// known Stage 2 cost item, unchanged by this task).
+    /// The same measurement for an identified relation, and the §27 side-table measurement:
+    /// under tiering a single-edge add and a single-edge remove pay the O(changes) level path
+    /// plus the side-table derivation, which §25/§26 measured at O(edges) (6.6 ms of 6.7 ms at
+    /// 10^5; ~108 ms at 10^6) and §27 made copy-on-write. Reports, per commit, the total, the
+    /// unguarded part (level build + side tables), the guarded part, and -- measured directly
+    /// on the published tables through the same `SideTables::with_changes` the commit runs --
+    /// the side-table part alone. N is 10^5 (10^6 with `NODUS_TIMING_LARGE=1`).
     #[test]
-    fn timing_size_tiered_identified_commit_is_dominated_by_side_tables() {
+    fn timing_size_tiered_identified_commit_side_tables_are_copy_on_write() {
         let n: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() { 1_000_000 } else { 100_000 };
         let vertices: u64 = (n / 10).max(1024);
         let pct = |g: std::time::Duration, t: std::time::Duration| 100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12);
+        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
         let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 });
         let ctx = Context::new();
         let mut ids = Vec::with_capacity(vertices as usize);
@@ -3022,27 +3249,79 @@ mod tests {
         })
         .unwrap();
         // Pin the previous snapshot so the measurement is the commit itself, not the freeing
-        // of the previous `SideTables` (10^6 entries) once unreferenced -- that deallocation
-        // is real cost of the clone-and-apply design but not commit latency as such.
-        let _pinned_previous = db.read();
+        // of whatever the previous tables no longer share once unreferenced.
+        let pinned_previous = db.read();
+        let (a, b) = (ids[0], ids[1]);
+        let a_idx = pinned_previous.vertex_allocator().resolve(a).unwrap().index();
+        let b_idx = pinned_previous.vertex_allocator().resolve(b).unwrap().index();
+
+        // Side-table part alone, on the published tables, exactly as `publish` derives them.
+        let tables_before = Arc::clone(pinned_previous.identified("big").unwrap().tables());
+        let probe_edge = crate::id::EdgeId::from_raw(u64::MAX - 1);
+        let mut adds = std::collections::BTreeMap::new();
+        adds.insert((a_idx, b_idx), vec![probe_edge]);
+        let t_tab = std::time::Instant::now();
+        let derived_cold = tables_before.with_changes(&std::collections::BTreeMap::new(), &adds);
+        let tables_add_cold = t_tab.elapsed();
+        drop(derived_cold);
+        let t_tab = std::time::Instant::now();
+        let derived = tables_before.with_changes(&std::collections::BTreeMap::new(), &adds);
+        let tables_add = t_tab.elapsed();
+        let mut removes = std::collections::BTreeMap::new();
+        removes.insert((a_idx, b_idx), vec![probe_edge]);
+        let t_tab = std::time::Instant::now();
+        let derived_back = derived.with_changes(&removes, &std::collections::BTreeMap::new());
+        let tables_remove = t_tab.elapsed();
+        assert_eq!(derived_back.by_st.get(a_idx).map(|l| l.len()), tables_before.by_st.get(a_idx).map(|l| l.len()));
+        drop((derived, derived_back));
+
         let t = std::time::Instant::now();
-        let st = db
+        let mut added = None;
+        let add_stats = db
             .commit_with_stats(|w| {
                 let verts = w.vertex_allocator().clone();
                 let mut edges = w.edge_allocator().clone();
-                w.identified_mut("big").unwrap().add_edge(&verts, &mut edges, ids[0], ids[1]).unwrap();
+                added = Some(w.identified_mut("big").unwrap().add_edge(&verts, &mut edges, a, b).unwrap());
                 *w.edge_allocator_mut() = edges;
                 Ok(())
             })
             .unwrap();
-        let total = t.elapsed();
-        let snap = db.read();
-        assert_eq!(snap.identified("big").unwrap().levels().len(), 2);
-        assert_eq!(st.compactions, 0);
+        let add_total = t.elapsed();
+        let added = added.unwrap();
+        let after_add = db.read();
+        assert_eq!(after_add.identified("big").unwrap().levels().len(), 2);
+        assert_eq!(add_stats.compactions, 0);
+        assert_eq!(after_add.identified("big").unwrap().matrix_representative(after_add.vertex_allocator(), a, b).unwrap(), Some(added));
+
+        let t = std::time::Instant::now();
+        let del_stats = db
+            .commit_with_stats(|w| {
+                let verts = w.vertex_allocator().clone();
+                assert!(w.identified_mut("big").unwrap().remove_edge(&verts, a, b, added).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        let del_total = t.elapsed();
+        let after_del = db.read();
+        assert_eq!(after_del.identified("big").unwrap().levels().len(), 3);
+        assert_eq!(del_stats.compactions, 0);
+        assert_eq!(after_del.identified("big").unwrap().edges().count() as u64, n);
+        assert_eq!(after_add.identified("big").unwrap().edges().count() as u64, n + 1, "pinned snapshot unchanged");
+        assert_eq!(pinned_previous.identified("big").unwrap().edges().count() as u64, n, "pinned snapshot unchanged");
+
+        println!("[timing/tiered/identified] edges={n} vertices={vertices} (profile: {profile})");
         println!(
-            "[timing/tiered/identified] edges={n} single-edge ADD commit (no merge; 2 levels after): total={total:?} level-build+copy+side-tables(unguarded)={:?} guarded={:?} ({:.3}% of total) (profile: {})",
-            st.unguarded, st.guarded, pct(st.guarded, total), if cfg!(debug_assertions) { "debug" } else { "release" }
+            "[timing/tiered/identified] side tables alone (with_changes on the published tables): ADD one edge={tables_add:?} (first call, cold: {tables_add_cold:?}) REMOVE one edge={tables_remove:?}"
         );
-        assert!(st.guarded < total / 2);
+        println!(
+            "[timing/tiered/identified] single-edge ADD commit (no merge; 2 levels after): total={add_total:?} level-build+copy+side-tables(unguarded)={:?} guarded={:?} ({:.3}% of total)",
+            add_stats.unguarded, add_stats.guarded, pct(add_stats.guarded, add_total)
+        );
+        println!(
+            "[timing/tiered/identified] single-edge REMOVE commit (no merge; 3 levels after): total={del_total:?} level-build+copy+side-tables(unguarded)={:?} guarded={:?} ({:.3}% of total)",
+            del_stats.unguarded, del_stats.guarded, pct(del_stats.guarded, del_total)
+        );
+        assert!(add_stats.guarded < add_total / 2);
+        assert!(del_stats.guarded < del_total / 2);
     }
 }

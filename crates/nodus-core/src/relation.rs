@@ -751,107 +751,259 @@ impl GraphBlasType for EdgeIdRaw {
 /// nothing is ever synchronized *into* them by matrix arithmetic. The matrix cell for a pair
 /// is a derived *representative* (the last entry of `by_st[s][t]`); multiplicity is this
 /// table's list length (D-06 as corrected in `docs/V0-SCAFFOLD-STATUS.md` §13).
+///
+/// **Persistent (copy-on-write) since §27.** Each direction is a [`Table`]: a three-level
+/// map whose two inner levels sit behind `Arc`s. Cloning a `SideTables` copies only the
+/// outer chunk maps (O(#chunks) `Arc` clones, no edge data); the first mutation of a source
+/// in the clone copies *that source's* chunk (`Arc::make_mut`) and *that source's* list map,
+/// and nothing else. So the published tables of two consecutive snapshots share every
+/// untouched source's data by pointer, and a touching commit costs O(#chunks + touched
+/// sources' chunks + changes) instead of O(edges). Published tables are never mutated: a
+/// commit clones the base `SideTables` (which pins every shared node at refcount >= 2) and
+/// mutates only the clone, so `Arc::make_mut` can never write through to a node another
+/// snapshot still reads (see [`SideTables::with_changes`]).
 #[derive(Debug, Clone, Default)]
-struct SideTables {
-    by_st: HashMap<u64, HashMap<u64, Vec<EdgeId>>>,
-    by_ts: HashMap<u64, HashMap<u64, Vec<EdgeId>>>,
+pub(crate) struct SideTables {
+    pub(crate) by_st: Table,
+    pub(crate) by_ts: Table,
+}
+
+/// `outer >> CHUNK_BITS` selects the chunk a source (or target) slot lives in; 256 slots per
+/// chunk keeps the outer map at ~4 k entries for 10^6 vertices and a chunk copy at ~256
+/// `Arc` clones.
+const CHUNK_BITS: u32 = 8;
+
+/// `inner_key -> [EdgeId]` (insertion order) for one outer key. Ordered so that per-source
+/// enumerations (`neighbours_*`, `edges`) are deterministic.
+pub(crate) type Lists = BTreeMap<u64, Vec<EdgeId>>;
+/// The sources (or targets) of one chunk, each with its own `Arc`-shared list map.
+pub(crate) type Chunk = HashMap<u64, Arc<Lists>>;
+
+/// One direction of the side tables as a persistent map `outer -> inner -> [EdgeId]`:
+/// `chunks[outer >> CHUNK_BITS][outer][inner]`. `Clone` is O(#chunks); mutation goes through
+/// `Arc::make_mut` at both `Arc` levels, so it copies exactly the chunk and the list map of
+/// the outer key being written, and only when they are shared with another owner.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Table {
+    chunks: HashMap<u64, Arc<Chunk>>,
+}
+
+impl Table {
+    fn chunk_key(outer: u64) -> u64 {
+        outer >> CHUNK_BITS
+    }
+
+    /// The list map of `outer` (read in place; no copy).
+    pub(crate) fn get(&self, outer: u64) -> Option<&Lists> {
+        self.chunks.get(&Self::chunk_key(outer))?.get(&outer).map(|lists| &**lists)
+    }
+
+    /// The `Arc` behind `outer`'s list map, for structural-sharing assertions in tests.
+    #[cfg(test)]
+    pub(crate) fn lists_arc(&self, outer: u64) -> Option<&Arc<Lists>> {
+        self.chunks.get(&Self::chunk_key(outer))?.get(&outer)
+    }
+
+    /// The `Arc` behind the chunk holding `outer`, for structural-sharing assertions in tests.
+    #[cfg(test)]
+    pub(crate) fn chunk_arc(&self, outer: u64) -> Option<&Arc<Chunk>> {
+        self.chunks.get(&Self::chunk_key(outer))
+    }
+
+    /// Every outer key present, in unspecified order.
+    #[cfg(test)]
+    pub(crate) fn outer_keys(&self) -> Vec<u64> {
+        self.chunks.values().flat_map(|chunk| chunk.keys().copied()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// The edges `outer -> inner`, in insertion order (empty slice if none).
+    fn list(&self, outer: u64, inner: u64) -> &[EdgeId] {
+        self.get(outer).and_then(|lists| lists.get(&inner)).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Copy-on-write access to `outer`'s list map, creating it if absent.
+    fn lists_mut(&mut self, outer: u64) -> &mut Lists {
+        let chunk = Arc::make_mut(self.chunks.entry(Self::chunk_key(outer)).or_default());
+        Arc::make_mut(chunk.entry(outer).or_default())
+    }
+
+    fn push(&mut self, outer: u64, inner: u64, edge: EdgeId) {
+        self.lists_mut(outer).entry(inner).or_default().push(edge);
+    }
+
+    /// Remove one edge from `outer -> inner`; `true` if it was present. Copies nothing when
+    /// the edge is absent (checked on the shared data first).
+    fn remove(&mut self, outer: u64, inner: u64, edge: EdgeId) -> bool {
+        let Some(pos) = self.list(outer, inner).iter().position(|&e| e == edge) else {
+            return false;
+        };
+        let chunk_key = Self::chunk_key(outer);
+        let chunk = Arc::make_mut(self.chunks.get_mut(&chunk_key).expect("chunk present: list was found"));
+        let lists = Arc::make_mut(chunk.get_mut(&outer).expect("lists present: list was found"));
+        let list = lists.get_mut(&inner).expect("list present: it was found");
+        list.remove(pos);
+        if list.is_empty() {
+            lists.remove(&inner);
+        }
+        if lists.is_empty() {
+            chunk.remove(&outer);
+        }
+        if chunk.is_empty() {
+            self.chunks.remove(&chunk_key);
+        }
+        true
+    }
+
+    /// Drop every list of `outer` (no-op if absent).
+    fn remove_outer(&mut self, outer: u64) {
+        let chunk_key = Self::chunk_key(outer);
+        let Some(chunk_arc) = self.chunks.get_mut(&chunk_key) else {
+            return;
+        };
+        if !chunk_arc.contains_key(&outer) {
+            return;
+        }
+        let chunk = Arc::make_mut(chunk_arc);
+        chunk.remove(&outer);
+        if chunk.is_empty() {
+            self.chunks.remove(&chunk_key);
+        }
+    }
+
+    /// Drop the whole list `outer -> inner` (no-op if absent).
+    fn remove_inner(&mut self, outer: u64, inner: u64) {
+        if self.get(outer).is_none_or(|lists| !lists.contains_key(&inner)) {
+            return;
+        }
+        let chunk_key = Self::chunk_key(outer);
+        let chunk = Arc::make_mut(self.chunks.get_mut(&chunk_key).expect("chunk present"));
+        let lists = Arc::make_mut(chunk.get_mut(&outer).expect("lists present"));
+        lists.remove(&inner);
+        if lists.is_empty() {
+            chunk.remove(&outer);
+        }
+        if chunk.is_empty() {
+            self.chunks.remove(&chunk_key);
+        }
+    }
+
+    /// Every `(outer, inner, EdgeId)` triple. Per-`outer` order is by `inner` then insertion;
+    /// order across outers is unspecified.
+    fn iter(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
+        self.chunks.values().flat_map(|chunk| {
+            chunk.iter().flat_map(|(&outer, lists)| {
+                lists
+                    .iter()
+                    .flat_map(move |(&inner, list)| list.iter().map(move |&e| (outer, inner, e)))
+            })
+        })
+    }
 }
 
 impl SideTables {
     fn insert(&mut self, s: u64, t: u64, edge: EdgeId) {
-        self.by_st.entry(s).or_default().entry(t).or_default().push(edge);
-        self.by_ts.entry(t).or_default().entry(s).or_default().push(edge);
+        self.by_st.push(s, t, edge);
+        self.by_ts.push(t, s, edge);
     }
 
     /// Remove one edge from both directions; `true` if it was present.
     fn remove(&mut self, s: u64, t: u64, edge: EdgeId) -> bool {
-        if !Self::remove_from(&mut self.by_st, s, t, edge) {
+        if !self.by_st.remove(s, t, edge) {
             return false;
         }
-        let removed_from_ts = Self::remove_from(&mut self.by_ts, t, s, edge);
+        let removed_from_ts = self.by_ts.remove(t, s, edge);
         debug_assert!(removed_from_ts, "by_st/by_ts fell out of sync");
-        true
-    }
-
-    fn remove_from(table: &mut HashMap<u64, HashMap<u64, Vec<EdgeId>>>, outer: u64, inner_key: u64, edge: EdgeId) -> bool {
-        let Some(inner) = table.get_mut(&outer) else {
-            return false;
-        };
-        let Some(list) = inner.get_mut(&inner_key) else {
-            return false;
-        };
-        let Some(pos) = list.iter().position(|&e| e == edge) else {
-            return false;
-        };
-        list.remove(pos);
-        if list.is_empty() {
-            inner.remove(&inner_key);
-        }
-        if inner.is_empty() {
-            table.remove(&outer);
-        }
         true
     }
 
     /// The edges `s -> t`, in insertion order (empty slice if none).
     fn list(&self, s: u64, t: u64) -> &[EdgeId] {
-        self.by_st.get(&s).and_then(|inner| inner.get(&t)).map(Vec::as_slice).unwrap_or(&[])
+        self.by_st.list(s, t)
     }
 
     fn representative(&self, s: u64, t: u64) -> Option<EdgeId> {
         self.list(s, t).last().copied()
     }
 
-    /// Drop every edge touching slot `idx`, in both directions.
+    /// Drop every edge touching slot `idx`, in both directions. O(degree of `idx`): the
+    /// opposite table names exactly the outer keys that hold an edge to/from `idx`.
     fn remove_vertex(&mut self, idx: u64) {
-        self.by_st.remove(&idx);
-        for inner in self.by_st.values_mut() {
-            inner.remove(&idx);
+        let targets: Vec<u64> = self.by_st.get(idx).map(|lists| lists.keys().copied().collect()).unwrap_or_default();
+        for t in targets {
+            self.by_ts.remove_inner(t, idx);
         }
-        self.by_st.retain(|_, inner| !inner.is_empty());
+        self.by_st.remove_outer(idx);
 
-        self.by_ts.remove(&idx);
-        for inner in self.by_ts.values_mut() {
-            inner.remove(&idx);
+        let sources: Vec<u64> = self.by_ts.get(idx).map(|lists| lists.keys().copied().collect()).unwrap_or_default();
+        for s in sources {
+            self.by_st.remove_inner(s, idx);
         }
-        self.by_ts.retain(|_, inner| !inner.is_empty());
+        self.by_ts.remove_outer(idx);
+    }
+
+    /// A **new** `SideTables` equal to `self` with `removes` applied then `adds` (newest wins
+    /// per edge id; per-pair order matches [`WorkingIdentifiedRelation::current_list`]).
+    /// `self` is read only: the clone pins every shared chunk and list map at refcount >= 2
+    /// for the duration, so every `Arc::make_mut` below copies rather than writes through --
+    /// the published tables a pinned reader holds are byte-for-byte unchanged afterwards.
+    /// Cost: O(#chunks) for the outer clones + one chunk copy and one list-map copy per
+    /// distinct touched source (in `by_st`) and target (in `by_ts`) + the changes themselves.
+    pub(crate) fn with_changes(
+        &self,
+        removes: &BTreeMap<(u64, u64), Vec<EdgeId>>,
+        adds: &BTreeMap<(u64, u64), Vec<EdgeId>>,
+    ) -> SideTables {
+        let mut tables = self.clone();
+        for (&(s, t), list) in removes {
+            for &e in list {
+                let removed = tables.remove(s, t, e);
+                debug_assert!(removed, "removed edge was not in the base tables");
+            }
+        }
+        for (&(s, t), list) in adds {
+            for &e in list {
+                tables.insert(s, t, e);
+            }
+        }
+        tables
     }
 
     fn neighbours_out(&self, verts: &VertexSlotAllocator, v_idx: u64) -> Vec<VertexId> {
         self.by_st
-            .get(&v_idx)
-            .map(|inner| inner.keys().map(|&t| verts.id(Slot::from_index(t))).collect())
+            .get(v_idx)
+            .map(|lists| lists.keys().map(|&t| verts.id(Slot::from_index(t))).collect())
             .unwrap_or_default()
     }
 
     fn neighbours_in(&self, verts: &VertexSlotAllocator, v_idx: u64) -> Vec<VertexId> {
         self.by_ts
-            .get(&v_idx)
-            .map(|inner| inner.keys().map(|&s| verts.id(Slot::from_index(s))).collect())
+            .get(v_idx)
+            .map(|lists| lists.keys().map(|&s| verts.id(Slot::from_index(s))).collect())
             .unwrap_or_default()
     }
 
     fn degree_out(&self, v_idx: u64) -> u64 {
         self.by_st
-            .get(&v_idx)
-            .map(|inner| inner.values().map(|l| l.len() as u64).sum())
+            .get(v_idx)
+            .map(|lists| lists.values().map(|l| l.len() as u64).sum())
             .unwrap_or(0)
     }
 
     fn degree_in(&self, v_idx: u64) -> u64 {
         self.by_ts
-            .get(&v_idx)
-            .map(|inner| inner.values().map(|l| l.len() as u64).sum())
+            .get(v_idx)
+            .map(|lists| lists.values().map(|l| l.len() as u64).sum())
             .unwrap_or(0)
     }
 
     /// Every `(s_idx, t_idx, EdgeId)` triple, flattened out of `by_st`.
     fn edges(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
-        self.by_st.iter().flat_map(|(&s, inner)| {
-            inner
-                .iter()
-                .flat_map(move |(&t, list)| list.iter().map(move |&e| (s, t, e)))
-        })
+        self.by_st.iter()
     }
 }
 
@@ -880,8 +1032,8 @@ impl IdentifiedRelation {
         })
     }
 
-    /// A deep, independent copy of this relation (real `GrB_Matrix_dup` for `matrix`, a
-    /// genuine `HashMap`/`Vec` clone for the side tables) -- see
+    /// An independent copy of this relation (real `GrB_Matrix_dup` for `matrix`; the side
+    /// tables are persistent, so their clone is O(#chunks) and copies on first write) -- see
     /// [`StructuralRelation::try_clone`]'s doc comment for why this exists (D-14's
     /// `snapshot.rs`).
     pub fn try_clone(&self, ctx: &Context) -> Result<Self> {
@@ -1072,10 +1224,10 @@ impl IdentifiedRelation {
 ///   same `Arc<SideTables>` (O(1), like its `Arc<Level>`); a touched relation's commit builds
 ///   a *new* `SideTables` in Rust from the base tables and the transaction's per-edge ops
 ///   (newest wins per edge id: this commit's removals delete entries, its adds append) and
-///   publishes that -- the old tables drop when their last `Arc` does. At Stage 1 that build
-///   is a clone-and-apply (O(edges + changes), the same order as the level merge it runs
-///   beside); a Stage 2 with several levels would carry per-level side-table deltas and merge
-///   them by the same newest-wins rule.
+///   publishes that -- the old tables drop when their last `Arc` does. That build is
+///   copy-on-write ([`SideTables::with_changes`], §27): the new tables share every untouched
+///   source's and target's data with the old ones by `Arc`, so it costs O(#chunks + touched
+///   sources/targets + changes), not O(edges); a pinned reader's tables are never written.
 ///
 /// Every read method (`edges_between`/`has_edge`/`neighbours_*`/`degree_*`) is answered by
 /// the side tables -- plain `HashMap`/`Vec` data, no GraphBLAS call -- exactly as
@@ -1189,6 +1341,12 @@ impl PublishedIdentifiedRelation {
         self.tables.edges()
     }
 
+    /// The published side tables (for structural-sharing and MVCC assertions in tests).
+    #[cfg(test)]
+    pub(crate) fn tables(&self) -> &Arc<SideTables> {
+        &self.tables
+    }
+
     /// Rebuild the writer's working form for the next commit: O(#levels) `Arc` clones plus
     /// one `Arc` clone of the side tables -- **no GraphBLAS call, no copy** (what replaced
     /// T-034's O(nnz) `dup_to_owned` + side-table clone).
@@ -1222,9 +1380,9 @@ impl PublishedIdentifiedRelation {
 ///   `adds[(s,t)]` are the edges this commit added for the pair (in order); `removes[(s,t)]`
 ///   the *base* edges it removed. The current edge list for a pair is `base list − removes ++
 ///   adds`. An edge added and then removed within the commit simply leaves `adds`. At
-///   [`Self::publish`], a touched relation's new `SideTables` is built in Rust from
-///   `base_tables` by applying `removes` then `adds` (newest wins per edge id); an untouched
-///   one reuses the `Arc`.
+///   [`Self::publish`], a touched relation's new `SideTables` is derived copy-on-write from
+///   `base_tables` by applying `removes` then `adds` (newest wins per edge id;
+///   [`SideTables::with_changes`]); an untouched one reuses the `Arc`.
 ///
 /// Guardrail 1 applies to all three exactly as to `WorkingLevels::writes`: a transaction's
 /// uncommitted batch, consumed once by [`Self::publish`], never a delta to a base.
@@ -1381,14 +1539,14 @@ impl WorkingIdentifiedRelation {
 
     /// Candidate targets of row `s`: base targets plus this commit's touched targets.
     fn row_candidates(&self, s: u64) -> BTreeSet<u64> {
-        let mut out: BTreeSet<u64> = self.base_tables.by_st.get(&s).map(|inner| inner.keys().copied().collect()).unwrap_or_default();
+        let mut out: BTreeSet<u64> = self.base_tables.by_st.get(s).map(|inner| inner.keys().copied().collect()).unwrap_or_default();
         out.extend(self.adds.range((s, 0)..=(s, u64::MAX)).map(|(&(_, t), _)| t));
         out
     }
 
     /// Candidate sources of column `t`: base sources plus this commit's touched sources.
     fn col_candidates(&self, t: u64) -> BTreeSet<u64> {
-        let mut out: BTreeSet<u64> = self.base_tables.by_ts.get(&t).map(|inner| inner.keys().copied().collect()).unwrap_or_default();
+        let mut out: BTreeSet<u64> = self.base_tables.by_ts.get(t).map(|inner| inner.keys().copied().collect()).unwrap_or_default();
         out.extend(self.touched_by_t.range((t, 0)..=(t, u64::MAX)).map(|&(_, s)| s));
         out
     }
@@ -1454,9 +1612,12 @@ impl WorkingIdentifiedRelation {
     /// else build + merge by policy outside the guard, O(1) container load inside it), and
     /// the side tables are
     /// either the base `Arc<SideTables>` reused (untouched) or a **new** `SideTables` built in
-    /// Rust from the base plus this commit's per-edge ops (removals first, then adds --
-    /// newest wins per edge id). Nothing GraphBLAS touches the side tables; nothing is
-    /// cleared or modified in place.
+    /// Rust by [`SideTables::with_changes`] -- a copy-on-write derivation from the base plus
+    /// this commit's per-edge ops (removals first, then adds -- newest wins per edge id) that
+    /// shares every untouched source's and target's data with the base by `Arc` and costs
+    /// O(#chunks + touched sources/targets + changes), not O(edges). Nothing GraphBLAS touches
+    /// the side tables; nothing is cleared or modified in place -- the base `Arc<SideTables>`
+    /// is only read.
     pub fn publish(self, epoch: u64, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<PublishedIdentifiedRelation> {
         let capacity = self.capacity();
         let touched = !self.adds.is_empty() || !self.removes.is_empty();
@@ -1470,18 +1631,7 @@ impl WorkingIdentifiedRelation {
         }
         let tables = if touched {
             let t0 = std::time::Instant::now();
-            let mut tables: SideTables = (*self.base_tables).clone();
-            for (&(s, t), list) in &self.removes {
-                for &e in list {
-                    let removed = tables.remove(s, t, e);
-                    debug_assert!(removed, "removed edge was not in the base tables");
-                }
-            }
-            for (&(s, t), list) in &self.adds {
-                for &e in list {
-                    tables.insert(s, t, e);
-                }
-            }
+            let tables = self.base_tables.with_changes(&self.removes, &self.adds);
             stats.unguarded += t0.elapsed();
             Arc::new(tables)
         } else {
@@ -1627,6 +1777,67 @@ mod tests {
         assert!(rel.tables.by_ts.is_empty());
         let (rows, cols, _) = rel.matrix.extract_tuples().unwrap();
         assert!(rows.is_empty() && cols.is_empty());
+    }
+
+    /// `SideTables` is persistent: a clone shares every chunk and list map by `Arc`; mutating
+    /// the clone (`insert`, `remove`, `remove_vertex`, `with_changes`) copies only the nodes
+    /// it touches and leaves the original byte-for-byte unchanged. Sources are spread across
+    /// several chunks (`CHUNK_BITS = 8`) so chunk-level sharing is exercised too.
+    #[test]
+    fn side_tables_clone_shares_untouched_nodes_and_never_writes_through() {
+        let e = |i: u64| EdgeId::from_raw(i);
+        let mut base = SideTables::default();
+        // sources 0, 1, 300, 301, 700; targets 5, 6, 600.
+        for (i, (s, t)) in [(0, 5), (0, 5), (0, 6), (1, 5), (300, 600), (301, 6), (700, 5)].into_iter().enumerate() {
+            base.insert(s, t, e(i as u64));
+        }
+        let snapshot_of = |t: &SideTables| t.edges().collect::<std::collections::BTreeSet<_>>();
+        let original = snapshot_of(&base);
+
+        let mut removes = BTreeMap::new();
+        removes.insert((0u64, 5u64), vec![e(0)]);
+        let mut adds = BTreeMap::new();
+        adds.insert((0u64, 6u64), vec![e(10)]);
+        let derived = base.with_changes(&removes, &adds);
+        assert_eq!(snapshot_of(&base), original, "base untouched by with_changes");
+        assert_eq!(derived.list(0, 5), &[e(1)]);
+        assert_eq!(derived.list(0, 6), &[e(2), e(10)]);
+        assert_eq!(derived.representative(0, 6), Some(e(10)));
+        assert_eq!(derived.by_ts.list(6, 0), &[e(2), e(10)]);
+        // Untouched sources share; source 0 (same chunk as 1) is a copy, chunk 1 (300/301) and
+        // chunk 2 (700) are shared wholesale.
+        assert!(!Arc::ptr_eq(base.by_st.lists_arc(0).unwrap(), derived.by_st.lists_arc(0).unwrap()));
+        assert!(Arc::ptr_eq(base.by_st.lists_arc(1).unwrap(), derived.by_st.lists_arc(1).unwrap()));
+        assert!(!Arc::ptr_eq(base.by_st.chunk_arc(0).unwrap(), derived.by_st.chunk_arc(0).unwrap()));
+        assert!(Arc::ptr_eq(base.by_st.chunk_arc(300).unwrap(), derived.by_st.chunk_arc(300).unwrap()));
+        assert!(Arc::ptr_eq(base.by_st.chunk_arc(700).unwrap(), derived.by_st.chunk_arc(700).unwrap()));
+        // by_ts: targets 5 and 6 touched (same chunk 0); target 600's chunk shared.
+        assert!(!Arc::ptr_eq(base.by_ts.lists_arc(5).unwrap(), derived.by_ts.lists_arc(5).unwrap()));
+        assert!(!Arc::ptr_eq(base.by_ts.lists_arc(6).unwrap(), derived.by_ts.lists_arc(6).unwrap()));
+        assert!(Arc::ptr_eq(base.by_ts.chunk_arc(600).unwrap(), derived.by_ts.chunk_arc(600).unwrap()));
+
+        // Vertex cascade on a clone: the original keeps every edge; the clone loses exactly
+        // the edges touching 5 (as target) -- including from sources in other chunks.
+        let mut cascaded = base.clone();
+        cascaded.remove_vertex(5);
+        assert_eq!(snapshot_of(&base), original, "base untouched by remove_vertex on a clone");
+        let expected: std::collections::BTreeSet<_> = original.iter().copied().filter(|&(s, t, _)| s != 5 && t != 5).collect();
+        assert_eq!(snapshot_of(&cascaded), expected);
+        assert!(cascaded.by_ts.get(5).is_none());
+        assert_eq!(cascaded.degree_out(700), 0);
+        assert_eq!(cascaded.degree_out(0), 1);
+        assert!(Arc::ptr_eq(base.by_st.lists_arc(300).unwrap(), cascaded.by_st.lists_arc(300).unwrap()), "source with no edge to 5 shares");
+        assert!(Arc::ptr_eq(base.by_st.chunk_arc(300).unwrap(), cascaded.by_st.chunk_arc(300).unwrap()));
+
+        // Removing an absent edge copies nothing.
+        let mut untouched = base.clone();
+        assert!(!untouched.remove(0, 5, e(99)));
+        assert!(Arc::ptr_eq(base.by_st.chunk_arc(0).unwrap(), untouched.by_st.chunk_arc(0).unwrap()));
+        // Removing the last edge of a chunk drops the chunk in the clone only.
+        assert!(untouched.remove(700, 5, e(6)));
+        assert!(untouched.by_st.get(700).is_none() && untouched.by_st.chunk_arc(700).is_none());
+        assert!(base.by_st.chunk_arc(700).is_some());
+        assert_eq!(snapshot_of(&base), original);
     }
 
     // ---- oracle differential tests: 50 seeds, independent HashMap reference model ----
