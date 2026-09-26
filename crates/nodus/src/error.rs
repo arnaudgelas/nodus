@@ -196,6 +196,10 @@ impl From<QueryError> for Error {
             QueryError::CardinalityGuardExceeded { estimate, budget } => {
                 Error::CardinalityGuardExceeded { estimate, budget }
             }
+            // T-070/T-072 analytics errors (§30). The facade does not surface `LiveView` or
+            // the kernels yet, so neither can reach a caller through it; when analytics are
+            // added to the facade these get their own variants rather than this catch-all.
+            QueryError::SlotNotInView(_) | QueryError::ViewNotSquare => Error::Internal(e.to_string()),
         }
     }
 }
