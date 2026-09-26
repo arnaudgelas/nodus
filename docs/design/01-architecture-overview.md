@@ -74,8 +74,36 @@ operators → gather → typed rows → Python/Arrow-shaped results).
 | `nodus-core` | Ids, slots, generations, relations, hyper-relations, CSR arena, `TopologyRead`, labels, columns, catalog, mutation API, `Database::check()`. |
 | `nodus-store` | Checkpoint format (`snap/`, `MANIFEST`), loader, orphan GC; v1: log segments, recovery. |
 | `nodus-algo` | Set operators, reachability, co-membership, LAGraph-backed and hypergraph-native analytics, live-induced views. |
-| `nodus` | Public facade. Compile-time check that no GraphBLAS type leaks. |
-| `nodus-py` | PyO3 bindings, zero-copy SciPy CSR export, HIF/HyperNetX import, wheels. |
+| `nodus` | Public facade (T-090, built). `Database`/`WriteTxn`/`Snapshot`, the D-27 builder re-exported through facade types plus an owned `QuerySpec` form, `CsrView`, HIF import, one `Error` enum. Depends on `nodus-core`/`nodus-algo`/`nodus-store` only; `tests/no_graphblas_in_api.rs` checks the manifest and `cargo metadata` and exercises every public type. |
+| `nodus-py` | PyO3 bindings (T-094, built): module `nodus`, `abi3-py39`, maturin. Zero-copy NumPy CSR export (SciPy re-casts indices itself), HIF import, pytest suite. Wheel is self-contained for `libgraphblas` only with `maturin build --auditwheel=repair`; the default build links by build-tree rpath -- see [07](07-build-packaging.md) §5. |
+
+### The facade layer (T-090)
+
+The facade is the only crate a user of the engine is meant to depend on, and it is where
+the "no GraphBLAS types" rule of §2 is made checkable rather than aspirational:
+
+- **Ownership of the current snapshot.** `nodus::Database` holds `Mutex<Arc<Snapshot>>`
+  and runs the same commit lifecycle as `nodus_core::Database` (`to_working` -> mutate ->
+  `publish_with_policy` -> swap). It does not wrap the core type because the core type has
+  no constructor from an existing `Snapshot`, and `Database::load` must install the one a
+  checkpoint produced. On top it adds the single-writer exclusion the core leaves to the
+  caller: `write()` blocks, `try_write()` fails with `Error::WriterBusy`, and a `WriteTxn`
+  releases the writer on commit or drop.
+- **Labels are `Bool` columns.** `nodus-core` has no label vector distinct from a property
+  column; the facade reserves the column prefix `@label:` (`set_label(v, "Person")` writes
+  `true` into `@label:Person`; `with_label("Person")` is `label_scan` on it). Plans show the
+  column name.
+- **Two forms of the D-27 builder.** `VertexQuery`/`RowQuery`/`HyperEdgeQuery` borrow the
+  snapshot and wrap `nodus_algo`'s type-state builder one-to-one. `QuerySpec` is the owned
+  form (source + steps) a binding that cannot hold a borrow builds up; `Snapshot::execute`
+  replays it through the typed builder, so the plan it reports is the engine's `PlanOp` IR,
+  not a re-implementation.
+- **Errors.** One `nodus::Error`; engine (GraphBLAS) failures become `Error::Internal(String)`
+  because exposing `GrB_Info` would make an FFI type part of the ABI and is not actionable
+  at this layer.
+- **`Context` re-export.** The one visibility change in a lower crate: `nodus-core`
+  re-exports `graphblas::Context`, which the facade needs to construct relations and load
+  checkpoints. It appears in no facade signature.
 
 ## 4. The two kinds of object GraphBLAS sees
 

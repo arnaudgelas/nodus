@@ -54,7 +54,9 @@ applied to a privileged base, because there is no privileged base: levels are pe
 1. Append the transaction to the log (D-23) — the durability boundary.
 2. Build **one new small level** from just this commit's adds and deletes: a CSR assembled
    in Rust from the batch (O(changes)), loaded read-only via the container path (O(1),
-   under the T-034 database-wide guard).
+   under the T-034 database-wide guard — retained pending the removal gates in
+   `V0-SCAFFOLD-STATUS.md` §29.5, its original justification having been a double free
+   in `publish`, since fixed).
 3. Publish a new `Snapshot` whose level list is `[new] ++ old` — old levels are `Arc`-shared,
    so this is O(#levels) pointer copies, never O(state).
 4. Pointer swap. Readers holding the previous `Arc<Snapshot>` keep exactly their levels.
@@ -126,8 +128,9 @@ An implementation that needs to break one must stop and raise it, not work aroun
 
 Bounded but real read amplification for point lookups; tombstone semantics subtle enough
 that oracle-differential testing of the merge (T-080 style, 50+ seeds) is mandatory;
-transient memory duplication during a compaction; and — inherited from this environment —
-every container load still takes the T-034 database-wide guard on the OpenMP-less build.
+transient memory duplication during a compaction; and every container load still takes the
+T-034 database-wide guard (single-digit µs per commit) until the §29.5 removal gates —
+ASan/TSan on the unguarded probes, process-per-test CI — have run.
 
 ## 3. Slot retirement (D-05 v1) — v1 design
 
@@ -175,4 +178,4 @@ against long-running readers.
 |---|---|
 | Hot row-interleaved store (2–4 hottest properties per label) | T-026/T-085 show gather-bound workloads matter to real users |
 | mmap/arena-backed matrices | someone is willing to own every GraphBLAS allocation via 10.4 arenas |
-| Per-relation reader mutex | Superseded: T-034 found the real hazard on the OpenMP-less build is the container publish/unpublish/dup lifecycle vs *any* concurrent GraphBLAS work, so the guard is database-wide, not per-relation (`docs/V0-SCAFFOLD-STATUS.md` §20 and its correction) |
+| Per-relation reader mutex | Held as the fallback. T-034 (2026-09-20) replaced it with a database-wide guard on the claim that the container lifecycle races *any* concurrent GraphBLAS work; §29 (2026-09-22) found that claim's evidence was a double free in `container::publish`, now fixed, with unguarded probes clean on OpenMP-ON and OFF. The guard stays until the §29.5 gates pass, after which the plan is removal, not narrowing — there is no shared mutable `GrB_Matrix` between reader and writer at any granularity. This row is the fallback if TSan shows a same-object hazard (`docs/V0-SCAFFOLD-STATUS.md` §20, §29) |

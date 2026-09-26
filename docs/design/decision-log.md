@@ -9,8 +9,8 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 | Id | Decision | Status | Doc |
 |---|---|---|---|
 | D-01 | Dependency licences: Apache-2.0/MIT/BSD/Zlib/ISC/MPL-2.0/OpenLDAP/Unlicense; `cargo-deny` gate | Decided | 07 |
-| D-03 | Dynamic OpenMP runtime in library builds, bundled in wheels; static only in CLI; never two runtimes | Decided | 07 |
-| D-04 | GraphBLAS 10.5.1 vendored submodule, CMake from `build.rs`, JIT off, COMPACT off, OpenMP required | Decided | 07 |
+| D-03 | Dynamic OpenMP runtime in library builds, bundled in wheels; static only in CLI; never two runtimes | Decided; **groundwork built 2026-09-22 (V0-SCAFFOLD-STATUS §29):** vendored build links Homebrew `libomp.dylib` dynamically when `GRAPHBLAS_OPENMP=on\|auto`, verified by `otool -L` and `GxB_LIBRARY_OPENMP`. Wheel bundling/T-017 collision test still open | 07 |
+| D-04 | GraphBLAS 10.5.1 vendored submodule, CMake from `build.rs`, JIT off, COMPACT off, OpenMP required | Decided; **"OpenMP required" revised to `GRAPHBLAS_OPENMP=on\|off\|auto` (default `auto`) 2026-09-22 (§29)** -- `on` keeps the fail-loud behaviour for CI/release. Finding: the T-034 hazard was a double free in `container::publish` (fixed, §29), identical ON/OFF -- OpenMP has no bearing on the guard; removal recommended behind ASan/TSan gates | 07 |
 
 ## Identity and topology
 
@@ -71,7 +71,7 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 |---|---|---|---|
 | D-14 | Single writer, many readers on `Arc<Snapshot>`; commit = pointer swap; snapshot objects immutable and materialised | **Built** (T-034 on `v0-engine`): `Snapshot` holds published, genuinely-`Sync` relations; `Database::read()` is an O(1) `Arc` clone. An unsound `unsafe impl Sync` in the first attempt was caught in review and fixed. Commit is still O(state) pending D-15'/D-16' | 06 §1 |
 | D-16' | **LSM compaction**: size-tiering (or reader-drain) policy; k-way Rust merge-join over owned CSR arrays producing a *new* level, inputs dropped when unreferenced; tombstones resolved at merge, newest-wins at read. Five hard guardrails in 06 §2 (no changes-only structure, no count-of-changes trigger, no matrix-matrix add/sub on the write path, nothing cleared-and-reused, no resize-to-add-node). Stage 1 = compact-every-commit; Stage 2 = tiering if P-005 shows OLTP writes | v1 design, ****. Supersedes D-16 (fold policy). S-04-lite's finding (wait cost sub-linear in nnz; 3-5x jump when k≈nnz) no longer bears on the design since the write path has no `GrB_wait`-heavy fold | 06 §2 |
-| D-17 | Snapshot objects: wait(MATERIALIZE), hyper-hash per D-32'', `GxB_WILL_WAIT == false` — **built** (T-019''/T-034). The per-relation reader-mutex fallback is **superseded**: T-034 found the hazard on the OpenMP-less build is the container publish/unpublish/dup lifecycle vs any concurrent GraphBLAS work, so the guard is database-wide | built / v1 | 06 §1 |
+| D-17 | Snapshot objects: wait(MATERIALIZE), hyper-hash per D-32'', `GxB_WILL_WAIT == false` — **built** (T-019''/T-034). The database-wide guard T-034 added is **kept for now but its justification is withdrawn** (2026-09-22, `V0-SCAFFOLD-STATUS.md` §29): the hazard T-034 attributed to the GraphBLAS engine was a double free in `container::publish` (fixed in §29); post-fix, unguarded probes are clean on OpenMP-ON and OFF builds. Removal is gated on an ASan/TSan pass and a process-per-test CI job for the probes; narrowing to per-relation would guard nothing. The per-relation reader mutex remains the fallback if TSan ever shows a same-object hazard | built / v1 | 06 §1 |
 
 ## Superseded (kept for the audit trail)
 
