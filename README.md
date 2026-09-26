@@ -105,12 +105,40 @@ csr.indptr, csr.indices, csr.zero_copy     # read-only uint64 NumPy arrays; True
 csr.to_scipy()                             # scipy.sparse.csr_matrix (SciPy recasts indices to int32)
 
 db.save("/tmp/nodus-ckpt")                 # D-24 checkpoint; nodus.Database.load(...) reads it back
+
+# Analytics (section 34): build one view, run several kernels on it. Results are dicts of
+# NumPy arrays -- copies, not engine memory; `vertices` is the id order every array is in.
+view = s.live_view("knows")
+view.bfs(a)["level"]                       # uint64 hops, one per reached vertex
+view.connected_components()["component"]   # uint64 representative vertex per vertex
+view.pagerank(damping=0.85)["rank"]        # float64, sums to 1
+view.triangle_count(); view.degree_stats()
+hv = s.hyper_live_view("meeting", ["organizer", "attendee"])
+hv.hyperdegree(); hv.s_components(s=1, side="hyperedges"); hv.hyper_clustering()
+s.pagerank("knows")                        # one-shot form: builds a view, runs, drops it
+
+# Bulk load (T-025): one pass instead of one call per edge.
+with db.write() as txn:
+    txn.add_edges_batch("knows", [(a, c)])
+    txn.add_hyperedges_batch("meeting", [{"organizer": [b], "attendee": [c]}])
+
+# Import / export (T-091). Every reader validates in stages (schema -> ids -> commit) and
+# raises nodus.FormatError / nodus.HifError with the offending line; nothing is written
+# unless validation passed.
 report = nodus.import_hif(db, "crates/nodus-py/tests/fixtures/small.hif.json")
+nodus.export_hif(db.snapshot(), "/tmp/out.hif.json", "hif")
+nodus.import_matrix_market(db2 := nodus.Database(), "graph.mtx", "knows")
+nodus.export_matrix_market(db2.snapshot(), "/tmp/out.mtx", "knows", symmetric=False)
+nodus.import_csv(db3 := nodus.Database(), "vertices.csv", "edges.csv", "knows",
+                 types={"age": "int"})   # undeclared columns are inferred
+nodus.export_csv(db3.snapshot(), "/tmp/v.csv", "/tmp/e.csv", "knows")
 ```
 
 Ids are plain `int`s (stale after removal: `nodus.StaleIdError`). Rows/columns of the CSR
-matrices are vertex slots (`s.slot_of(v)`, `s.vertex_at_slot(i)`), not ids. The Rust
-facade behind this is `crates/nodus` (`cargo doc -p nodus --open`).
+matrices are vertex slots (`s.slot_of(v)`, `s.vertex_at_slot(i)`), not ids. Analytics results,
+unlike `CsrMatrix`, are copies: the kernels return owned Rust vectors, which are unzipped into
+fresh NumPy buffers. The interchange formats are specified in [`docs/format.md`](docs/format.md).
+The Rust facade behind this is `crates/nodus` (`cargo doc -p nodus --open`).
 
 ## Licence
 

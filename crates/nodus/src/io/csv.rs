@@ -207,6 +207,9 @@ fn write_row(out: &mut impl Write, fields: &[String]) -> std::io::Result<()> {
 // Import
 // ---------------------------------------------------------------------------------------
 
+/// One vertices-file row after the `schema` stage: its id, its parsed properties, its labels.
+type ParsedVertex = (String, Vec<(String, Value)>, Vec<String>);
+
 fn header_index(header: &[String], name: &str, file: &str) -> Result<usize> {
     header
         .iter()
@@ -342,7 +345,7 @@ pub fn import_csv_str(
     }
 
     // Parse every property value now (a declared type that does not hold is a schema error).
-    let mut parsed: Vec<(String, Vec<(String, Value)>, Vec<String>)> = Vec::with_capacity(vrows.len() - 1);
+    let mut parsed: Vec<ParsedVertex> = Vec::with_capacity(vrows.len() - 1);
     let mut labels_seen: BTreeSet<String> = BTreeSet::new();
     for r in &vrows[1..] {
         let id = r.fields[id_idx].clone();

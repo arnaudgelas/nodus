@@ -40,6 +40,23 @@ Rules:
 - The loader is **fuzzed** (T-083): a mutated file must error, never crash or load
   silently wrong data.
 
+## 1b. Interchange formats (T-091) -- built
+
+Reading and writing *other people's* files, as opposed to the engine's own checkpoint:
+**MatrixMarket** (coordinate, `pattern`/`integer`, `general`/`symmetric`), **CSV** (a vertices
+file plus an edges file, declared or inferred column types) and **HIF** (JSON hypergraph
+interchange, import and now export). [`docs/format.md`](../format.md) section 1-4 is the
+normative spec; `crates/nodus/src/io/` and `crates/nodus/src/hif.rs` are the implementation,
+mirrored in Python.
+
+Three things carry over from the checkpoint design and are worth stating here: every reader
+validates in stages (`schema` -> `ids` -> `commit`) so **a rejected file leaves the database
+untouched**; every failure is an `Error::Format`/`Error::Hif` carrying the stage, the file and
+the 1-based line number, never a panic; and `import -> export -> import` is a fixed point for
+all three formats (25 seeds each). **Parquet was evaluated and deferred** -- 89 packages
+against the workspace's 64, one of them CC0-1.0 and so outside `deny.toml`'s allow list; see
+`docs/format.md` section 5 and `docs/V0-SCAFFOLD-STATUS.md` section 34.
+
 ## 2. v0 save/load semantics
 
 - `save()` writes a complete checkpoint of the current state (single mutating thread, so

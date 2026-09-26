@@ -5922,3 +5922,204 @@ prints the ratio table). Committed: `scripts/build-wheel.sh`, `scripts/jit-audit
 - The libomp collision against JAX / scikit-learn / any non-torch consumer: not tested.
 - `cargo about` NOTICE combining the vendored C sources: still not done (§2's carry-over).
 - Whether the 5.88× `LOR_MONOID_BOOL` reduce matters at a real call site: not profiled.
+## 34. Analytics in the facade, batch build (T-025), import/export (T-091)
+
+Lanes: `crates/nodus` (facade), `crates/nodus-py` (Python), one additive method in
+`crates/nodus-core/src/relation.rs`. Nothing in `crates/graphblas`, `graphblas-sys`, or
+`nodus-core`'s snapshot/level/guard modules was touched — which, as §34.3 records, is the
+whole reason the batch-build speedup is 2x and not 10x.
+
+### 34.1 Analytics through the facade and Python
+
+§30 built the kernels on `nodus_algo::LiveView` and §31 left them out of the facade, mapping
+their two errors to `Error::Internal` with a note saying "when analytics are added to the
+facade these get their own variants". That is now done.
+
+`crates/nodus/src/analytics.rs`:
+
+- **`nodus::LiveView`** wraps `nodus_algo::live_view::LiveView` and records, at construction,
+  the `VertexId` behind every dense row and the `EdgeId` behind every dense column (two plain
+  `Vec`s built from the snapshot that is right there). Everything §30 guarantees about the
+  inner view survives: it holds no `Arc<Snapshot>`, no level, no published matrix, it is
+  `'static` and `Send`, and keeping one alive pins no epoch. A test builds a view, drops the
+  snapshot, commits more edges, and asserts the view's `nnz` is unchanged.
+- **One view, several kernels.** `Snapshot::live_view(relation)` /
+  `Snapshot::hyper_live_view(hyper, roles)` hand out the view; `LiveView::{bfs,
+  connected_components, pagerank, triangle_count, degree_stats}` and `{hyperdegree,
+  s_components, hyper_clustering}` run on it. Building the view (a Rust level merge plus one
+  `GrB_Matrix_build`) is the expensive part, so this matters.
+- **One-shot forms** on `Snapshot` (`Snapshot::pagerank(relation, opts)`, …) build a view, run
+  one kernel and drop it. Convenient; `k` kernels means `k` views, and the doc says so.
+- **No `nodus_algo` type in any signature.** Results are `Vec<(VertexId, _)>` /
+  `Vec<(EdgeId, _)>` in slot order, in facade structs (`Bfs`, `PageRank`, `DegreeStats`,
+  `HyperDegrees`, `SComponents`, `HyperClustering`). `PageRankOptions` and `DegreeSummary` are
+  re-exported unchanged — they are pure configuration/summary data with no slot in them.
+  `tests/no_graphblas_in_api.rs` still passes.
+- **The two error variants.** `QueryError::SlotNotInView(slot)` → `Error::NotInView { slot:
+  Option<u64> }` and `QueryError::ViewNotSquare` → `Error::ViewNotSquare`. `slot` is `Some`
+  when the engine caught it and `None` when the facade did (an id the view has no slot for at
+  all) — honest about which side noticed, rather than inventing a slot number. A new
+  `Snapshot::hyperedge_at_slot` (the inverse of the existing `hyperedge_slot_of`) is what lets
+  the wrapper name hyperedges.
+
+Python (`nodus.LiveView`, plus the same methods on `Snapshot`): results are **dicts of NumPy
+arrays** — a `vertices` / `hyperedges` `uint64` array in slot order plus one array per result
+column (`uint64` for levels, degrees and component labels; `float64` for ranks and
+coefficients). **These are copies**, unlike `CsrMatrix`: the kernels return owned Rust
+`Vec<(id, value)>` pairs, so the values are unzipped into fresh NumPy buffers and there is no
+engine memory to alias. A result is O(live vertices), so the copy is the same order as the
+kernel's own output. `LiveView` is `#[pyclass(unsendable)]`: it owns a `GrB_Matrix`, which is
+`Send` but not `Sync`, so the object is pinned to the thread that built it.
+
+**Finding: SuiteSparse's first JIT call fails inside the Python extension module.** The
+*first* GraphBLAS call in the process that needs a JIT-compiled kernel raises `GxB_JIT_ERROR`;
+every later one succeeds, including a second call of the very same kernel. Reproduced on macOS
+arm64 with the vendored OpenMP build; independent of which kernel runs first (degree stats,
+connected components and BFS each fail when first), of `GRAPHBLAS_CACHE_PATH` (a fresh
+directory changes nothing), and of whether the kernel is already cached from a Rust run. The
+equivalent Rust test binaries do **not** reproduce it, so it is specific to the JIT running
+inside a loaded extension. The fix belongs in `crates/graphblas` (a `GxB_JIT_C_CONTROL`
+setting, or a real diagnosis), which this pass must not touch, so the module absorbs that first
+attempt at import (`warm_up_jit`: two cheap kernels on a 2-vertex throwaway database, both
+results discarded). **That is a workaround, not a fix**, and it is recorded here rather than
+left silent.
+
+### 34.2 Tests
+
+`crates/nodus/tests/analytics.rs` (8): BFS levels and parents as ids, components labelled by
+the smallest-slot vertex, PageRank summing to 1 and ranking a star's hub highest, triangle
+count on K4, degree stats, one view running five kernels and surviving the snapshot's death,
+the hyper kernels over a facade view, `ViewNotSquare` / `NotInView` / `UnknownName` /
+`WrongRelationKind` / `UnknownRole` each from a real call, and 25 seeds against naive Rust
+oracles (union-find components, counted out-degrees).
+
+`crates/nodus-py/tests/test_analytics_io.py` (20 cases): the same surface from Python, plus
+the end-to-end check the task asked for — **PageRank against a SciPy/NumPy reference** power
+iteration written from the definition (column-stochastic transition matrix, dangling mass
+redistributed uniformly, as LAGraph's formulation does), over 6 random graphs, `atol=1e-6` —
+and a triangle count against `trace(S³)/6` on a NumPy adjacency.
+
+### 34.3 T-025 batch build — and why the speedup is 2x, honestly
+
+`WriteTxn::add_edges_batch(relation, &[(src, dst)])`: resolve both endpoints of every pair,
+sort and deduplicate the COO batch, grow the level's dimension once, then record the pairs in
+ascending order through a new additive `WorkingStructuralRelation::add_edges_sorted_slots`
+(`relation.rs`). `WriteTxn::add_hyperedges_batch(hyper, &[&[(role, members)]])` creates a batch
+of hyperedges under a single allocator borrow.
+
+**06 §2 guardrails hold, unchanged.** The batch writes into *this commit's write-set* — the
+same `WorkingLevels` structure `add_edge` fills — and `publish` then builds **one new peer
+level** from it. Nothing is accumulated into an existing matrix, nothing is resized in place,
+nothing is cleared, no threshold and no delta appears. A test asserts the batch path and the
+per-edge path produce the same edge set, the same `nnz` and a single level.
+
+Measured with `cargo run --release --example batch_build_bench` (release, macOS arm64, warm):
+
+| scale | per-edge fill | batch fill | fill speedup | end-to-end |
+|---|---|---|---|---|
+| 10^5 edges / 10^4 vertices | 29.99 ms | 19.57 ms | **1.53x** | 1.52x (commit 1.64 ms → 1.25 ms) |
+| 10^6 edges / 10^5 vertices | 1.112 s | 488.6 ms | **2.28x** | 2.25x (commit 47.1 ms → 25.5 ms) |
+
+**That is a modest win, and the reason is structural.** What the batch removes is per-edge
+overhead: one existence probe instead of two, one capacity check for the whole batch instead of
+one per edge, two id resolutions hoisted, and ascending rather than arbitrary insertion order.
+What it *cannot* remove is the write-set itself: `WorkingLevels` stores pending writes in a
+`BTreeMap<(u64, u64), Option<V>>` plus a `BTreeSet` for column reads, so every edge still costs
+two tree insertions, and that dominates. A genuine order-of-magnitude bulk path would build the
+level's CSR straight from the sorted COO and bypass the write-set — which means changing
+`nodus-core/src/level.rs`, explicitly off limits to this pass (another lane owns it). The
+2.28x is what is available without touching it; the remaining headroom is real and is named
+here rather than claimed. The growth from 1.53x to 2.28x with scale is the sorted-order
+insertion paying off more as the tree gets deeper, which is what one would expect.
+
+### 34.4 T-091 import/export
+
+`docs/format.md` §1–4 is the normative spec (it is also the first content T-054's format doc
+has had; the checkpoint half is still unwritten and is marked as such). `docs/design/
+05-persistence.md` §1b points at it.
+
+- **MatrixMarket** (`io/matrix_market.rs`): read and write, `coordinate` only, `pattern` and
+  `integer` fields, `general` and `symmetric` symmetry. A symmetric file's stored lower
+  triangle becomes both directions on read and an upper-triangle entry is an error; on write,
+  `symmetric` emits the lower triangle and **fails** if the matrix is not symmetric rather than
+  losing the unmirrored entries. `integer` values are parsed, validated and then discarded
+  (a foreign file cannot supply an `EdgeId` this database minted, and no weight matrix exists,
+  D-06) — reported as `values_ignored`, not dropped silently. `array`, `real`, `complex` and a
+  non-square matrix are refused at the `schema` stage.
+- **CSV** (`io/csv.rs`): a vertices file (required id column, `:label` as a space-separated
+  label list, everything else a property) plus an edges file (`src`/`dst`). Column types are
+  **declared** (`CsvOptions::types`) or **inferred** over the whole file (`Int` → `Float` →
+  `Bool` → `String`, first that fits every non-empty value); an empty field is always unset,
+  never `""`; a declared type a value does not satisfy is a `schema` error with the line
+  number, so inference never silently widens a declared column. The parser is RFC 4180 written
+  by hand (~70 lines) rather than pulling in the `csv` crate — quoted fields, doubled quotes,
+  embedded newlines, and an unterminated quote as the truncated-file error. No new dependency.
+- **HIF export** (`hif.rs`): pairs with the existing importer. Nodes carry their `hif:id` (or
+  their slot), their non-null property columns become `attrs`, hyperedges are keyed by slot,
+  and `direction` is written for every role but `member`.
+- **Staged validation everywhere**, with `Error::Format { format, stage, file, line, message }`
+  (HIF keeps its older `Error::Hif`); `FormatError` / `HifError` in Python.
+
+**Validation.** `crates/nodus/tests/interchange.rs` (14 tests): round-trip property tests over
+**25 seeds per format** (MatrixMarket, CSV, HIF), each asserting both that the edge/incidence
+set survives and that the second export is byte-identical to the first; plus the
+malformed-input battery — 14 MatrixMarket cases, 15 CSV cases, 12 HIF cases, each asserting a
+typed error **and** that the database was left untouched (`relation_kind(..).is_none()`).
+Truncated file, bad header, out-of-range id, duplicate edge and wrong dimension are all
+covered, in every format that can express them. No case panics.
+
+The exporters write the **live vertices in slot order, densely re-indexed**, not matrix
+capacity and not raw slots: a database with freed slots would otherwise export empty rows that
+a reader turns into isolated vertices, and `import -> export -> import` would not close. The
+cost is that the file does not preserve which slot a vertex occupied — which no MatrixMarket or
+CSV reader could use anyway.
+
+### 34.5 Parquet — evaluated, deferred, deliberately
+
+Measured rather than guessed: a probe crate with `parquet` (default features off, `arrow`
+feature on) + `arrow-array` resolves **56 crates** in `cargo tree` and **89 packages** in
+`cargo metadata` across all targets, against this workspace's current **64** external packages.
+Warm-cache build of the probe alone: **17.4 s wall / 34.5 s CPU**.
+
+The decision is not really about the size, though: one transitive dependency, **`tiny-keccak`,
+is `CC0-1.0` only** (reached through `ahash` → `const-random` → `const-random-macro`), and
+CC0-1.0 is not on `deny.toml`'s allow list. `ryu` (`Apache-2.0 OR BSL-1.0`) and the
+`MIT OR Apache-2.0 OR LGPL-2.1-or-later` crate are fine — both can be taken under an allowed
+licence — but `tiny-keccak` cannot. Adding Parquet therefore requires a licence exception,
+which this pass's rules say to stop and report rather than take.
+
+**Deferred**, explicitly. The CSV path covers the same vertex/edge shape. Revisit if a
+CC0-1.0 exception is actually wanted (it is a public-domain dedication, so the objection is
+policy, not risk), or if `ahash` leaves the `arrow` tree.
+
+### 34.6 Verification
+
+- `cargo test --workspace -- --test-threads=1`: **257 passed, 0 failed** across 23 binaries.
+- `cargo clippy --workspace --all-targets`: back to the documented baseline — 4 `&PathBuf`
+  warnings in `graphblas-sys`'s build script plus 6 `unsafe block missing a safety comment`
+  in `graphblas-sys`'s generated bindings and `graphblas`'s macros. **Nothing new in
+  `nodus`/`nodus-py`/`nodus-core`.**
+- `cargo deny check`: `advisories ok, bans ok, licenses ok, sources ok`. **No dependency was
+  added** in this pass — the interchange formats use `serde_json`, already present for HIF,
+  and the CSV parser is hand-written.
+- `pytest`: **30 passed** (10 pre-existing + 20 new cases).
+- Environment: Python 3.12 in a worktree-local `.venv-f` (numpy 2.5.3, scipy 1.18.1), macOS
+  arm64, vendored OpenMP build.
+
+### Deferred / not done (this pass)
+
+- **Parquet** — see §34.5. A licence exception, not an engineering problem.
+- **A real bulk level build.** The 2.28x above is bounded by `WorkingLevels`' `BTreeMap`;
+  building the level's CSR straight from a sorted COO needs `nodus-core/src/level.rs`, which
+  was off limits. This is the single biggest remaining win on the import path.
+- **The SuiteSparse first-JIT-call failure** is worked around in `nodus-py`, not fixed; the
+  fix belongs in `crates/graphblas`.
+- **Identified relations and hyperedges in MatrixMarket/CSV.** Both importers create a
+  *structural* relation. A foreign file cannot name `EdgeId`s, and hyperedges have HIF; the
+  CSV edges file has no role column.
+- **Edge properties** in CSV, for the same reason HIF edge `attrs` are skipped: property
+  columns are indexed by vertex slot (D-09).
+- **`add_edges_batch` for identified relations** — it would have to mint one `EdgeId` per row
+  and the side tables are the per-edge cost there, so the batch shape buys much less; not done.
+- **Streaming readers.** Every reader reads the whole document into memory before stage 1.
+  Fine at the scales tested; a 10^9-edge MatrixMarket file would need a streaming `ids` stage.

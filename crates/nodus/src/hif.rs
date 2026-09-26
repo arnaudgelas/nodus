@@ -12,6 +12,12 @@
 //!    references an edge listed in `edges` when that list is present (HIF lets `nodes` be
 //!    implicit, so incidence nodes absent from `nodes` are created; an incidence edge absent
 //!    from a present `edges` list is an error); no duplicate `(edge, node, role)` incidence.
+//! 3. **commit** -- one write transaction: the hyper-relation is declared with the roles the
+//!    document uses (`direction` when present, else `"member"`), every node becomes a vertex
+//!    carrying its original id in the `hif:id` column (`String` or `I64`) and its scalar
+//!    `attrs` as properties, every edge becomes a hyperedge. Edge `attrs` are counted and
+//!    skipped: the engine's property columns are indexed by vertex slot only.
+//!
 //! Export ([`export_hif`], T-091) is the inverse: every live vertex becomes a `nodes` entry
 //! (its id the `hif:id` column when it has one, else its slot as an integer; its property
 //! columns become `attrs`), every hyperedge of the named hyper-relation becomes an `edges`
@@ -20,12 +26,6 @@
 //! point up to vertex/hyperedge *ids*, which the second import mints afresh -- `tests/
 //! interchange.rs` checks structural equality (the same node ids, edge ids and
 //! `(edge, node, role)` incidence set).
-//!
-//! 3. **commit** -- one write transaction: the hyper-relation is declared with the roles the
-//!    document uses (`direction` when present, else `"member"`), every node becomes a vertex
-//!    carrying its original id in the `hif:id` column (`String` or `I64`) and its scalar
-//!    `attrs` as properties, every edge becomes a hyperedge. Edge `attrs` are counted and
-//!    skipped: the engine's property columns are indexed by vertex slot only.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;

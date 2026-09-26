@@ -143,6 +143,42 @@ last bullet for the record.
   *(Plan text: "Analytics may use the full OpenMP budget of their `GxB_Context`" — not yet,
   the build is OpenMP-less.)*
 
+- **Public through the facade and Python (section 34).** `nodus::analytics` wraps
+  `LiveView` in facade types: `Snapshot::live_view(relation)` /
+  `Snapshot::hyper_live_view(hyper, roles)` build one view, and `LiveView::{bfs,
+  connected_components, pagerank, triangle_count, degree_stats, hyperdegree, s_components,
+  hyper_clustering}` run on it, so several kernels share one build. Results are in
+  `VertexId`/`EdgeId`, never slots (the wrapper records the id behind each dense row and
+  column at construction; the view still holds no snapshot and pins no epoch). One-shot forms
+  (`Snapshot::pagerank(relation, opts)` and friends) build a view, run and drop it. The two
+  analytics errors Lane C had flattened into `Error::Internal` now have real facade variants:
+  `Error::NotInView { slot }` and `Error::ViewNotSquare`. Python mirrors all of it
+  (`nodus.LiveView`, `Snapshot.pagerank(...)`, ...) with results as dicts of NumPy arrays --
+  **copies**, unlike `CsrMatrix`, because the kernels return owned Rust vectors and there is no
+  engine buffer to alias.
+
+## 8b. Bulk load (T-025) -- built
+
+`WriteTxn::add_edges_batch(relation, &[(src, dst)])` and
+`WriteTxn::add_hyperedges_batch(hyper, &[&[(role, members)]])` are the import path. The batch
+form resolves both endpoints of every pair, sorts and deduplicates the COO batch, grows the
+level's dimension once, and records the pairs into the transaction's write-set in ascending
+order -- against `add_edge`'s per-edge id resolution, per-edge capacity check and second
+existence probe.
+
+It is **not** a different storage path, and the [06 section 2](06-concurrency-v1.md)
+guardrails hold unchanged: the write-set is the same one `add_edge` fills, consumed once by
+`WorkingLevels::publish` to build **one new peer level**. Nothing is accumulated into an
+existing matrix, nothing is resized in place, nothing is cleared, and no threshold or delta
+appears.
+
+Measured (release, macOS arm64, `cargo run --release --example batch_build_bench`): **1.53x**
+at 10^5 edges over 10^4 vertices and **2.28x** at 10^6 edges over 10^5 vertices, on the
+write-set fill; end-to-end (fill + commit) 1.52x and 2.25x. That is a modest win and the
+reason is stated plainly in section 34: the write-set is a `BTreeMap` + `BTreeSet` in
+`nodus-core`'s `level.rs`, so the remaining per-edge cost is two tree insertions that only a
+change to that module could remove -- and `level.rs` was off limits to this pass.
+
 ## 9. Golden queries (T-086'')
 
 Twenty builder queries over LDBC SNB SF0.1–1 and the DBLP co-authorship hypergraph
