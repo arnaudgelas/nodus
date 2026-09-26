@@ -3548,7 +3548,8 @@ Stage 1's point is to not have; the Rust CSR + `CsrArena::from_csr` route was bu
 
 - **`StructuralRelation`: fully on levels** — published form, working form, commit path,
   merge, tests. Done first and fully, per instruction.
-- **`IdentifiedRelation`, `HyperRelation`: NOT moved.** Still T-034's `to_mutable` (real
+- **`IdentifiedRelation`, `HyperRelation`: NOT moved** *(as of this section; moved in §25)*.
+  Still T-034's `to_mutable` (real
   `GrB_Matrix_dup`, O(nnz)) + `container::publish` (O(nnz)) on every commit, both under the
   exclusive guard — so a database with a large identified or hyper relation still pays O(its
   state) per commit *for that relation*, and its readers are blocked for that long. The same
@@ -3697,7 +3698,7 @@ No new dependencies (`OnceLock`, `BTreeMap`/`BTreeSet` are `std`).
    newest→oldest; rows: `levels_row` already does it in pure Rust; columns: `mxv` per level
    with a decided set, as `WorkingStructuralRelation::col_indices` already does; batched
    frontier `vxm`: complement-masked per level — `traversal.rs`/`nodus-algo` would need it).
-3. **The other relation kinds** onto levels (see Scope).
+3. **The other relation kinds** onto levels (see Scope) — done in §25.
 4. **Scale:** the design asks for measurements at 10⁷–10⁸ edges; done here to 10⁶.
 5. **Level epochs across checkpoint/recovery:** a loaded snapshot's levels restart at epoch 1;
    nothing depends on epoch values yet, but a Stage 2 that does will need to persist them.
@@ -3718,3 +3719,430 @@ No new dependencies (`OnceLock`, `BTreeMap`/`BTreeSet` are `std`).
 5. **`GrB_Global_get_VOID` added to the `graphblas-sys` allow-list** — the first new symbol
    since T-011's allow-list rationale; recorded here so §4's "only what the safe core needs"
    framing is updated by whoever next touches it.
+
+## 25. Immutable levels, Stage 1, for `IdentifiedRelation` and `HyperRelation` (D-15'/D-16') — `nodus-core`
+
+This section moves **`IdentifiedRelation` and `HyperRelation` onto immutable levels with the same
+Stage 1 policy (compact after every commit)**, so that **all three relation kinds now go through
+the level path on every commit and no relation kind uses `dup_to_owned` or `container::publish` on
+the commit path** (grep below). Stage 2 (size-tiering + the tombstone newest-wins read path) is
+still **not built**, by instruction. `crates/graphblas`/`graphblas-sys` were not touched.
+
+### The five hard guardrails — how each is met for the two new kinds, and demonstrated
+
+None needed breaking. What is new relative to §24, per guardrail:
+
+1. **No structure whose sole content is "pending changes to a base."** Both new kinds reuse
+   §24's transaction write-set framing exactly, through one shared type:
+   `level::WorkingLevels<V>` — the published base `Vec<Arc<Level<V>>>` (read in place) plus
+   **this transaction's** net `BTreeMap<(row, col), Option<V>>` (`Some(v)` = present after with
+   value `v`, `None` = deleted), consumed once by `WorkingLevels::publish` to build a peer
+   level, then dropped. `WorkingStructuralRelation` is now a thin wrapper over it (no second
+   copy of the write-set logic), `WorkingHyperRelation` holds one per role, and
+   `WorkingIdentifiedRelation` holds one for its representative matrix **plus the side-table
+   half of the same transaction**: `adds[(s,t)]` (edges this commit added), `removes[(s,t)]`
+   (base edges it removed), over an `Arc<SideTables>` base read in place. **The side tables
+   (`by_st`/`by_ts`) are plain Rust `HashMap`s, not a second matrix** — stated in `SideTables`'
+   doc comment: not same-dimension with anything, not a GraphBLAS object, never
+   synchronized into by matrix arithmetic; at publish a *new* `SideTables` is built in Rust and
+   the old `Arc` drops when unreferenced.
+2. **No trigger expressed as a configurable count of pending changes.** Unchanged: no count,
+   no knob; every kind merges on every commit unconditionally
+   (`WorkingLevels::publish`, the one place policy lives).
+3. **No matrix-matrix addition/subtraction on the write path.** The merge is still the Rust
+   merge-join, now generic over the value type (below). **Demonstrated:** over the *code* lines
+   of this task's whole diff (`git diff ef809ce -- crates | grep '^+' | grep -vE
+   '^\+\s*(///|//!|//)' | grep -nE 'eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|\.clear\('`)
+   the grep returns exactly two lines, both in **the oracle test's reference model** (the
+   `HashSet::clear()` a test performs on its own `HashMap<(EdgeId, RoleName), HashSet<
+   VertexId>>` to mirror `delete_hyperedge`, the same construction T-023's pre-existing oracle
+   test uses), quoted verbatim below; nothing in engine code. A second grep over the added
+   `nodus-core` code lines for `resize\(|dup_to_owned|\.dup\(|ffi::|GrB_|GxB_|
+   container::publish` returns **nothing** (exit 1): this task adds **no GraphBLAS call at
+   all** — the two new kinds' write paths reach GraphBLAS only through `Level::from_arenas`
+   (the O(1) container load), exactly as structural relations do.
+4. **Nothing "cleared after sync."** Inputs are `Arc<Level>`s and (for identified) an
+   `Arc<SideTables>`; the new snapshot holds only the merged level / new tables; the old ones
+   drop when their last `Arc` (a reader's old `Arc<Snapshot>`) goes. `delete_hyperedge` does
+   not clear a column: it records one delete per present member per role in the write-set,
+   which becomes tombstones resolved at merge.
+5. **No "resize an existing matrix to add a node."** `WorkingLevels::set_dims` is only a
+   number pair; `WorkingHyperRelation::create_hyperedge` grows the column-dimension number and
+   nothing else; every role's emitted level is created at the current `vertex_capacity x
+   edge_capacity` (the oracle test asserts `level dims == capacities` after every commit);
+   untouched roles at smaller dims are reused unchanged only if their dims already match
+   (otherwise re-emitted at the new dims by merge — a copy, not a resize).
+
+**Anything that made me want to break one?** One moment, not acted on: an identified
+relation's side tables are O(edges) to rebuild per touched commit, and the obvious shortcut
+would have been to *mutate* the published `SideTables` in place behind the `Arc` (a
+`Mutex<SideTables>` shared across snapshots) — cheap, and a textbook violation of "nothing is
+modified after publication" (and of MVCC: a pinned reader would see later commits' edges). The
+tables are instead `Arc`-shared and rebuilt by clone-and-apply, which is the same O(state)
+order as the level merge Stage 1 already pays; the Stage 2 route (per-level side-table deltas
+merged newest-wins alongside the level merge) is noted below. Nothing else came close.
+
+### What's built
+
+**`crates/nodus-core/src/level.rs`** (generalised, no logic forked):
+
+- **`LevelValue`** trait (`GraphBlasType + PartialEq + Debug`, `const ISO: bool`,
+  `iso_value()`), implemented for `bool` (`ISO = true`, one stored `true`) and for
+  `relation::EdgeIdRaw` (`ISO = false`, one value per entry). **`Level<V: LevelValue = bool>`**:
+  `adds: PublishedMatrix<V>`, `tombstones: Option<PublishedMatrix<bool>>` (tombstones stay
+  structural — a deletion has no value), `epoch`, and **`nrows`/`ncols`** instead of `dim`
+  (hyper-relation roles are `vertices x hyperedges`; `dim()` remains for square levels,
+  debug-asserting squareness). `Level::adds_value(r, c)` and `levels_value(..)` are the
+  pure-Rust value reads (arena `Ax`, iso-aware).
+- **`LevelCsr<V>`** gains `adds_ax: Vec<V>` (empty when `V::ISO`); `from_sorted_writes(nrows,
+  ncols, epoch, writes: Item = ((r, c), Option<V>))`. `Level::arenas_from_csr` passes
+  `&[iso_value]`/`iso = true` or the full `adds_ax`/`iso = false` to `CsrArena::from_csr`,
+  which already accepted a per-entry `ax` (§24 anticipated this).
+- **The valued merge is the same merge.** The per-row newest-wins rule was factored into one
+  private `merge_row<V>` used by both `merge_levels` and `levels_row` (§24 had a second copy of
+  the loop in `levels_row`; it is gone). When an add wins for `(r, c)`, `merge_row` emits the
+  **winning (newest) level's value** (`adds.val(p)` off that level's arena or Rust CSR). For
+  `bool` nothing is emitted into `adds_ax`. `RowSource<'a, V>` carries `ax` and reads
+  iso-vs-per-entry off the arena's own `is_iso()`.
+- **`WorkingLevels<V>`** (moved here from `relation.rs`'s `WorkingStructuralRelation`
+  internals, generalised): `record_add(r, c, v)` nets against `base_value(r, c) == Some(v)` (so
+  for a valued level, re-recording the base's own representative leaves no entry, and a
+  *changed* representative is an add that overrides at merge), `record_delete`, `row` (pure
+  Rust), `col` (`bool` only: `mxv` on the base level under the shared guard + write-set), and
+  **`publish(epoch, guard, stats) -> PublishedLevels { levels, merged }`** — §24's Stage 1
+  commit path verbatim (reuse the base `Arc<Level>` if no writes and dims match; else CSR build
+  + `merge_levels` + `arenas_from_csr` outside the guard, `from_arenas` inside it).
+  `published_row`/`published_column` are the one-hot `vxm`/`mxv` helpers all read paths share.
+  `CommitStats` lives here now (`pub use`d from `relation`); `relations_merged`/`relations_reused`
+  count relations of any kind (a hyper-relation counts merged if any role merged).
+
+**`crates/nodus-core/src/relation.rs`:**
+
+- `WorkingStructuralRelation` is `{ levels: WorkingLevels<bool>, guard }` — same API, same
+  behaviour, oracle/MVCC tests unchanged and passing.
+- **`EdgeIdRaw` is now `pub`** (it is the value type of an identified relation's levels, which
+  appear in `PublishedIdentifiedRelation::levels()`); `impl LevelValue for EdgeIdRaw`.
+- **`SideTables`** (private): `by_st`/`by_ts` with `insert`/`remove`/`list`/`representative`/
+  `remove_vertex`/neighbour/degree/`edges` — the maps `IdentifiedRelation` used inline,
+  factored so the standalone, published and working forms share one implementation.
+- **`PublishedIdentifiedRelation`** = `{ levels: Vec<Arc<Level<EdgeIdRaw>>>, capacity, tables:
+  Arc<SideTables>, guard }`. Read API unchanged (all side-table reads); added `levels()`,
+  `matrix()` (the compacted level's `UINT64` adds), `representative(s, t)` (pure-Rust arena
+  read), `matrix_representative(s, t)` (a real `PublishedMatrix::extract_element` under the
+  shared guard — exists so tests check the container-loaded matrix, not just the arena, agrees
+  with the tables), `to_working()` (O(#levels) `Arc` clones + one `Arc` clone of the tables,
+  **no GraphBLAS call**).
+- **`WorkingIdentifiedRelation`** — same method names as `IdentifiedRelation`
+  (`add_edge(&verts, &mut edges, s, t) -> EdgeId`, `remove_edge(.., edge) -> bool`,
+  `edges_between`, `has_edge`, `neighbours_*`, `degree_*`, `on_vertex_deleted`, `capacity`).
+  **Representative tracking is eager:** after every op on `(s, t)` the pair's current list
+  (`base list − removes ++ adds`, insertion order preserved) is recomputed and its last element
+  recorded into the valued write-set (`record_add(s, t, rep)`), or `record_delete(s, t)` if the
+  list is empty. So: adding a parallel edge changes the representative → a valued add that
+  overrides the base cell at merge; removing the representative while parallel edges remain →
+  the previous edge becomes representative → a valued add; removing a *non*-representative
+  edge → the tables change but the matrix does not (the level `Arc` is reused, the tables are
+  rebuilt, the relation counts as merged in `CommitStats`); removing the last edge → a tombstone.
+  Multi-edge semantics are byte-for-byte those of `IdentifiedRelation` (`edges_between` order
+  included), which is what the oracle tests check. `from_relation(&IdentifiedRelation)` adopts a
+  standalone relation's edges as this commit's write-set reading only its side tables (no
+  `extractTuples`, no GraphBLAS call).
+- **`publish`:** the matrix through `WorkingLevels::publish`; the tables reused (`Arc`) if
+  untouched, else **a new `SideTables` built in Rust** by cloning the base and applying
+  `removes` then `adds` (newest wins per edge id; the order matches `current_list`). This clone
+  is O(edges) — stated plainly: at Stage 1 it is the same order as the level merge it runs
+  beside, and it dominates the identified commit time at 10⁶ edges (timing below).
+- Removed: `StructuralRelation::publish`, `IdentifiedRelation::publish`,
+  `PublishedIdentifiedRelation::to_mutable` (the `container::publish`/`dup_to_owned` routes;
+  the first had zero callers since §24).
+
+**`crates/nodus-core/src/hyper_relation.rs`:**
+
+- **Per-role level lists** (the choice the task left open, documented in
+  `PublishedHyperRelation`'s doc comment): `PublishedHyperRelation = { role_levels:
+  HashMap<String, Vec<Arc<Level<bool>>>>, role_order, vertex_capacity, edge_capacity, guard }`.
+  Each role's `H_{T,r}` is its own relation-shaped object with the same read primitives and the
+  same merge, so a role reuses `WorkingLevels`/`merge_levels` directly, rectangular; roles are
+  tied only by the shared column dimension and the shared `EdgeId` space. A level holding one
+  CSR per role would have needed a new level type and a new merge driver for no gain. Read API
+  unchanged (`is_member`/`incident`/`members` now read the role's compacted level's adds);
+  `role_matrix(role)` still returns that matrix so **`nodus-store`'s checkpoint writer is
+  unchanged**; added `role_levels(role)`, `to_working()`.
+- **`WorkingHyperRelation`** — same method names as `HyperRelation`. `create_hyperedge(&mut
+  edges)` mints from the caller's **shared** `EdgeSlotAllocator` (D-12 preserved: same call,
+  same instance as `WorkingIdentifiedRelation::add_edge`; `hyper_relation::tests::
+  shares_the_same_edge_id_space_as_binary_edges` still passes) and grows `edge_capacity` as a
+  number. `add_member`/`remove_member` are one write-set entry (`remove_member` → a single
+  tombstone in that role's level). **`delete_hyperedge`** reads the hyperedge's column in every
+  role (write-set + `mxv` on the base level under the shared guard) and records a delete per
+  present member — one tombstone per member per role in the levels this commit produces.
+  `on_vertex_deleted` records deletes for the vertex's row in every role. `from_relation(&
+  HyperRelation)` adopts a standalone relation via the new `HyperRelation::role_entries()`
+  (`extractTuples` per role, under the shared guard; type alias `RoleEntries`).
+- **`publish`:** each role through `WorkingLevels::publish` independently, so **an untouched
+  role of a touched hyper-relation reuses its `Arc<Level>`** (asserted by `Arc::ptr_eq` in
+  `untouched_hyper_relation_and_untouched_roles_reuse_their_arc_levels`).
+- Removed: `HyperRelation::publish`, `PublishedHyperRelation::to_mutable`. Added
+  `impl From<RelationError> for HyperRelationError` (the shared level machinery reports through
+  `RelationError`).
+
+**`crates/nodus-core/src/snapshot.rs`:** `Snapshot::to_working(&self)` (no `Context`; **no
+GraphBLAS call for any kind**); `WorkingSnapshot` holds `WorkingIdentifiedRelation`/
+`WorkingHyperRelation`; `insert_identified`/`insert_hyper` adopt via `from_relation`;
+`publish_with_stats` routes all three kinds through their Stage 1 `publish`. `Database::commit`'s
+doc comment now states the Stage 1 cost model for all kinds. The module doc comment's stale
+"naive form, dup every relation" description was rewritten.
+
+### Commit path — confirmed: no `dup_to_owned`/`container::publish` on it
+
+```
+$ grep -rn 'dup_to_owned\|container::publish\|to_mutable' crates/nodus-core/src crates/nodus-store/src crates/nodus-algo/src | grep -vE ':\s*(///|//!|//)'
+crates/nodus-algo/src/comembership.rs:87:    let matrix_a = hyper.role_matrix(role_a).expect("role checked above").dup_to_owned(&ctx)?;
+crates/nodus-algo/src/comembership.rs:88:    let matrix_b = hyper.role_matrix(role_b).expect("role checked above").dup_to_owned(&ctx)?;
+```
+Both remaining hits are `nodus-algo`'s **read-side** D-13'' matrix-form co-membership
+(`comembership_matrix_set`, pre-existing, §22/§23): a query executor duplicating two published
+role matrices to run `mxm` on the copies. Not a commit path; not touched. `nodus-core` and
+`nodus-store` contain **no** `dup_to_owned`, `container::publish`, or `to_mutable` in code
+(the only `GrB_Matrix_dup` left in `nodus-core` is `try_clone` on the three standalone
+owned-matrix types, D-14's pre-existing test helper, not called by `commit`).
+
+### Guardrail grep over this task's added code lines (verbatim)
+
+```
+$ git diff ef809ce -- crates | grep '^+' | grep -vE '^\+\s*(///|//!|//)' | grep -nE 'eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|\.clear\('
+1837:+                                        next.get_mut(&(e, role)).unwrap().clear();
+2096:+                                            next.get_mut(&(e, r)).unwrap().clear();
+```
+Both are `HashSet::clear()` on the **test oracle's own reference map** (`next: HashMap<(EdgeId,
+&str), HashSet<VertexId>>`), in `oracle_hyper_level_commits_match_reference_across_60_seeds` and
+the hyper MVCC test's writer — the test-side mirror of `delete_hyperedge`, the same shape T-023's
+pre-existing `oracle_matches_reference_hashmap_across_50_seeds` uses. Neither line is engine
+code; the engine's `delete_hyperedge` records write-set deletes and clears nothing.
+
+```
+$ git diff ef809ce -- crates/nodus-core | grep '^+' | grep -vE '^\+\s*(///|//!|//)' | grep -nE 'resize\(|dup_to_owned|\.dup\(|ffi::|GrB_|GxB_|container::publish'
+(no output, exit 1)
+```
+
+### Measured commit latency and guarded fraction (informational, this machine, single run each)
+
+`snapshot::tests::timing_identified_and_hyper_commit_guarded_fraction_at_scale` (new), next to
+§24's structural test. Identified: N edges over N/10 vertices bulk-loaded in one commit, then a
+single-edge `add_edge` commit and a single-edge `remove_edge` commit. Hyper: N memberships over
+N/10 hyperedges, two roles, then a single `add_member` commit (one role merged) and a
+`delete_hyperedge` commit (both roles merged). `guarded` = time the database-wide exclusive
+guard was held; `unguarded` = Rust CSR build + merge + memcpy (+ for identified, the side-table
+clone-and-apply).
+
+```
+$ cargo test --release -p nodus-core --lib -- --test-threads=1 --nocapture timing_
+[timing] bulk-load commit: total=53.037583ms merge+copy(unguarded)=1.184333ms guarded=195.083µs (0.368% of total)
+[timing] single-edge ADD commit @ nnz=100000: total=913.125µs merge+copy(unguarded)=898.166µs guarded=1.875µs (0.205% of total)
+[timing] single-edge DELETE commit @ nnz=100001: total=877.834µs merge+copy(unguarded)=871.75µs guarded=1.375µs (0.157% of total)
+[timing/identified] edges=100000 vertices=10000 pairs=99941 (profile: release)
+[timing/identified] bulk-load commit: total=71.031833ms merge+copy+tables(unguarded)=17.090708ms guarded=7.125µs (0.010% of total)
+[timing/identified] single-edge ADD commit @ edges=100000: total=7.212ms merge+copy+tables(unguarded)=7.114625ms guarded=5.042µs (0.070% of total)
+[timing/identified] single-edge REMOVE commit @ edges=100001: total=3.559208ms merge+copy+tables(unguarded)=3.537333ms guarded=3.709µs (0.104% of total)
+[timing/hyper] memberships=100000 hyperedges=10000 vertices=10000 roles=2 (profile: release)
+[timing/hyper] bulk-load commit: total=27.229292ms merge+copy(unguarded)=913.792µs guarded=4.75µs (0.017% of total)
+[timing/hyper] single-member ADD commit (one role merged) @ nnz=100000: total=438.708µs merge+copy(unguarded)=431.25µs guarded=1.167µs (0.266% of total)
+[timing/hyper] DELETE-HYPEREDGE commit (7 members, both roles merged) @ nnz=100001: total=1.533375ms merge+copy(unguarded)=918.709µs guarded=2.459µs (0.160% of total)
+
+$ NODUS_TIMING_LARGE=1 cargo test --release -p nodus-core --lib -- --test-threads=1 --nocapture timing_
+[timing] bulk-load commit: total=421.413459ms merge+copy(unguarded)=15.481459ms guarded=37µs (0.009% of total)
+[timing] single-edge ADD commit @ nnz=1000000: total=7.675125ms merge+copy(unguarded)=7.611333ms guarded=5µs (0.065% of total)
+[timing] single-edge DELETE commit @ nnz=1000001: total=6.565291ms merge+copy(unguarded)=6.547ms guarded=2.5µs (0.038% of total)
+[timing/identified] bulk-load commit: total=1.204046375s merge+copy+tables(unguarded)=283.710833ms guarded=8.75µs (0.001% of total)
+[timing/identified] single-edge ADD commit @ edges=1000000: total=108.106ms merge+copy+tables(unguarded)=107.507208ms guarded=8.834µs (0.008% of total)
+[timing/identified] single-edge REMOVE commit @ edges=1000001: total=39.646292ms merge+copy+tables(unguarded)=39.451208ms guarded=7.958µs (0.020% of total)
+[timing/hyper] memberships=1000000 hyperedges=100000 vertices=100000 roles=2 (profile: release)
+[timing/hyper] bulk-load commit: total=435.90675ms merge+copy(unguarded)=16.690708ms guarded=14.209µs (0.003% of total)
+[timing/hyper] single-member ADD commit (one role merged) @ nnz=1000000: total=4.03325ms merge+copy(unguarded)=3.999041ms guarded=4.667µs (0.116% of total)
+[timing/hyper] DELETE-HYPEREDGE commit (13 members, both roles merged) @ nnz=1000001: total=14.973334ms merge+copy(unguarded)=8.511917ms guarded=4.416µs (0.029% of total)
+```
+
+Debug profile (default `cargo test`), 10⁵: identified single-edge add `total=29.96ms,
+guarded=11.25µs (0.038%)`, remove `23.45ms / 8µs (0.034%)`; hyper single-member add
+`5.47ms / 4.0µs (0.074%)`, delete-hyperedge `11.37ms / 3.5µs (0.031%)`.
+
+Reading these honestly: **for every kind, readers are blocked for ~1–9 µs per touched
+level list per commit, independent of nnz — 0.01–0.27 % of a single-change commit.** The
+structural figures are unchanged from §24 within noise (the refactor onto `WorkingLevels` cost
+nothing measurable). Two things the identified numbers say plainly: (a) the valued merge writes
+an 8-byte value per entry (non-iso `Ax`), so its merge+memcpy is heavier than the iso `bool`
+one; and (b) **the side-table clone-and-apply dominates an identified commit at 10⁶ edges**
+(~108 ms for a one-edge add versus ~8 ms for the structural merge at the same size — a
+`HashMap<u64, HashMap<u64, Vec<EdgeId>>>` of 10⁶ entries is far more expensive to clone than a
+CSR is to merge). That is a Stage 1 cost by construction, not a guard cost (the guard fraction
+is 0.008 %), and it is the strongest argument in this section for Stage 2's per-level
+side-table deltas (below). The hyper `delete_hyperedge` total includes the two `mxv` column
+reads inside the mutation closure (under the *shared* guard, readers not blocked); the
+`unguarded` figure is the merge alone. The design doc asks for 10⁷–10⁸; done here to 10⁶,
+stated rather than extrapolated.
+
+### Tests actually run
+
+New, `crates/nodus-core/src/level.rs` (+3): `merge_rectangular_levels_keeps_both_dimensions`,
+`valued_merge_carries_the_newest_value_for_each_winning_pair` (values overridden / deleted /
+added through a Rust CSR merge, then through a real published non-iso `UINT64` level and back),
+**`valued_merge_matches_newest_wins_oracle_across_seeds`** (60 seeds, 1–5 valued levels deep,
+~50 % deletes, against a `BTreeMap<(r,c), Option<value>>` oracle — the newest value must win).
+The pre-existing 6 level tests pass against the generic code.
+
+New, `crates/nodus-core/src/snapshot.rs` (+7):
+- **`oracle_identified_level_commits_match_reference_across_60_seeds`** (mandatory): 60 seeds ×
+  14 commits × 24 ops against an independent `HashMap<(VertexId, VertexId), Vec<EdgeId>>` —
+  adds 40 %, removals 40 % (of the **first / last (representative) / a middle** parallel edge,
+  plus bogus and double removals), in-commit reads 20 % (`edges_between`/`has_edge`/
+  `neighbours_*`/`degree_*` over base + write-set); ~25 % of commits end with an
+  `on_vertex_deleted` cascade; ~12 % are empty. After **every** commit the published relation is
+  checked for every pair — `edges_between` **in order**, `has_edge`, `representative` (arena)
+  and **`matrix_representative` (GraphBLAS `extractElement` on the published `UINT64` level)**
+  both equal to the reference list's last element — and for every vertex `neighbours_out/in`
+  and `degree_out/in` (parallel edges counted); the level's `nnz` must equal the number of
+  present pairs; a never-touched identified relation is asserted reused every commit.
+- **`oracle_hyper_level_commits_match_reference_across_60_seeds`** (mandatory): 60 seeds × 14
+  commits × 22 ops against `HashMap<(EdgeId, RoleName), HashSet<VertexId>>` — `create_hyperedge`
+  17 %, `add_member` 33 %, `remove_member` 25 %, **`delete_hyperedge` 17 %** (cascade across both
+  roles), in-commit reads 8 %; vertex cascades and empty commits as above. After every commit:
+  `members` (real `mxv`) and `is_member` (real `extractElement`) for **every hyperedge ever
+  created × role × vertex** (deleted hyperedges must be empty in every role), `incident` (real
+  `vxm`) for every vertex × role, exactly one level per role, level dims == capacities, level
+  `nnz` == reference membership count per role; the untouched hyper-relation reused.
+- **`identified_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_
+  own_level`** and **`hyper_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_
+  exactly_its_own_levels`** (the MVCC property, §24's shape): 20 iterations × (4 reader threads
+  pinning one `Arc<Snapshot>` each, 40 rounds of real accessors on it — identified:
+  `edges_between`/`neighbours_out` + `matrix_representative` (GraphBLAS); hyper: `members`/
+  `is_member`/`incident` (all GraphBLAS) — while a writer does 25 commits of adds + removals,
+  and for hyper also `delete_hyperedge`); each pinned snapshot checked against the exact
+  reference captured when taken; fresh snapshots checked against the writer's log by epoch;
+  final state checked exhaustively.
+- `untouched_identified_relation_reuses_its_arc_level_touched_one_gets_a_new_level`
+  (`Arc::ptr_eq` on levels; pinned old level/tables still correct through GraphBLAS; **the
+  remove-non-representative case** reuses the level `Arc` but publishes new tables and counts as
+  merged; removing the representative afterwards tombstones the pair) and
+  `untouched_hyper_relation_and_untouched_roles_reuse_their_arc_levels` (`Arc::ptr_eq` per role:
+  an untouched *role* of a touched hyper-relation is reused; `delete_hyperedge` republishes both
+  roles).
+- `timing_identified_and_hyper_commit_guarded_fraction_at_scale` (above; asserts structure and
+  `guarded < total/2`).
+
+**Mutation checks (run, then reverted, not committed):** with `WorkingIdentifiedRelation::
+sync_cell` changed to take the *first* edge as representative, the identified oracle fails at
+its first check; with `delete_hyperedge` changed to clear only the first role, the hyper oracle
+fails at its first check. Both oracles bite.
+
+Pre-existing, unchanged and passing: `relation::tests::oracle_identified_matches_reference_
+hashmap_across_50_seeds` (the regression net the task named), `hyper_relation::tests::oracle_
+matches_reference_hashmap_across_50_seeds`, all §24 structural level tests, T-034's
+`readers_share_one_arc_snapshot_*`, `nodus-algo`'s 8 + 13 golden queries (which build a hyper
+relation through `hyper_mut` and query it), and **`nodus-store`'s
+`save_then_load_round_trips_an_equivalent_snapshot`** (identified relation with a parallel edge,
+two-role hyper-relation) — unchanged source, passing.
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.41s
+
+$ cargo test --workspace -- --test-threads=1
+test result: ok. 39 passed; 0 failed; ...   (graphblas, unchanged)
+test result: ok. 1 passed;  0 failed; ...   (graphblas matrix_ffi_roundtrip)
+test result: ok. 1 passed;  0 failed; ...   (graphblas-sys bindings_up_to_date)
+test result: ok. 8 passed;  0 failed; ...   (nodus-algo lib, unchanged)
+test result: ok. 13 passed; 0 failed; ...   (nodus-algo golden_queries, unchanged)
+test result: ok. 78 passed; 0 failed; ...   (nodus-core -- was 68; +3 level.rs, +7 snapshot.rs)
+test result: ok. 40 passed; 0 failed; ...   (nodus-store, unchanged -- checkpoint round-trips all three kinds through levels)
+```
+
+Flakiness: the four oracle tests (structural/identified/hyper/valued-merge), the three MVCC
+tests, T-034's `readers_share_one_arc_snapshot_*`, and the three `untouched_*` reuse tests
+re-run **6 consecutive times, 6/6 `20 passed; 0 failed`** (the filter also matches the older
+relation/hyper/traversal oracles), plus three full-workspace runs and the three release timing
+runs.
+
+```
+$ cargo clippy -p nodus-core -p nodus-algo -p nodus-store --all-targets
+```
+Identical to the documented baseline: 4× `&PathBuf` (graphblas-sys build.rs), 5× undocumented
+unsafe (graphblas `impl_graphblas_type!` expansion + generated bindings). Findings this task
+introduced during development (`type_complexity` on `role_entries`'s return type → the
+`RoleEntries` alias; several `useless_conversion` `.into_iter()` in level tests) were fixed
+before commit. **Zero warnings from `nodus-core`/`nodus-algo`/`nodus-store` source.**
+
+```
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+```
+No new dependencies.
+
+### Checkpoint compatibility
+
+**On-disk format unchanged; `FORMAT_VERSION` not bumped.** With one level per relation
+(structural, identified) and one level per role (hyper), `PublishedStructuralRelation::matrix()`,
+`PublishedIdentifiedRelation::edges()` and `PublishedHyperRelation::role_matrix(role)` yield
+exactly what the writer streamed before; load still goes `from_entries`/`from_edges`/
+`from_role_entries` → `insert_*` → `publish`, now adopting the rebuilt relation as the loading
+commit's write-set. `nodus-store/src/checkpoint.rs` was not edited.
+
+### Caller-visible changes (every one)
+
+- `WorkingSnapshot::identified(name)`/`identified_mut(name)` return
+  `&WorkingIdentifiedRelation`/`&mut WorkingIdentifiedRelation`; `hyper(name)`/`hyper_mut(name)`
+  return `&WorkingHyperRelation`/`&mut WorkingHyperRelation`. Method names and semantics match
+  the standalone types, so no call site in the workspace changed (`nodus-store`'s checkpoint
+  fixture and `nodus-algo`'s golden queries compile unchanged). A caller naming the types would
+  change them.
+- `Snapshot::to_working(&self)` — no `Context` parameter, no `Result` (nothing can fail).
+- Removed: `PublishedIdentifiedRelation::to_mutable`, `PublishedHyperRelation::to_mutable`,
+  `IdentifiedRelation::publish`, `HyperRelation::publish`, `StructuralRelation::publish`.
+- `Level::from_published(adds, epoch, nrows, ncols)` (was `dim`); `LevelCsr` has
+  `nrows`/`ncols`/`adds_ax` (was `dim`); `LevelCsr::from_sorted_writes(nrows, ncols, epoch,
+  writes)` takes `((r, c), Option<V>)` items (was `(&(r, c), &bool)`);
+  `merge_levels(inputs, nrows, ncols, epoch, older)` (was `dim`); `RowSource::Rust` has an `ax`
+  field. `Level`/`LevelCsr`/`RowSource`/`LevelInput` default their type parameter to `bool`.
+- Additive: `LevelValue`, `WorkingLevels`, `PublishedLevels`, `levels_value`,
+  `published_row`/`published_column`, `Level::{nrows, ncols, adds_value}`,
+  `LevelCsr::adds_entries`, `EdgeIdRaw` (pub), `PublishedIdentifiedRelation::{levels, matrix,
+  representative, matrix_representative, to_working}`, `WorkingIdentifiedRelation`,
+  `IdentifiedRelation::edges`, `PublishedHyperRelation::{role_levels, to_working}`,
+  `WorkingHyperRelation`, `HyperRelation::role_entries`, `RoleEntries`,
+  `From<RelationError> for HyperRelationError`; `CommitStats` is defined in `level` and
+  re-exported from `relation`.
+
+### What Stage 2 still needs (in addition to §24's list, which stands)
+
+1. **Identified side tables per level.** Today the published tables are one complete
+   `Arc<SideTables>` rebuilt by clone-and-apply per touched commit — correct, O(edges), and the
+   dominant cost of an identified commit at 10⁶ (above). Stage 2's level list needs the
+   side-table counterpart: each level carries its own `(s, t) -> [EdgeId]` adds and per-edge
+   removes, and `edges_between` merges them newest-wins across levels the way `levels_row` does
+   for columns; the full tables are then only materialised at a full compaction.
+2. **Per-role read path for hyper-relations** over several levels (`is_member`/`incident`/
+   `members` read `compacted(role)` today; `WorkingLevels::col` already has the newest-wins
+   column loop for `bool` levels).
+3. **Valued point lookups over several levels** are already `levels_value` (pure Rust); the
+   GraphBLAS-side `matrix_representative` reads one level and would need the same loop.
+4. **Scale:** 10⁶ here; the design asks for 10⁷–10⁸.
+
+### Decision-worthy items flagged (not edited into `docs/PLAN.md` or `docs/design/0X-*.md`)
+
+1. **Valued levels are not in the design doc's `Level` definition.** 06 §2 writes `adds:
+   PublishedMatrix<bool>`; an identified relation's level is `PublishedMatrix<UINT64>` with a
+   per-entry value and the merge rule "newest level's value wins". Same shape, one extra
+   sentence; worth adding to §2 (and to the D-06 row, whose "tag bit 63" wording §13 already
+   flagged as not implementable).
+3. **Per-role level lists** (vs. one level holding all roles) — a documentation choice; if
+   the design doc's "one BOOL matrix per role" is meant to imply one level list per role, it is
+   satisfied; if it wanted a single per-type level, that is a refactor of `WorkingHyperRelation`
+   only.
+4. **`CommitStats` semantics for a hyper-relation** (merged if any role merged; reused only if
+   every role was) and for an identified relation whose tables changed but whose matrix did not
+   (counted merged). Informational field; stating it so nobody reads `relations_reused` as
+   "nothing about this relation changed".
+5. **`comembership_matrix_set`'s read-side `dup_to_owned`** is now the only `GrB_Matrix_dup`
+   of a published matrix in the workspace. It is a query operator (D-13'' matrix form), not a
+   write path; if the "no dup of published matrices" rule is meant to be absolute it would need
+   `mxm` over `PublishedMatrix` operands (an `ops::mxm_published`), which `graphblas` does not
+   have yet.
