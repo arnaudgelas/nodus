@@ -1557,6 +1557,436 @@ mod tests {
         }
     }
 
+
+    // ---------------------------------------------------------------------------------
+    // D-15'/D-16' Stage 1, `HyperRelation` on per-role levels (`docs/V0-SCAFFOLD-STATUS.md`
+    // §25): oracle-differential, MVCC, level reuse.
+    // ---------------------------------------------------------------------------------
+
+    const HROLES: [&str; 2] = ["buyer", "seller"];
+    type HyRef = std::collections::HashMap<(crate::id::EdgeId, &'static str), std::collections::HashSet<crate::id::VertexId>>;
+
+    /// Every accessor of the published hyper-relation must agree with the reference exactly:
+    /// for every hyperedge ever created (live or deleted) x role, `members` (real `mxv`) and
+    /// `is_member` (real `extractElement`) for every vertex; for every vertex x role,
+    /// `incident` (real `vxm`). A deleted hyperedge has no members in any role.
+    fn assert_hyper_matches(
+        snap: &Snapshot,
+        name: &str,
+        ids: &[crate::id::VertexId],
+        all_hyperedges: &[crate::id::EdgeId],
+        reference: &HyRef,
+        ctx_msg: &str,
+    ) {
+        let verts = snap.vertex_allocator();
+        let edges = snap.edge_allocator();
+        let rel = snap.hyper(name).expect("hyper-relation must exist");
+        for role in HROLES {
+            let levels = rel.role_levels(role).unwrap();
+            assert_eq!(levels.len(), 1, "{ctx_msg}: Stage 1 keeps exactly one level per role");
+            assert!(levels[0].tombstones().is_none(), "{ctx_msg}: no tombstones after compaction");
+            assert_eq!((levels[0].nrows(), levels[0].ncols()), (rel.vertex_capacity(), rel.edge_capacity()), "{ctx_msg}: level dims == capacities");
+            let expected_nnz: u64 = reference.iter().filter(|((_, r), _)| *r == role).map(|(_, set)| set.len() as u64).sum();
+            assert_eq!(levels[0].adds_nnz(), expected_nnz, "{ctx_msg}: level nnz for {role}");
+        }
+        for &e in all_hyperedges {
+            for role in HROLES {
+                let empty = std::collections::HashSet::new();
+                let set = reference.get(&(e, role)).unwrap_or(&empty);
+                let mut expected: Vec<_> = set.iter().copied().collect();
+                expected.sort();
+                let mut got = rel.members(verts, edges, e, role).unwrap();
+                got.sort();
+                assert_eq!(got, expected, "{ctx_msg}: members({e:?}, {role})");
+                for &v in ids {
+                    assert_eq!(rel.is_member(verts, edges, e, role, v).unwrap(), set.contains(&v), "{ctx_msg}: is_member({e:?}, {role}, {v:?})");
+                }
+            }
+        }
+        for &v in ids {
+            for role in HROLES {
+                let mut expected: Vec<_> = all_hyperedges
+                    .iter()
+                    .copied()
+                    .filter(|e| reference.get(&(*e, role)).is_some_and(|s| s.contains(&v)))
+                    .collect();
+                expected.sort();
+                let mut got = rel.incident(verts, edges, v, role).unwrap();
+                got.sort();
+                assert_eq!(got, expected, "{ctx_msg}: incident({v:?}, {role})");
+            }
+        }
+    }
+
+    /// **Mandatory per the design doc:** randomized hyperedge/membership commits against the
+    /// level-based `Database` and an independent `HashMap<(EdgeId, RoleName),
+    /// HashSet<VertexId>>` reference, every accessor checked after every commit, 60 fixed
+    /// seeds, heavy on deletions: `remove_member` (a single tombstone in one role) and
+    /// `delete_hyperedge` (a tombstone per member per role, the cross-role cascade) together
+    /// outweigh adds; hyperedges created and deleted within one commit; memberships removed
+    /// in the commit that added them; in-commit reads over base + write-set; occasional
+    /// vertex-delete cascades; a never-touched hyper-relation rides along to exercise the
+    /// untouched-`Arc` reuse path.
+    #[test]
+    fn oracle_hyper_level_commits_match_reference_across_60_seeds() {
+        const SEEDS: u64 = 60;
+        const VERTICES: usize = 7;
+        const COMMITS: usize = 14;
+        const OPS_PER_COMMIT: usize = 22;
+
+        for seed in 0..SEEDS {
+            let mut rng = Lcg(0x4E5E_3000_0000_0000u64 ^ seed);
+            let db = Database::new();
+            let ctx = Context::new();
+            let mut ids = Vec::new();
+            db.commit(|w| {
+                w.insert_hyper("h", HyperRelation::new(&ctx, &HROLES).unwrap())?;
+                w.insert_hyper("untouched", HyperRelation::new(&ctx, &HROLES).unwrap())?;
+                for _ in 0..VERTICES {
+                    ids.push(w.vertex_allocator_mut().allocate_id());
+                }
+                Ok(())
+            })
+            .unwrap();
+            let mut reference: HyRef = HyRef::new();
+            let mut all_hyperedges: Vec<crate::id::EdgeId> = Vec::new();
+            let mut live: Vec<crate::id::EdgeId> = Vec::new();
+
+            for commit_no in 0..COMMITS {
+                let mut next = reference.clone();
+                let mut next_live = live.clone();
+                let mut created = Vec::new();
+                let ops = if rng.below(8) == 0 { 0 } else { OPS_PER_COMMIT };
+                let mut cascade = None;
+                let stats = db
+                    .commit_with_stats(|w| {
+                        let verts = w.vertex_allocator().clone();
+                        let mut edges = w.edge_allocator().clone();
+                        let rel = w.hyper_mut("h").unwrap();
+                        for _ in 0..ops {
+                            match rng.below(12) {
+                                0 | 1 => {
+                                    let e = rel.create_hyperedge(&mut edges).unwrap();
+                                    for role in HROLES {
+                                        next.insert((e, role), std::collections::HashSet::new());
+                                    }
+                                    next_live.push(e);
+                                    created.push(e);
+                                }
+                                2..=5 if !next_live.is_empty() => {
+                                    let e = next_live[rng.below(next_live.len())];
+                                    let role = HROLES[rng.below(2)];
+                                    let v = ids[rng.below(VERTICES)];
+                                    let added = rel.add_member(&verts, &edges, e, role, v).unwrap();
+                                    assert_eq!(added, next.get_mut(&(e, role)).unwrap().insert(v), "seed {seed}: add_member return");
+                                }
+                                6..=8 if !next_live.is_empty() => {
+                                    let e = next_live[rng.below(next_live.len())];
+                                    let role = HROLES[rng.below(2)];
+                                    let v = ids[rng.below(VERTICES)];
+                                    let removed = rel.remove_member(&verts, &edges, e, role, v).unwrap();
+                                    assert_eq!(removed, next.get_mut(&(e, role)).unwrap().remove(&v), "seed {seed}: remove_member return");
+                                }
+                                9 | 10 if !next_live.is_empty() => {
+                                    let i = rng.below(next_live.len());
+                                    let e = next_live.remove(i);
+                                    rel.delete_hyperedge(&edges, e).unwrap();
+                                    for role in HROLES {
+                                        next.get_mut(&(e, role)).unwrap().clear();
+                                    }
+                                }
+                                _ => {
+                                    if let Some(&e) = next_live.get(rng.below(next_live.len().max(1))) {
+                                        let role = HROLES[rng.below(2)];
+                                        let v = ids[rng.below(VERTICES)];
+                                        let set = &next[&(e, role)];
+                                        assert_eq!(rel.is_member(&verts, &edges, e, role, v).unwrap(), set.contains(&v), "seed {seed}: in-commit is_member");
+                                        let mut got = rel.members(&verts, &edges, e, role).unwrap();
+                                        got.sort();
+                                        let mut exp: Vec<_> = set.iter().copied().collect();
+                                        exp.sort();
+                                        assert_eq!(got, exp, "seed {seed}: in-commit members");
+                                        let mut got = rel.incident(&verts, &edges, v, role).unwrap();
+                                        got.sort();
+                                        let mut exp: Vec<_> = next_live.iter().copied().filter(|x| next[&(*x, role)].contains(&v)).collect();
+                                        exp.sort();
+                                        assert_eq!(got, exp, "seed {seed}: in-commit incident");
+                                    }
+                                }
+                            }
+                        }
+                        if ops > 0 && rng.below(4) == 0 {
+                            let v = ids[rng.below(VERTICES)];
+                            let slot = verts.resolve(v).unwrap();
+                            rel.on_vertex_deleted(slot).unwrap();
+                            for set in next.values_mut() {
+                                set.remove(&v);
+                            }
+                            cascade = Some(v);
+                        }
+                        *w.edge_allocator_mut() = edges;
+                        Ok(())
+                    })
+                    .unwrap();
+                reference = next;
+                live = next_live;
+                all_hyperedges.extend(created);
+                let snap = db.read();
+                let msg = format!("seed {seed}, commit {commit_no}, cascade {cascade:?}");
+                assert_hyper_matches(&snap, "h", &ids, &all_hyperedges, &reference, &msg);
+                assert_eq!(snap.epoch(), commit_no as u64 + 2, "{msg}: epoch");
+                assert!(stats.relations_reused >= 1, "{msg}: untouched hyper-relation must be reused");
+            }
+        }
+    }
+
+    /// Untouched hyper-relations -- and untouched *roles* of a touched one -- share their
+    /// `Arc<Level>` with the previous snapshot; a touched role gets a brand-new level while
+    /// the old one stays intact (and still answers through real `mxv`) for whoever holds it.
+    #[test]
+    fn untouched_hyper_relation_and_untouched_roles_reuse_their_arc_levels() {
+        let db = Database::new();
+        let ctx = Context::new();
+        let mut xy = None;
+        let mut sale = None;
+        db.commit(|w| {
+            w.insert_hyper("a", HyperRelation::new(&ctx, &HROLES).unwrap())?;
+            w.insert_hyper("b", HyperRelation::new(&ctx, &HROLES).unwrap())?;
+            let x = w.vertex_allocator_mut().allocate_id();
+            let y = w.vertex_allocator_mut().allocate_id();
+            xy = Some((x, y));
+            let mut edges = w.edge_allocator().clone();
+            sale = Some(w.hyper_mut("a").unwrap().create_hyperedge(&mut edges).unwrap());
+            *w.edge_allocator_mut() = edges;
+            Ok(())
+        })
+        .unwrap();
+        let (x, y) = xy.unwrap();
+        let sale = sale.unwrap();
+        let before = db.read();
+        // Touch only the "buyer" role of "a".
+        let stats = db
+            .commit_with_stats(|w| {
+                let verts = w.vertex_allocator().clone();
+                let edges = w.edge_allocator().clone();
+                assert!(w.hyper_mut("a").unwrap().add_member(&verts, &edges, sale, "buyer", x).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        let after = db.read();
+        assert_eq!(stats.relations_merged, 1);
+        assert_eq!(stats.relations_reused, 1);
+        for role in HROLES {
+            assert!(Arc::ptr_eq(&before.hyper("b").unwrap().role_levels(role).unwrap()[0], &after.hyper("b").unwrap().role_levels(role).unwrap()[0]));
+        }
+        assert!(Arc::ptr_eq(&before.hyper("a").unwrap().role_levels("seller").unwrap()[0], &after.hyper("a").unwrap().role_levels("seller").unwrap()[0]), "untouched role reused");
+        assert!(!Arc::ptr_eq(&before.hyper("a").unwrap().role_levels("buyer").unwrap()[0], &after.hyper("a").unwrap().role_levels("buyer").unwrap()[0]), "touched role republished");
+        assert!(before.hyper("a").unwrap().members(before.vertex_allocator(), before.edge_allocator(), sale, "buyer").unwrap().is_empty());
+        assert_eq!(after.hyper("a").unwrap().members(after.vertex_allocator(), after.edge_allocator(), sale, "buyer").unwrap(), vec![x]);
+        assert_eq!(after.hyper("a").unwrap().role_levels("buyer").unwrap()[0].epoch(), 2);
+        assert_eq!(after.hyper("a").unwrap().role_levels("seller").unwrap()[0].epoch(), 1);
+
+        // delete_hyperedge cascades across roles: both roles of "a" get new levels.
+        db.commit(|w| {
+            let verts = w.vertex_allocator().clone();
+            let edges = w.edge_allocator().clone();
+            let rel = w.hyper_mut("a").unwrap();
+            assert!(rel.add_member(&verts, &edges, sale, "seller", y).unwrap());
+            rel.delete_hyperedge(&edges, sale).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let after2 = db.read();
+        for role in HROLES {
+            assert!(after2.hyper("a").unwrap().members(after2.vertex_allocator(), after2.edge_allocator(), sale, role).unwrap().is_empty());
+            assert_eq!(after2.hyper("a").unwrap().role_levels(role).unwrap()[0].adds_nnz(), 0);
+        }
+        assert_eq!(after.hyper("a").unwrap().members(after.vertex_allocator(), after.edge_allocator(), sale, "buyer").unwrap(), vec![x], "pinned level unchanged");
+    }
+
+    /// **The MVCC property for hyper-relations, under real concurrency:** several reader
+    /// threads each pin one `Arc<Snapshot>` and keep calling real GraphBLAS-backed
+    /// `members`/`incident`/`is_member` on it while the writer performs many commits that add
+    /// members, remove members, and delete whole hyperedges. Every pinned snapshot must keep
+    /// reporting exactly the memberships it was taken at; the freshest snapshot must match the
+    /// writer's log.
+    #[test]
+    fn hyper_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_levels() {
+        const ITERATIONS: usize = 20;
+        const COMMITS: usize = 25;
+        const READERS: usize = 4;
+        const VERTICES: usize = 6;
+        const HYPEREDGES: usize = 5;
+        const ROUNDS_PER_READER: usize = 40;
+
+        for iter in 0..ITERATIONS {
+            let db = Arc::new(Database::new());
+            let ctx = Context::new();
+            let mut ids = Vec::new();
+            let mut hes = Vec::new();
+            db.commit(|w| {
+                w.insert_hyper("h", HyperRelation::new(&ctx, &HROLES).unwrap())?;
+                for _ in 0..VERTICES {
+                    ids.push(w.vertex_allocator_mut().allocate_id());
+                }
+                let mut edges = w.edge_allocator().clone();
+                for _ in 0..HYPEREDGES {
+                    hes.push(w.hyper_mut("h").unwrap().create_hyperedge(&mut edges).unwrap());
+                }
+                *w.edge_allocator_mut() = edges;
+                Ok(())
+            })
+            .unwrap();
+            let ids = Arc::new(ids);
+            let hes = Arc::new(hes);
+            let log: Arc<Mutex<Vec<HyRef>>> = Arc::new(Mutex::new(vec![HyRef::new()]));
+            let saw_problem = Arc::new(AtomicBool::new(false));
+            let barrier = Arc::new(Barrier::new(READERS + 1));
+
+            let mut rng = Lcg(0x4EE0_0000 ^ iter as u64);
+            {
+                let mut reference = HyRef::new();
+                for &e in hes.iter() {
+                    for role in HROLES {
+                        reference.insert((e, role), std::collections::HashSet::new());
+                    }
+                }
+                db.commit(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    let edges = w.edge_allocator().clone();
+                    for _ in 0..12 {
+                        let e = hes[rng.below(HYPEREDGES)];
+                        let role = HROLES[rng.below(2)];
+                        let v = ids[rng.below(VERTICES)];
+                        w.hyper_mut("h").unwrap().add_member(&verts, &edges, e, role, v).unwrap();
+                        reference.get_mut(&(e, role)).unwrap().insert(v);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                log.lock().unwrap().push(reference);
+            }
+
+            let check = |snap: &Snapshot, expected: &HyRef, ids: &[crate::id::VertexId], hes: &[crate::id::EdgeId], reader_no: usize, round: usize| -> bool {
+                let verts = snap.vertex_allocator();
+                let edges = snap.edge_allocator();
+                let rel = snap.hyper("h").unwrap();
+                for &e in hes {
+                    for role in HROLES {
+                        let mut got = rel.members(verts, edges, e, role).unwrap();
+                        got.sort();
+                        let mut exp: Vec<_> = expected[&(e, role)].iter().copied().collect();
+                        exp.sort();
+                        if got != exp {
+                            return false;
+                        }
+                        let v = ids[(reader_no + round) % ids.len()];
+                        if rel.is_member(verts, edges, e, role, v).unwrap() != expected[&(e, role)].contains(&v) {
+                            return false;
+                        }
+                    }
+                }
+                let v = ids[(reader_no * 3 + round) % ids.len()];
+                let role = HROLES[round % 2];
+                let mut got = rel.incident(verts, edges, v, role).unwrap();
+                got.sort();
+                let mut exp: Vec<_> = hes.iter().copied().filter(|e| expected[&(*e, role)].contains(&v)).collect();
+                exp.sort();
+                got == exp
+            };
+
+            let mut handles = Vec::new();
+            for reader_no in 0..READERS {
+                let db = Arc::clone(&db);
+                let ids = Arc::clone(&ids);
+                let hes = Arc::clone(&hes);
+                let log = Arc::clone(&log);
+                let saw_problem = Arc::clone(&saw_problem);
+                let barrier = Arc::clone(&barrier);
+                let pinned = db.read();
+                let pinned_ref = log.lock().unwrap().last().unwrap().clone();
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    for round in 0..ROUNDS_PER_READER {
+                        if !check(&pinned, &pinned_ref, &ids, &hes, reader_no, round) {
+                            saw_problem.store(true, Ordering::SeqCst);
+                        }
+                        let known_len = log.lock().unwrap().len();
+                        let fresh = db.read();
+                        let fresh_epoch = fresh.epoch() as usize;
+                        let expected = {
+                            let l = log.lock().unwrap();
+                            if fresh_epoch < known_len || fresh_epoch > l.len() {
+                                None
+                            } else {
+                                Some(l[fresh_epoch - 1].clone())
+                            }
+                        };
+                        if let Some(expected) = expected {
+                            if !check(&fresh, &expected, &ids, &hes, reader_no, round) {
+                                saw_problem.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }));
+            }
+
+            let writer_db = Arc::clone(&db);
+            let writer_ids = Arc::clone(&ids);
+            let writer_hes = Arc::clone(&hes);
+            let writer_log = Arc::clone(&log);
+            let writer = thread::spawn(move || {
+                barrier.wait();
+                let mut rng = Lcg(0xB2B2_0000 ^ iter as u64);
+                let mut reference = writer_log.lock().unwrap().last().unwrap().clone();
+                for _ in 0..COMMITS {
+                    let mut next = reference.clone();
+                    writer_db
+                        .commit(|w| {
+                            let verts = w.vertex_allocator().clone();
+                            let edges = w.edge_allocator().clone();
+                            let rel = w.hyper_mut("h").unwrap();
+                            for _ in 0..6 {
+                                let e = writer_hes[rng.below(HYPEREDGES)];
+                                let role = HROLES[rng.below(2)];
+                                let v = writer_ids[rng.below(VERTICES)];
+                                match rng.below(5) {
+                                    0 | 1 => {
+                                        rel.add_member(&verts, &edges, e, role, v).unwrap();
+                                        next.get_mut(&(e, role)).unwrap().insert(v);
+                                    }
+                                    2 | 3 => {
+                                        rel.remove_member(&verts, &edges, e, role, v).unwrap();
+                                        next.get_mut(&(e, role)).unwrap().remove(&v);
+                                    }
+                                    _ => {
+                                        rel.delete_hyperedge(&edges, e).unwrap();
+                                        for r in HROLES {
+                                            next.get_mut(&(e, r)).unwrap().clear();
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    reference = next;
+                    writer_log.lock().unwrap().push(reference.clone());
+                }
+            });
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            writer.join().unwrap();
+            assert!(!saw_problem.load(Ordering::SeqCst), "iteration {iter}: a pinned or fresh snapshot misreported its memberships");
+
+            let final_snap = db.read();
+            let final_ref = log.lock().unwrap().last().unwrap().clone();
+            assert_hyper_matches(&final_snap, "h", &ids, &hes, &final_ref, &format!("iteration {iter}: final"));
+        }
+    }
+
     /// **Informational, not a hard assertion:** commit latency at 10^5 edges (10^6 with
     /// `NODUS_TIMING_LARGE=1`) for a single-edge add and a single-edge delete, and the fraction
     /// of it spent holding the database-wide exclusive guard (the only time readers'
@@ -1663,5 +2093,189 @@ mod tests {
         // fraction of a commit that merges 10^5+ entries. Generous bound, not a benchmark.
         assert!(add_stats.guarded < add_total / 2, "guarded time should be a small fraction of the commit");
         assert!(del_stats.guarded < del_total / 2, "guarded time should be a small fraction of the commit");
+    }
+
+    /// **Informational, not a hard assertion (§25):** the same measurement for an
+    /// `IdentifiedRelation` (valued levels + side tables) and a `HyperRelation` (two roles):
+    /// bulk-load N edges / N memberships in one commit, then time a single-edge (single-member)
+    /// add commit and a single-edge remove (single-hyperedge delete) commit, reporting the
+    /// guarded fraction. N is 10^5 (10^6 with `NODUS_TIMING_LARGE=1`).
+    #[test]
+    fn timing_identified_and_hyper_commit_guarded_fraction_at_scale() {
+        let n: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() { 1_000_000 } else { 100_000 };
+        let vertices: u64 = (n / 10).max(1024);
+        let pct = |g: std::time::Duration, t: std::time::Duration| 100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12);
+        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+
+        // ---- Identified ----
+        let db = Database::new();
+        let ctx = Context::new();
+        let mut ids = Vec::with_capacity(vertices as usize);
+        let t_bulk = std::time::Instant::now();
+        let bulk_stats = db
+            .commit_with_stats(|w| {
+                w.insert_identified("big", IdentifiedRelation::new(&ctx).unwrap())?;
+                for _ in 0..vertices {
+                    ids.push(w.vertex_allocator_mut().allocate_id());
+                }
+                let verts = w.vertex_allocator().clone();
+                let mut edges = w.edge_allocator().clone();
+                let rel = w.identified_mut("big").unwrap();
+                let mut rng = Lcg(0x1D71_1000);
+                for _ in 0..n {
+                    let s = ids[rng.below(vertices as usize)];
+                    let t = ids[rng.below(vertices as usize)];
+                    rel.add_edge(&verts, &mut edges, s, t).unwrap();
+                }
+                *w.edge_allocator_mut() = edges;
+                Ok(())
+            })
+            .unwrap();
+        let bulk_total = t_bulk.elapsed();
+        let snap0 = db.read();
+        let pairs = snap0.identified("big").unwrap().levels()[0].adds_nnz();
+        assert_eq!(snap0.identified("big").unwrap().edges().count() as u64, n);
+        let (a, b) = (ids[0], ids[1]);
+        let (add_total, add_stats, added) = {
+            let t = std::time::Instant::now();
+            let mut added = None;
+            let st = db
+                .commit_with_stats(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    let mut edges = w.edge_allocator().clone();
+                    added = Some(w.identified_mut("big").unwrap().add_edge(&verts, &mut edges, a, b).unwrap());
+                    *w.edge_allocator_mut() = edges;
+                    Ok(())
+                })
+                .unwrap();
+            (t.elapsed(), st, added.unwrap())
+        };
+        let after_add = db.read();
+        assert_eq!(after_add.identified("big").unwrap().edges().count() as u64, n + 1);
+        assert_eq!(after_add.identified("big").unwrap().matrix_representative(after_add.vertex_allocator(), a, b).unwrap(), Some(added));
+        let (del_total, del_stats) = {
+            let t = std::time::Instant::now();
+            let st = db
+                .commit_with_stats(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    assert!(w.identified_mut("big").unwrap().remove_edge(&verts, a, b, added).unwrap());
+                    Ok(())
+                })
+                .unwrap();
+            (t.elapsed(), st)
+        };
+        let after_del = db.read();
+        assert_eq!(after_del.identified("big").unwrap().edges().count() as u64, n);
+        assert_eq!(after_add.identified("big").unwrap().edges().count() as u64, n + 1, "pinned snapshot unchanged");
+        println!("[timing/identified] edges={n} vertices={vertices} pairs={pairs} (profile: {profile})");
+        println!(
+            "[timing/identified] bulk-load commit: total={bulk_total:?} merge+copy+tables(unguarded)={:?} guarded={:?} ({:.3}% of total)",
+            bulk_stats.unguarded, bulk_stats.guarded, pct(bulk_stats.guarded, bulk_total)
+        );
+        println!(
+            "[timing/identified] single-edge ADD commit @ edges={n}: total={add_total:?} merge+copy+tables(unguarded)={:?} guarded={:?} ({:.3}% of total)",
+            add_stats.unguarded, add_stats.guarded, pct(add_stats.guarded, add_total)
+        );
+        println!(
+            "[timing/identified] single-edge REMOVE commit @ edges={}: total={del_total:?} merge+copy+tables(unguarded)={:?} guarded={:?} ({:.3}% of total)",
+            n + 1, del_stats.unguarded, del_stats.guarded, pct(del_stats.guarded, del_total)
+        );
+        assert!(add_stats.guarded < add_total / 2);
+        assert!(del_stats.guarded < del_total / 2);
+        drop((snap0, after_add, after_del));
+
+        // ---- Hyper: two roles, n memberships over n/10 hyperedges ----
+        let db = Database::new();
+        let hyperedges: u64 = (n / 10).max(16);
+        let mut ids = Vec::with_capacity(vertices as usize);
+        let mut hes = Vec::with_capacity(hyperedges as usize);
+        let t_bulk = std::time::Instant::now();
+        let bulk_stats = db
+            .commit_with_stats(|w| {
+                w.insert_hyper("big", HyperRelation::new(&ctx, &HROLES).unwrap())?;
+                for _ in 0..vertices {
+                    ids.push(w.vertex_allocator_mut().allocate_id());
+                }
+                let verts = w.vertex_allocator().clone();
+                let mut edges = w.edge_allocator().clone();
+                let rel = w.hyper_mut("big").unwrap();
+                for _ in 0..hyperedges {
+                    hes.push(rel.create_hyperedge(&mut edges).unwrap());
+                }
+                let mut rng = Lcg(0x4E71_1000);
+                let mut m = 0u64;
+                while m < n {
+                    let e = hes[rng.below(hyperedges as usize)];
+                    let v = ids[rng.below(vertices as usize)];
+                    let role = HROLES[rng.below(2)];
+                    if rel.add_member(&verts, &edges, e, role, v).unwrap() {
+                        m += 1;
+                    }
+                }
+                *w.edge_allocator_mut() = edges;
+                Ok(())
+            })
+            .unwrap();
+        let bulk_total = t_bulk.elapsed();
+        let snap0 = db.read();
+        let nnz: u64 = HROLES.iter().map(|r| snap0.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz()).sum();
+        assert_eq!(nnz, n);
+        let (e0, v0) = (hes[0], ids[0]);
+        let (add_total, add_stats) = {
+            let t = std::time::Instant::now();
+            let st = db
+                .commit_with_stats(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    let edges = w.edge_allocator().clone();
+                    let rel = w.hyper_mut("big").unwrap();
+                    // Ensure a real change: remove-if-present then add is not what we time;
+                    // pick the first vertex not yet a buyer of e0.
+                    let mut k = 0;
+                    while !rel.add_member(&verts, &edges, e0, "buyer", ids[k]).unwrap() {
+                        k += 1;
+                    }
+                    let _ = v0;
+                    Ok(())
+                })
+                .unwrap();
+            (t.elapsed(), st)
+        };
+        let after_add = db.read();
+        let nnz_after: u64 = HROLES.iter().map(|r| after_add.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz()).sum();
+        assert_eq!(nnz_after, n + 1);
+        let e0_members: u64 = HROLES
+            .iter()
+            .map(|r| after_add.hyper("big").unwrap().members(after_add.vertex_allocator(), after_add.edge_allocator(), e0, r).unwrap().len() as u64)
+            .sum();
+        let (del_total, del_stats) = {
+            let t = std::time::Instant::now();
+            let st = db
+                .commit_with_stats(|w| {
+                    let edges = w.edge_allocator().clone();
+                    w.hyper_mut("big").unwrap().delete_hyperedge(&edges, e0).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            (t.elapsed(), st)
+        };
+        let after_del = db.read();
+        let nnz_del: u64 = HROLES.iter().map(|r| after_del.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz()).sum();
+        assert_eq!(nnz_del, n + 1 - e0_members);
+        assert_eq!(add_stats.relations_merged, 1);
+        println!("[timing/hyper] memberships={n} hyperedges={hyperedges} vertices={vertices} roles=2 (profile: {profile})");
+        println!(
+            "[timing/hyper] bulk-load commit: total={bulk_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
+            bulk_stats.unguarded, bulk_stats.guarded, pct(bulk_stats.guarded, bulk_total)
+        );
+        println!(
+            "[timing/hyper] single-member ADD commit (one role merged) @ nnz={n}: total={add_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
+            add_stats.unguarded, add_stats.guarded, pct(add_stats.guarded, add_total)
+        );
+        println!(
+            "[timing/hyper] DELETE-HYPEREDGE commit ({e0_members} members, both roles merged) @ nnz={}: total={del_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
+            n + 1, del_stats.unguarded, del_stats.guarded, pct(del_stats.guarded, del_total)
+        );
+        assert!(add_stats.guarded < add_total / 2);
+        assert!(del_stats.guarded < del_total / 2);
     }
 }
