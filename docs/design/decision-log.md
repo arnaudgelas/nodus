@@ -63,7 +63,7 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 | D-27 | Typed Rust builder over small logical IR, mirrored in Python; no joins/aggregation/text language in v0 | Decided | 04 §1 |
 | D-29'' | `Reach(S,R,min,max)`: WALK semantics, masked-OR iterations bounded by \|V\|, visited-mask closure for ∞; endpoints deduplicated; no path enumeration | Decided (supersedes D-29) | 04 §3 |
 | D-28 | v1 two executors, one plan: Rust relational pipeline + GraphBLAS sub-plans with `Collect`/`Bind` bridges; filter-before-expand mandatory | v1 design | 04 §10 |
-| D-31 | v2 language: documented GQL-flavoured subset + hyperedge pattern extension; no compatibility claim | v2 | 04 §1 |
+| D-31 | v2 language: documented GQL-flavoured subset + hyperedge pattern extension; no compatibility claim | v2 -- design sketch written (2026-09-21), grammar + hyperedge pattern syntax compiling to the existing D-27/D-28 query builder; not implemented, not funded | 09 |
 
 ## Concurrency (v1)
 
