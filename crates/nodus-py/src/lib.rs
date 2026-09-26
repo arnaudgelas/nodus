@@ -457,6 +457,39 @@ impl PyWriteTxn {
         self.t()?.add_edge(relation, vid(s), vid(t)).py()
     }
 
+    /// T-025 bulk load: add every `(src, dst)` pair to structural relation `relation` in one
+    /// pass (resolved, sorted, deduplicated, one capacity growth). Returns how many pairs
+    /// were not already present. Same storage path as `add_edge` -- the commit still builds
+    /// one new level.
+    fn add_edges_batch(&mut self, relation: &str, edges: Vec<(u64, u64)>) -> PyResult<usize> {
+        let pairs: Vec<(VertexId, VertexId)> = edges.iter().map(|&(s, t)| (vid(s), vid(t))).collect();
+        self.t()?.add_edges_batch(relation, &pairs).py()
+    }
+
+    /// T-025 bulk load: create one hyperedge per entry of `hyperedges`, each a
+    /// `{role: [vertex, ...]}` dict as `add_hyperedge` takes. Returns the new ids in order.
+    fn add_hyperedges_batch(&mut self, hyper: &str, hyperedges: Vec<Bound<'_, PyDict>>) -> PyResult<Vec<u64>> {
+        // Own every role name and member list first, then hand out the borrowed slices the
+        // facade wants (they must outlive the call).
+        let mut owned: Vec<Vec<(String, Vec<VertexId>)>> = Vec::with_capacity(hyperedges.len());
+        for d in &hyperedges {
+            let mut groups = Vec::new();
+            for (k, v) in d.iter() {
+                let role: String = k.extract()?;
+                let members: Vec<u64> = v.extract()?;
+                groups.push((role, vids(&members)));
+            }
+            owned.push(groups);
+        }
+        let per_edge: Vec<Vec<(&str, &[VertexId])>> = owned
+            .iter()
+            .map(|g| g.iter().map(|(r, m)| (r.as_str(), m.as_slice())).collect())
+            .collect();
+        let refs: Vec<&[(&str, &[VertexId])]> = per_edge.iter().map(|g| g.as_slice()).collect();
+        let ids = self.t()?.add_hyperedges_batch(hyper, &refs).py()?;
+        Ok(ids.iter().map(|e| e.to_raw()).collect())
+    }
+
     fn remove_edge(&mut self, relation: &str, s: u64, t: u64) -> PyResult<bool> {
         self.t()?.remove_edge(relation, vid(s), vid(t)).py()
     }
@@ -1411,10 +1444,45 @@ fn export_csv(
     nodus::export_csv(&snapshot.inner, relation, vertices_path, edges_path, &opts).py()
 }
 
+/// **Known finding, worked around here on purpose (see `docs/V0-SCAFFOLD-STATUS.md` section
+/// 34).** Inside this extension module, the *first* GraphBLAS call in the process that needs
+/// a JIT-compiled kernel fails with `GxB_JIT_ERROR`; every later one succeeds, including a
+/// second call of the very same kernel. It is reproducible on macOS arm64 with the vendored
+/// OpenMP build and is independent of which kernel runs first (degree statistics, connected
+/// components, BFS -- whichever is first fails), of the cache path
+/// (`GRAPHBLAS_CACHE_PATH` to a fresh directory changes nothing) and of whether the kernel is
+/// already cached from a Rust run. The equivalent Rust test binaries do **not** reproduce it,
+/// so it is specific to the JIT running inside a loaded Python extension.
+///
+/// The cause is in the vendored engine's JIT and the fix belongs in `crates/graphblas`
+/// (a `GxB_JIT_C_CONTROL` setting, or a proper diagnosis), which another lane owns and this
+/// pass must not touch. Rather than let one arbitrary caller eat a spurious engine error,
+/// the module absorbs that first attempt at import time: two cheap kernels on a 2-vertex
+/// throwaway database, both results discarded. This is a workaround, not a fix, and it is
+/// written up as an open finding rather than left silent.
+fn warm_up_jit() {
+    let db = nodus::Database::open_in_memory();
+    let built = (|| -> nodus::Result<nodus::LiveView> {
+        let mut txn = db.write();
+        txn.declare_relation("@jit-warmup")?;
+        let a = txn.add_vertex()?;
+        let b = txn.add_vertex()?;
+        txn.add_edge("@jit-warmup", a, b)?;
+        txn.commit()?;
+        db.snapshot().live_view("@jit-warmup")
+    })();
+    if let Ok(view) = built {
+        // The first of these is the one expected to fail on an affected build.
+        let _ = view.connected_components();
+        let _ = view.connected_components();
+    }
+}
+
 /// The `nodus` Python module.
 #[pymodule(name = "nodus")]
 fn nodus_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
+    warm_up_jit();
     m.add_class::<PyDatabase>()?;
     m.add_class::<PyWriteTxn>()?;
     m.add_class::<PySnapshot>()?;
