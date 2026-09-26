@@ -9,8 +9,8 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 | Id | Decision | Status | Doc |
 |---|---|---|---|
 | D-01 | Dependency licences: Apache-2.0/MIT/BSD/Zlib/ISC/MPL-2.0/OpenLDAP/Unlicense; `cargo-deny` gate | Decided | 07 |
-| D-03 | Dynamic OpenMP runtime in library builds, bundled in wheels; static only in CLI; never two runtimes | Decided | 07 |
-| D-04 | GraphBLAS 10.5.1 vendored submodule, CMake from `build.rs`, JIT off, COMPACT off, OpenMP required | Decided | 07 |
+| D-03 | Dynamic OpenMP runtime in library builds, bundled in wheels; static only in CLI; never two runtimes | Decided; **groundwork built 2026-09-22 (V0-SCAFFOLD-STATUS §29):** vendored build links Homebrew `libomp.dylib` dynamically when `GRAPHBLAS_OPENMP=on\|auto`, verified by `otool -L` and `GxB_LIBRARY_OPENMP`. Wheel bundling/T-017 collision test still open | 07 |
+| D-04 | GraphBLAS 10.5.1 vendored submodule, CMake from `build.rs`, JIT off, COMPACT off, OpenMP required | Decided; **"OpenMP required" revised to `GRAPHBLAS_OPENMP=on\|off\|auto` (default `auto`) 2026-09-22 (§29)** -- `on` keeps the fail-loud behaviour for CI/release. Finding: OpenMP ON does **not** change the T-034 hazard; the database-wide guard stays | 07 |
 
 ## Identity and topology
 

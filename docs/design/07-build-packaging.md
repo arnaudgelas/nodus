@@ -18,8 +18,38 @@
 - `GRAPHBLAS_USE_JIT=OFF`, `GRAPHBLAS_COMPACT=OFF` (precompiled built-in kernels; no JIT
   compiler at runtime). T-018 audits every allow-listed semiring/op JIT-off vs JIT-on;
   any > 2× gap gets a PreJIT kernel or is dropped from the allow-list.
-- OpenMP absent → **build error with instructions**, not a silent serial build.
-  `no-openmp` feature exists for CI only; `system` feature links a distro GraphBLAS.
+- **OpenMP knob (built 2026-09-22, `crates/graphblas-sys/build.rs`; V0-SCAFFOLD-STATUS
+  §29):** `GRAPHBLAS_OPENMP=on|off|auto`, default `auto`.
+  - `auto`: on macOS, ON iff a Homebrew `libomp` is found (`$OpenMP_ROOT`,
+    `$HOMEBREW_PREFIX/opt/libomp`, `/opt/homebrew/opt/libomp`, `/usr/local/opt/libomp`,
+    checked for `include/omp.h` + `lib/libomp.{dylib,so,a}`), else OFF with a
+    `cargo:warning`. On other targets ON (gcc's `libgomp` / clang's `libomp` via
+    `FindOpenMP`), falling back to serial with a warning if CMake finds none.
+  - `on`: as `auto`, but a missing runtime **fails the build** with the install
+    instructions (`brew install libomp` / set `OpenMP_ROOT`), and
+    `SUITESPARSE_USE_STRICT=ON` makes CMake itself fail if `FindOpenMP` comes up empty.
+  - `off`: `GRAPHBLAS_USE_OPENMP=OFF` — the serial build every section before §29 used.
+  - Apple clang + Homebrew libomp needs nothing beyond `-DOpenMP_ROOT=<prefix>`
+    (`CMAKE_PREFIX_PATH` is passed too); `FindOpenMP` then reports
+    `-Xclang -fopenmp` + `/opt/homebrew/opt/libomp/lib/libomp.dylib`.
+  - Success is read back from `CMakeCache.txt` (`FIND_PACKAGE_MESSAGE_DETAILS_OpenMP_C`
+    + non-empty `OpenMP_C_FLAGS`), not assumed. When ON: `cargo:rustc-cfg=graphblas_openmp`
+    (declared via `cargo::rustc-check-cfg`), `cargo:openmp=on` (dependents' build scripts
+    see `DEP_GRAPHBLAS_OPENMP`; the crate has `links = "graphblas"`), `-L` + `-rpath` to
+    the libomp `lib/` dir. `tests/openmp_probe.rs` asserts
+    `GrB_Global_get_INT32(GxB_LIBRARY_OPENMP)` agrees with the cfg in both directions
+    (ON build reported `GxB_LIBRARY_OPENMP = 1, GxB_NTHREADS = 14` on this 14-core machine).
+  - `otool -L` on the built dylib: ON links `/opt/homebrew/opt/libomp/lib/libomp.dylib`
+    (absolute install name, so no rpath is strictly needed for the dylib itself); OFF links
+    only `libSystem.B.dylib`.
+  - The pre-§29 rule "OpenMP absent → build error" is therefore relaxed to `auto` for
+    developer builds; CI/release builds should set `GRAPHBLAS_OPENMP=on` to get the
+    original fail-loud behaviour. The `no-openmp` Cargo feature this doc used to name was
+    never implemented; the env knob replaces it. `system` feature links a distro GraphBLAS
+    (OpenMP status unknown to the build script: `cargo:openmp=unknown`).
+- **OpenMP does not remove the T-034 database-wide guard** (§29 hazard table): the
+  container publish/unpublish lifecycle races with *any* other thread's GraphBLAS
+  object creation/mutation/free identically on the ON and OFF builds.
 - Bindings are committed with a regeneration diff check (T-011); bindgen allow-list
   keeps the surface to what `graphblas` wraps.
 
