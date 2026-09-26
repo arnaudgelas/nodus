@@ -14,6 +14,17 @@
 //!   `plan()` is the engine's own IR.
 //! - [`CsrMatrix`] exposes `indptr`/`indices` as read-only NumPy `uint64` arrays whose memory
 //!   is the engine's (see `nodus::CsrView` for when that is zero-copy and when a merge ran).
+//! - Analytics ([`LiveView`], and the one-shot methods on [`Snapshot`]) return **dicts of
+//!   NumPy arrays**: a `vertices`/`hyperedges` `uint64` array in slot order plus one array
+//!   per result column (`uint64` for levels/degrees/components, `float64` for ranks and
+//!   coefficients). Unlike `CsrMatrix`, these arrays are **copies**: the kernels return owned
+//!   Rust `Vec<(id, value)>` pairs, so the values are unzipped into fresh NumPy buffers --
+//!   there is no engine memory to alias. A result is O(live vertices) so the copy is the same
+//!   order as the kernel's own output.
+//! - Import/export (T-091): `import_matrix_market` / `export_matrix_market`, `import_csv` /
+//!   `export_csv`, `import_hif` / `export_hif`. Every reader validates in stages and raises
+//!   `FormatError` (or `HifError`) with the offending line number; nothing is written to the
+//!   database unless validation passed.
 
 use std::collections::BTreeMap;
 
@@ -34,6 +45,8 @@ create_exception!(nodus, StaleIdError, NodusError, "An id whose entity has been 
 create_exception!(nodus, WriterBusyError, NodusError, "Another write transaction is open.");
 create_exception!(nodus, CardinalityGuardError, NodusError, "Matrix co-membership refused (estimate over budget).");
 create_exception!(nodus, HifError, NodusError, "A HIF document failed staged validation.");
+create_exception!(nodus, FormatError, NodusError, "An interchange file failed staged validation (MatrixMarket/CSV).");
+create_exception!(nodus, ViewError, NodusError, "An analytics kernel was given the wrong view, or an id not in it.");
 create_exception!(
     nodus,
     ForkUnsafeError,
@@ -136,6 +149,8 @@ fn to_py_err(e: Error) -> PyErr {
         Error::Io(_) => PyOSError::new_err(msg),
         Error::Checkpoint(_) | Error::Internal(_) => NodusError::new_err(msg),
         Error::Hif { .. } => HifError::new_err(msg),
+        Error::Format { .. } => FormatError::new_err(msg),
+        Error::NotInView { .. } | Error::ViewNotSquare => ViewError::new_err(msg),
     }
 }
 
@@ -655,6 +670,55 @@ impl PySnapshot {
     }
 
     /// CSR view of a binary relation's adjacency matrix.
+    /// An owned `LiveView` of binary relation `relation`, for the analytics kernels.
+    fn live_view(&self, relation: &str) -> PyResult<PyLiveView> {
+        Ok(PyLiveView { inner: self.inner.live_view(relation).py()? })
+    }
+
+    /// An owned `LiveView` of hyper-relation `hyper` over the union of `roles`.
+    fn hyper_live_view(&self, hyper: &str, roles: Vec<String>) -> PyResult<PyLiveView> {
+        let refs: Vec<&str> = roles.iter().map(String::as_str).collect();
+        Ok(PyLiveView { inner: self.inner.hyper_live_view(hyper, &refs).py()? })
+    }
+
+    /// One-shot BFS over `relation` (builds a view, runs, drops it).
+    fn bfs<'py>(&self, py: Python<'py>, relation: &str, source: u64) -> PyResult<Bound<'py, PyDict>> {
+        self.live_view(relation)?.bfs(py, source)
+    }
+
+    /// One-shot connected components over `relation`.
+    fn connected_components<'py>(&self, py: Python<'py>, relation: &str) -> PyResult<Bound<'py, PyDict>> {
+        self.live_view(relation)?.connected_components(py)
+    }
+
+    /// One-shot PageRank over `relation`.
+    #[pyo3(signature = (relation, damping=0.85, tolerance=1e-6, max_iterations=100))]
+    fn pagerank<'py>(
+        &self,
+        py: Python<'py>,
+        relation: &str,
+        damping: f64,
+        tolerance: f64,
+        max_iterations: u32,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.live_view(relation)?.pagerank(py, damping, tolerance, max_iterations)
+    }
+
+    /// One-shot triangle count over `relation`.
+    fn triangle_count(&self, relation: &str) -> PyResult<u64> {
+        self.live_view(relation)?.triangle_count()
+    }
+
+    /// One-shot degree statistics over `relation`.
+    fn degree_stats<'py>(&self, py: Python<'py>, relation: &str) -> PyResult<Bound<'py, PyDict>> {
+        self.live_view(relation)?.degree_stats(py)
+    }
+
+    /// One-shot hyperdegree over `hyper`'s `roles`.
+    fn hyperdegree<'py>(&self, py: Python<'py>, hyper: &str, roles: Vec<String>) -> PyResult<Bound<'py, PyDict>> {
+        self.hyper_live_view(hyper, roles)?.hyperdegree(py)
+    }
+
     fn csr(&self, relation: &str) -> PyResult<PyCsrMatrix> {
         fork_guard()?;
         Ok(PyCsrMatrix { inner: self.inner.csr(relation).py()? })
@@ -869,6 +933,223 @@ impl PyHyperEdgeQuery {
     }
 }
 
+
+// ---------------------------------------------------------------------------------------
+// Analytics (section 34): a `LiveView` and the kernels, results as NumPy arrays.
+// ---------------------------------------------------------------------------------------
+
+/// Unzip `(id, value)` pairs into two owned NumPy arrays. These are copies of the kernel's
+/// own output (see the module doc comment): there is no engine buffer behind them.
+fn pairs_u64<'py>(py: Python<'py>, pairs: &[(VertexId, u64)]) -> (Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<u64>>) {
+    let ids: Vec<u64> = pairs.iter().map(|&(v, _)| v.to_raw()).collect();
+    let vals: Vec<u64> = pairs.iter().map(|&(_, x)| x).collect();
+    (PyArray1::from_vec(py, ids), PyArray1::from_vec(py, vals))
+}
+
+fn pairs_f64<'py>(py: Python<'py>, pairs: &[(VertexId, f64)]) -> (Bound<'py, PyArray1<u64>>, Bound<'py, PyArray1<f64>>) {
+    let ids: Vec<u64> = pairs.iter().map(|&(v, _)| v.to_raw()).collect();
+    let vals: Vec<f64> = pairs.iter().map(|&(_, x)| x).collect();
+    (PyArray1::from_vec(py, ids), PyArray1::from_vec(py, vals))
+}
+
+fn summary_dict<'py>(py: Python<'py>, s: &nodus::DegreeSummary) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("min", s.min)?;
+    d.set_item("max", s.max)?;
+    d.set_item("mean", s.mean)?;
+    d.set_item("histogram", PyArray1::from_slice(py, &s.histogram))?;
+    Ok(d)
+}
+
+/// An owned copy of one relation's live structure. Build it once with
+/// `Snapshot.live_view(relation)` / `Snapshot.hyper_live_view(hyper, roles)` and run as many
+/// kernels on it as you like -- building the view is the expensive part. A view holds no
+/// snapshot and pins no epoch; it is a point-in-time copy and does not see later commits.
+/// `unsendable`: a view owns a GraphBLAS `GrB_Matrix`, which is `Send` but not `Sync`, so the
+/// object is pinned to the thread that built it (PyO3 raises if another thread touches it).
+/// Build one view per thread if you want parallel kernels.
+#[pyclass(name = "LiveView", unsendable)]
+struct PyLiveView {
+    inner: nodus::LiveView,
+}
+
+#[pymethods]
+impl PyLiveView {
+    /// The relation (or hyper-relation) the view was induced from.
+    #[getter]
+    fn relation_name(&self) -> &str {
+        self.inner.relation_name()
+    }
+
+    /// `True` for a binary-relation view, `False` for a hyper-relation incidence view.
+    #[getter]
+    fn is_square(&self) -> bool {
+        self.inner.is_square()
+    }
+
+    /// Number of live vertices (the view's row dimension).
+    #[getter]
+    fn vertex_count(&self) -> usize {
+        self.inner.vertex_count()
+    }
+
+    /// Columns: live vertices for a binary view, incident hyperedges for a hyper view.
+    #[getter]
+    fn column_count(&self) -> usize {
+        self.inner.column_count()
+    }
+
+    /// Stored entries (edges, or incidences).
+    #[getter]
+    fn nnz(&self) -> u64 {
+        self.inner.nnz()
+    }
+
+    /// The snapshot epoch the view was induced from.
+    #[getter]
+    fn epoch(&self) -> u64 {
+        self.inner.epoch()
+    }
+
+    /// Vertex ids in slot order -- the order every per-vertex result array is in.
+    fn vertices<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u64>> {
+        PyArray1::from_vec(py, self.inner.vertices().iter().map(|v| v.to_raw()).collect())
+    }
+
+    /// Hyperedge ids in slot order (empty for a binary view).
+    fn hyperedges<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u64>> {
+        PyArray1::from_vec(py, self.inner.hyperedges().iter().map(|e| e.to_raw()).collect())
+    }
+
+    /// Breadth-first search from `source`. Returns
+    /// `{"vertices", "level", "parent_of", "parent"}`: `vertices`/`level` cover every reached
+    /// vertex, `parent_of`/`parent` every reached vertex except the source.
+    fn bfs<'py>(&self, py: Python<'py>, source: u64) -> PyResult<Bound<'py, PyDict>> {
+        let r = self.inner.bfs(vid(source)).py()?;
+        let d = PyDict::new(py);
+        let (ids, lv) = pairs_u64(py, &r.level);
+        d.set_item("vertices", ids)?;
+        d.set_item("level", lv)?;
+        let pids: Vec<u64> = r.parent.iter().map(|&(v, _)| v.to_raw()).collect();
+        let pars: Vec<u64> = r.parent.iter().map(|&(_, p)| p.to_raw()).collect();
+        d.set_item("parent_of", PyArray1::from_vec(py, pids))?;
+        d.set_item("parent", PyArray1::from_vec(py, pars))?;
+        Ok(d)
+    }
+
+    /// Connected components (the view treated as undirected). Returns
+    /// `{"vertices", "component"}`, the component being the smallest-slot vertex id in it.
+    fn connected_components<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let r = self.inner.connected_components().py()?;
+        let ids: Vec<u64> = r.iter().map(|&(v, _)| v.to_raw()).collect();
+        let labels: Vec<u64> = r.iter().map(|&(_, l)| l.to_raw()).collect();
+        let d = PyDict::new(py);
+        d.set_item("vertices", PyArray1::from_vec(py, ids))?;
+        d.set_item("component", PyArray1::from_vec(py, labels))?;
+        Ok(d)
+    }
+
+    /// PageRank. Returns `{"vertices", "rank", "iterations", "last_delta"}`; `rank` is
+    /// `float64` and sums to 1.
+    #[pyo3(signature = (damping=0.85, tolerance=1e-6, max_iterations=100))]
+    fn pagerank<'py>(
+        &self,
+        py: Python<'py>,
+        damping: f64,
+        tolerance: f64,
+        max_iterations: u32,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let opts = nodus::PageRankOptions { damping, tolerance, max_iterations };
+        let r = self.inner.pagerank(opts).py()?;
+        let (ids, ranks) = pairs_f64(py, &r.ranks);
+        let d = PyDict::new(py);
+        d.set_item("vertices", ids)?;
+        d.set_item("rank", ranks)?;
+        d.set_item("iterations", r.iterations)?;
+        d.set_item("last_delta", r.last_delta)?;
+        Ok(d)
+    }
+
+    /// Unordered vertex triples that are pairwise adjacent.
+    fn triangle_count(&self) -> PyResult<u64> {
+        self.inner.triangle_count().py()
+    }
+
+    /// Out/in degree per vertex plus summaries. Returns
+    /// `{"vertices", "out_degree", "in_degree", "out", "in"}`.
+    fn degree_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let r = self.inner.degree_stats().py()?;
+        let (ids, out) = pairs_u64(py, &r.out_degree);
+        let (_, inn) = pairs_u64(py, &r.in_degree);
+        let d = PyDict::new(py);
+        d.set_item("vertices", ids)?;
+        d.set_item("out_degree", out)?;
+        d.set_item("in_degree", inn)?;
+        d.set_item("out", summary_dict(py, &r.out)?)?;
+        d.set_item("in", summary_dict(py, &r.in_)?)?;
+        Ok(d)
+    }
+
+    /// Hyperdegree per vertex and size per hyperedge (hyper views only). Returns
+    /// `{"vertices", "vertex_degree", "hyperedges", "edge_size", "vertex", "edge"}`.
+    fn hyperdegree<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let r = self.inner.hyperdegree().py()?;
+        let (vids_, vdeg) = pairs_u64(py, &r.vertex_degree);
+        let eids: Vec<u64> = r.edge_size.iter().map(|&(e, _)| e.to_raw()).collect();
+        let esz: Vec<u64> = r.edge_size.iter().map(|&(_, n)| n).collect();
+        let d = PyDict::new(py);
+        d.set_item("vertices", vids_)?;
+        d.set_item("vertex_degree", vdeg)?;
+        d.set_item("hyperedges", PyArray1::from_vec(py, eids))?;
+        d.set_item("edge_size", PyArray1::from_vec(py, esz))?;
+        d.set_item("vertex", summary_dict(py, &r.vertex)?)?;
+        d.set_item("edge", summary_dict(py, &r.edge)?)?;
+        Ok(d)
+    }
+
+    /// s-connected components (hyper views only). `side` is `"vertices"` or `"hyperedges"`.
+    /// Returns `{"side", "ids", "component"}`.
+    #[pyo3(signature = (s=1, side="vertices", budget=None))]
+    fn s_components<'py>(&self, py: Python<'py>, s: u64, side: &str, budget: Option<u64>) -> PyResult<Bound<'py, PyDict>> {
+        let side_enum = match side {
+            "vertices" => nodus::Side::Vertices,
+            "hyperedges" => nodus::Side::Hyperedges,
+            other => return Err(PyValueError::new_err(format!("side must be 'vertices' or 'hyperedges', got {other:?}"))),
+        };
+        let r = self
+            .inner
+            .s_components(s, side_enum, budget.unwrap_or(nodus::analytics::DEFAULT_BUDGET))
+            .py()?;
+        let (ids, labels): (Vec<u64>, Vec<u64>) = match &r {
+            nodus::SComponents::Vertices(v) => (v.iter().map(|&(a, _)| a.to_raw()).collect(), v.iter().map(|&(_, b)| b.to_raw()).collect()),
+            nodus::SComponents::Hyperedges(e) => (e.iter().map(|&(a, _)| a.to_raw()).collect(), e.iter().map(|&(_, b)| b.to_raw()).collect()),
+        };
+        let d = PyDict::new(py);
+        d.set_item("side", side)?;
+        d.set_item("ids", PyArray1::from_vec(py, ids))?;
+        d.set_item("component", PyArray1::from_vec(py, labels))?;
+        d.set_item("component_count", r.component_count())?;
+        Ok(d)
+    }
+
+    /// 2-section clustering coefficient per vertex (hyper views only). Returns
+    /// `{"vertices", "coefficient", "mean_over_eligible"}`.
+    #[pyo3(signature = (budget=None))]
+    fn hyper_clustering<'py>(&self, py: Python<'py>, budget: Option<u64>) -> PyResult<Bound<'py, PyDict>> {
+        let r = self.inner.hyper_clustering(budget.unwrap_or(nodus::analytics::DEFAULT_BUDGET)).py()?;
+        let (ids, coef) = pairs_f64(py, &r.coefficient);
+        let d = PyDict::new(py);
+        d.set_item("vertices", ids)?;
+        d.set_item("coefficient", coef)?;
+        d.set_item("mean_over_eligible", r.mean_over_eligible)?;
+        Ok(d)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{:?}", self.inner)
+    }
+}
+
 /// A CSR matrix over engine memory. `indptr`/`indices` are read-only `uint64` NumPy arrays
 /// whose base object is this `CsrMatrix`; `zero_copy` says whether they alias the engine's
 /// published arrays (one tombstone-free level) or a merged copy (several levels).
@@ -988,6 +1269,148 @@ fn import_hif<'py>(py: Python<'py>, db: &PyDatabase, path: &str, hyper_relation:
     Ok(d)
 }
 
+/// Export hyper-relation `hyper_relation` of `snapshot` as a HIF JSON file. Returns the
+/// number of incidences written.
+#[pyfunction]
+#[pyo3(signature = (snapshot, path, hyper_relation="hif"))]
+fn export_hif(snapshot: &PySnapshot, path: &str, hyper_relation: &str) -> PyResult<usize> {
+    nodus::export_hif(&snapshot.inner, hyper_relation, path).py()
+}
+
+/// Import a MatrixMarket coordinate file as structural relation `relation`. Returns a dict:
+/// `relation`, `vertices` (a `uint64` NumPy array: 1-based matrix index `i` is
+/// `vertices[i - 1]`), `edges`, `field`, `symmetric`, `values_ignored`.
+#[pyfunction]
+#[pyo3(signature = (db, path, relation="r"))]
+fn import_matrix_market<'py>(py: Python<'py>, db: &PyDatabase, path: &str, relation: &str) -> PyResult<Bound<'py, PyDict>> {
+    let r = nodus::import_matrix_market(&db.inner, path, relation).py()?;
+    let d = PyDict::new(py);
+    d.set_item("relation", &r.relation)?;
+    d.set_item("vertices", PyArray1::from_vec(py, r.vertices.iter().map(|v| v.to_raw()).collect()))?;
+    d.set_item("edges", r.edges)?;
+    d.set_item("field", match r.field {
+        nodus::Field::Pattern => "pattern",
+        nodus::Field::Integer => "integer",
+    })?;
+    d.set_item("symmetric", r.symmetric)?;
+    d.set_item("values_ignored", r.values_ignored)?;
+    Ok(d)
+}
+
+/// Write binary relation `relation` of `snapshot` as a MatrixMarket coordinate file.
+/// `field` is `"pattern"` or `"integer"`; `symmetric=True` writes the lower triangle and
+/// raises `FormatError` if the matrix is not symmetric. Returns the entries written.
+#[pyfunction]
+#[pyo3(signature = (snapshot, path, relation, field="pattern", symmetric=false))]
+fn export_matrix_market(snapshot: &PySnapshot, path: &str, relation: &str, field: &str, symmetric: bool) -> PyResult<usize> {
+    let field = match field {
+        "pattern" => nodus::Field::Pattern,
+        "integer" => nodus::Field::Integer,
+        other => return Err(PyValueError::new_err(format!("field must be 'pattern' or 'integer', got {other:?}"))),
+    };
+    nodus::export_matrix_market(&snapshot.inner, relation, path, nodus::MatrixMarketOptions { field, symmetric }).py()
+}
+
+fn csv_options(
+    id_column: &str,
+    src_column: &str,
+    dst_column: &str,
+    id_property: &str,
+    types: Option<&Bound<'_, PyDict>>,
+) -> PyResult<nodus::CsvOptions> {
+    let mut opts = nodus::CsvOptions {
+        id_column: id_column.to_string(),
+        src_column: src_column.to_string(),
+        dst_column: dst_column.to_string(),
+        id_property: id_property.to_string(),
+        types: BTreeMap::new(),
+    };
+    if let Some(d) = types {
+        for (k, v) in d.iter() {
+            let name: String = k.extract()?;
+            let ty: String = v.extract()?;
+            let ty = match ty.as_str() {
+                "int" => nodus::CsvType::Int,
+                "float" => nodus::CsvType::Float,
+                "bool" => nodus::CsvType::Bool,
+                "str" | "string" => nodus::CsvType::String,
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "type for {name:?} must be one of 'int', 'float', 'bool', 'str', got {other:?}"
+                    )))
+                }
+            };
+            opts.types.insert(name, ty);
+        }
+    }
+    Ok(opts)
+}
+
+/// Import a vertices CSV and an edges CSV as structural relation `relation`. `types` is an
+/// optional dict of column name -> `"int"`/`"float"`/`"bool"`/`"str"`; undeclared columns are
+/// inferred. Returns a dict: `relation`, `vertices` (external id -> vertex id), `edges`,
+/// `columns` (name -> type used), `labels`.
+#[pyfunction]
+#[pyo3(signature = (db, vertices_path, edges_path, relation="r", *, id_column="id", src_column="src", dst_column="dst", id_property="csv:id", types=None))]
+#[allow(clippy::too_many_arguments)]
+fn import_csv<'py>(
+    py: Python<'py>,
+    db: &PyDatabase,
+    vertices_path: &str,
+    edges_path: &str,
+    relation: &str,
+    id_column: &str,
+    src_column: &str,
+    dst_column: &str,
+    id_property: &str,
+    types: Option<&Bound<'py, PyDict>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let opts = csv_options(id_column, src_column, dst_column, id_property, types)?;
+    let r = nodus::import_csv(&db.inner, vertices_path, edges_path, relation, &opts).py()?;
+    let d = PyDict::new(py);
+    d.set_item("relation", &r.relation)?;
+    let vs: BTreeMap<&str, u64> = r.vertices.iter().map(|(k, v)| (k.as_str(), v.to_raw())).collect();
+    d.set_item("vertices", vs)?;
+    d.set_item("edges", r.edges)?;
+    let cols: BTreeMap<&str, &str> = r
+        .columns
+        .iter()
+        .map(|(n, t)| {
+            (
+                n.as_str(),
+                match t {
+                    nodus::CsvType::Int => "int",
+                    nodus::CsvType::Float => "float",
+                    nodus::CsvType::Bool => "bool",
+                    nodus::CsvType::String => "str",
+                },
+            )
+        })
+        .collect();
+    d.set_item("columns", cols)?;
+    d.set_item("labels", &r.labels)?;
+    Ok(d)
+}
+
+/// Write `snapshot`'s vertices and the edges of binary relation `relation` as two CSV files.
+/// Returns `(vertices written, edges written)`.
+#[pyfunction]
+#[pyo3(signature = (snapshot, vertices_path, edges_path, relation, *, id_column="id", src_column="src", dst_column="dst", id_property="csv:id"))]
+#[allow(clippy::too_many_arguments)]
+fn export_csv(
+    snapshot: &PySnapshot,
+    vertices_path: &str,
+    edges_path: &str,
+    relation: &str,
+    id_column: &str,
+    src_column: &str,
+    dst_column: &str,
+    id_property: &str,
+) -> PyResult<(usize, usize)> {
+    let opts = csv_options(id_column, src_column, dst_column, id_property, None)?;
+    nodus::export_csv(&snapshot.inner, relation, vertices_path, edges_path, &opts).py()
+}
+
 /// The `nodus` Python module.
 #[pymodule(name = "nodus")]
 fn nodus_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -998,20 +1421,30 @@ fn nodus_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyQuery>()?;
     m.add_class::<PyHyperEdgeQuery>()?;
     m.add_class::<PyCsrMatrix>()?;
+    m.add_class::<PyLiveView>()?;
     m.add_class::<PyPredicate>()?;
     m.add_function(wrap_pyfunction!(eq, m)?)?;
     m.add_function(wrap_pyfunction!(ne, m)?)?;
     m.add_function(wrap_pyfunction!(is_null, m)?)?;
     m.add_function(wrap_pyfunction!(is_not_null, m)?)?;
     m.add_function(wrap_pyfunction!(import_hif, m)?)?;
+    m.add_function(wrap_pyfunction!(export_hif, m)?)?;
+    m.add_function(wrap_pyfunction!(import_matrix_market, m)?)?;
+    m.add_function(wrap_pyfunction!(export_matrix_market, m)?)?;
+    m.add_function(wrap_pyfunction!(import_csv, m)?)?;
+    m.add_function(wrap_pyfunction!(export_csv, m)?)?;
     m.add("NodusError", py.get_type::<NodusError>())?;
     m.add("StaleIdError", py.get_type::<StaleIdError>())?;
     m.add("WriterBusyError", py.get_type::<WriterBusyError>())?;
     m.add("CardinalityGuardError", py.get_type::<CardinalityGuardError>())?;
     m.add("HifError", py.get_type::<HifError>())?;
+    m.add("FormatError", py.get_type::<FormatError>())?;
+    m.add("ViewError", py.get_type::<ViewError>())?;
     m.add("ForkUnsafeError", py.get_type::<ForkUnsafeError>())?;
     m.add("LABEL_COLUMN_PREFIX", nodus::LABEL_COLUMN_PREFIX)?;
     m.add("HIF_ID_COLUMN", nodus::hif::HIF_ID_COLUMN)?;
+    m.add("CSV_LABEL_COLUMN", nodus::io::csv::LABEL_COLUMN)?;
+    m.add("DEFAULT_BUDGET", nodus::analytics::DEFAULT_BUDGET)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
