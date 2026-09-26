@@ -295,8 +295,18 @@ fn link_vendored(manifest_dir: &PathBuf, _out_dir: &PathBuf) -> PathBuf {
         // ThreadSanitizer is loaded too late". So the C is *instrumented* here and gets
         // its `__tsan_*`/`__asan_*` symbols resolved at load time from the executable,
         // which on macOS needs `-undefined dynamic_lookup` at the dylib link.
-        let cflags = format!("-fsanitize={san} -fno-sanitize-link-runtime -fno-omit-frame-pointer -g");
-        let ldflags = format!("{cflags} -Wl,-undefined,dynamic_lookup");
+        // ...for TSan. For ASan the dylib's module initialiser calls `__asan_init`
+        // *during dyld load*, before any executable-provided runtime is usable, so the
+        // C keeps Apple's own ASan runtime and the Rust side is left uninstrumented
+        // instead (see `ci/sanitizers.sh`).
+        let (cflags, ldflags) = if san == "thread" {
+            let c = format!("-fsanitize={san} -fno-sanitize-link-runtime -fno-omit-frame-pointer -g");
+            let l = format!("{c} -Wl,-undefined,dynamic_lookup");
+            (c, l)
+        } else {
+            let c = format!("-fsanitize={san} -fno-omit-frame-pointer -g");
+            (c.clone(), c)
+        };
         println!(
             "cargo:warning=graphblas-sys: vendored GraphBLAS built with -fsanitize={san} \
              (runtime supplied by the Rust executable)"

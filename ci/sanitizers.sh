@@ -5,16 +5,14 @@
 #
 #   usage: ci/sanitizers.sh <thread|address> <on|off>
 #
-# Both halves are instrumented: `GRAPHBLAS_SANITIZE` makes `graphblas-sys`'s
-# build script pass `-fsanitize=<san>` to the vendored GraphBLAS CMake build, and
-# `RUSTFLAGS=-Zsanitizer=<san>` instruments the Rust side (nightly only, and
-# `--target` must be passed explicitly so build scripts and proc-macros are NOT
-# built with the sanitizer).
+# `GRAPHBLAS_SANITIZE` makes `graphblas-sys`'s build script pass `-fsanitize=<san>`
+# to the vendored GraphBLAS CMake build, so the C half is instrumented too (a run
+# against an uninstrumented libgraphblas would prove very little). What the Rust
+# half does differs per sanitizer -- see the RUSTFLAGS block below.
 #
-# Known, expected noise on an OpenMP-ON build: the OpenMP runtime (Homebrew
-# libomp / libgomp) is NOT instrumented, so TSan reports races inside GraphBLAS's
-# own OpenMP worker synchronisation. Those are separated from reports naming
-# nodus/graphblas Rust frames by the classifier at the bottom of this script.
+# The OpenMP runtime (Homebrew libomp / libgomp) is never instrumented, so reports
+# rooted only in it are expected noise. The classifier at the bottom separates
+# reports whose stacks name OUR source files from those that do not.
 #
 # This script is the tested artefact; .github/workflows/concurrency.yml calls it.
 
@@ -33,7 +31,19 @@ mkdir -p "$OUT"
 export CARGO_TARGET_DIR="$REPO_ROOT/target-san-$SAN-$OMP"
 export GRAPHBLAS_SANITIZE="$SAN"
 export GRAPHBLAS_OPENMP="$OMP"
-export RUSTFLAGS="-Zsanitizer=$SAN -Cdebuginfo=1"
+# TSan: instrument both halves (one runtime, rustc's, supplied by the executable).
+# ASan on macOS: the instrumented dylib's module initialiser needs `__asan_init`
+# resolved *at load time*, which `-fno-sanitize-link-runtime` cannot provide from an
+# executable that is itself only linked against rustc's runtime -- the process dies in
+# dyld before `main`. So for ASan the C keeps its own Apple runtime and the **Rust side
+# is left uninstrumented**: the run covers every allocation and access made by the
+# vendored GraphBLAS C (which is where §29's double free lived and where a container
+# lifecycle bug would show), and does NOT cover pure-Rust memory errors.
+if [ "$SAN" = thread ]; then
+  export RUSTFLAGS="-Zsanitizer=$SAN -Cdebuginfo=1"
+else
+  export RUSTFLAGS="-Cdebuginfo=1"
+fi
 export HAZARD_NNZ="${HAZARD_NNZ:-200}"
 export HAZARD_ROUNDS="${HAZARD_ROUNDS:-5000}"
 export RUST_BACKTRACE=1
@@ -51,13 +61,15 @@ if [ "$(uname -s)" = Darwin ]; then
   RT_DIR="$(rustc --print sysroot)/lib/rustlib/$HOST_TARGET/lib"
   case "$SAN" in
     thread)  RT="$(echo "$RT_DIR"/librustc-*_rt.tsan.dylib)" ;;
-    address) RT="$(echo "$RT_DIR"/librustc-*_rt.asan.dylib)" ;;
+    address) RT="$(echo "$(dirname "$(xcrun --find clang)")"/../lib/clang/*/lib/darwin/libclang_rt.asan_osx_dynamic.dylib)" ;;
   esac
   if [ -f "$RT" ]; then
     export DYLD_INSERT_LIBRARIES="$RT"
     echo "DYLD_INSERT_LIBRARIES=$RT" | tee -a "$OUT/summary.txt"
   fi
 fi
+
+if [ "$SAN" = thread ]; then BUILD_STD="-Zbuild-std"; else BUILD_STD=""; fi
 
 PROBES=(
   counter_24000_independent_matrices_no_lifecycle
@@ -75,10 +87,10 @@ CORE_TESTS=(
 
 run() { # run <label> <cargo test args...>
   local label="$1"; shift
-  # -Zbuild-std: nightly refuses to link sanitizer-instrumented crates against an
-  # uninstrumented prebuilt std ("mixing -Zsanitizer will cause an ABI mismatch"),
-  # and an instrumented std is what we want anyway.
-  cargo test -Zbuild-std --target "$HOST_TARGET" "$@" > "$OUT/$label.log" 2>&1
+  # -Zbuild-std (TSan only): nightly refuses to link sanitizer-instrumented crates
+  # against an uninstrumented prebuilt std ("mixing -Zsanitizer will cause an ABI
+  # mismatch"), and an instrumented std is what we want anyway.
+  cargo test $BUILD_STD --target "$HOST_TARGET" "$@" > "$OUT/$label.log" 2>&1
   local rc=$?
   local reports
   reports=$(grep -c 'WARNING: ThreadSanitizer\|ERROR: AddressSanitizer' "$OUT/$label.log")
@@ -94,17 +106,24 @@ for t in "${CORE_TESTS[@]}"; do
 done
 
 # --- classification -------------------------------------------------------
-# A report is "ours" if any frame in it names a Rust source file from this repo
-# (crates/...) or a nodus/graphblas Rust symbol. Everything else is engine- or
-# runtime-internal (libomp, libgraphblas C, libsystem).
+# A report is "ours" if any frame in it names one of OUR source files. TSan/ASan
+# print the *basename* of a Rust source file (openmp_hazard.rs, snapshot.rs,
+# level.rs, ...), never a crates/ path, so match on those names -- the first
+# version of this classifier matched `crates/...` and therefore reported "none"
+# for a report whose stack was half our own frames. Everything not matching is
+# engine- or runtime-internal (libgraphblas C, libomp, libsystem, std).
+OUR_FILES='openmp_hazard\.rs|matrix_ffi_roundtrip\.rs|container\.rs|level\.rs|relation\.rs|hyper_relation\.rs|snapshot\.rs|traversal\.rs|columns\.rs|live_view\.rs|analytics\.rs|comembership\.rs|crates/(nodus|graphblas)'
 OURS=0
 for f in "$OUT"/*.log; do
-  if awk '/WARNING: ThreadSanitizer|ERROR: AddressSanitizer/{inr=1} inr&&/crates\/(nodus|graphblas)/{print FILENAME": "$0; found=1} /^SUMMARY:/{inr=0} END{exit !found}' "$f"; then
-    OURS=1
+  if grep -nE "^ +#[0-9]+ .*($OUR_FILES)" "$f" | grep -q .; then
+    if grep -qE 'WARNING: ThreadSanitizer|ERROR: AddressSanitizer' "$f"; then
+      echo "report with our frames in: $f" | tee -a "$OUT/summary.txt"
+      OURS=1
+    fi
   fi
 done
 
-echo "--- $SAN / OpenMP=$OMP: reports naming our code: $([ $OURS -eq 1 ] && echo YES || echo none)" \
+echo "--- $SAN / OpenMP=$OMP: reports whose stacks name our code: $([ $OURS -eq 1 ] && echo YES || echo none)" \
   | tee -a "$OUT/summary.txt"
 [ "$OURS" -eq 0 ] || exit 1
 echo "sanitizer gate ($SAN, OpenMP=$OMP): PASS"
