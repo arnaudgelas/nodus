@@ -12,6 +12,15 @@
 //!    references an edge listed in `edges` when that list is present (HIF lets `nodes` be
 //!    implicit, so incidence nodes absent from `nodes` are created; an incidence edge absent
 //!    from a present `edges` list is an error); no duplicate `(edge, node, role)` incidence.
+//! Export ([`export_hif`], T-091) is the inverse: every live vertex becomes a `nodes` entry
+//! (its id the `hif:id` column when it has one, else its slot as an integer; its property
+//! columns become `attrs`), every hyperedge of the named hyper-relation becomes an `edges`
+//! entry keyed by its slot, and every membership becomes an `incidences` entry carrying
+//! `direction` for any role other than `"member"`. `import -> export -> import` is a fixed
+//! point up to vertex/hyperedge *ids*, which the second import mints afresh -- `tests/
+//! interchange.rs` checks structural equality (the same node ids, edge ids and
+//! `(edge, node, role)` incidence set).
+//!
 //! 3. **commit** -- one write transaction: the hyper-relation is declared with the roles the
 //!    document uses (`direction` when present, else `"member"`), every node becomes a vertex
 //!    carrying its original id in the `hif:id` column (`String` or `I64`) and its scalar
@@ -25,6 +34,7 @@ use nodus_core::{EdgeId, Value, VertexId};
 use serde_json::Value as Json;
 
 use crate::database::Database;
+use crate::snapshot::Snapshot;
 use crate::error::{Error, Result};
 
 /// The property column holding each imported node's original HIF id.
@@ -270,4 +280,120 @@ pub fn import_hif_str(db: &Database, text: &str, hyper_relation: &str) -> Result
         skipped_edge_attrs,
         skipped_node_attrs,
     })
+}
+
+
+// ---------------------------------------------------------------------------------------
+// Export (T-091)
+// ---------------------------------------------------------------------------------------
+
+fn json_of(v: &Value) -> Json {
+    match v {
+        Value::Null => Json::Null,
+        Value::Bool(b) => Json::Bool(*b),
+        Value::I64(i) => Json::Number((*i).into()),
+        Value::F64(f) => serde_json::Number::from_f64(*f).map(Json::Number).unwrap_or(Json::Null),
+        Value::String(s) => Json::String(s.clone()),
+        // HIF attrs are JSON scalars; bytes have no scalar form, so they export as lowercase
+        // hex (and re-import as a string). A timestamp exports as its millisecond integer.
+        Value::Bytes(b) => Json::String(b.iter().map(|x| format!("{x:02x}")).collect()),
+        Value::Timestamp(ms) => Json::Number((*ms).into()),
+    }
+}
+
+/// The HIF node id of `v`: its [`HIF_ID_COLUMN`] value when it has one, else its slot.
+fn node_id(snapshot: &Snapshot, v: VertexId) -> Result<Json> {
+    Ok(match snapshot.get_property(v, HIF_ID_COLUMN).unwrap_or(None) {
+        Some(Value::String(s)) => Json::String(s),
+        Some(Value::I64(i)) => Json::Number(i.into()),
+        _ => Json::Number(snapshot.slot_of(v)?.into()),
+    })
+}
+
+/// Writes hyper-relation `hyper_relation` of `snapshot` as a HIF document. Returns the
+/// document text. See the module doc comment for the mapping and the round-trip contract.
+pub fn export_hif_string(snapshot: &Snapshot, hyper_relation: &str) -> Result<String> {
+    let roles = snapshot.roles(hyper_relation)?;
+
+    // Incidences, by hyperedge slot, from each role's incidence matrix (rows = vertex slots,
+    // columns = hyperedge slots).
+    let mut incidences: Vec<(u64, u64, String)> = Vec::new();
+    let mut edge_slots: BTreeSet<u64> = BTreeSet::new();
+    for role in &roles {
+        let csr = snapshot.incidence_csr(hyper_relation, role)?;
+        let (nrows, _) = csr.shape();
+        let (indptr, indices) = (csr.indptr(), csr.indices());
+        for slot in 0..nrows {
+            if snapshot.vertex_at_slot(slot).is_none() {
+                continue;
+            }
+            let (lo, hi) = (indptr[slot as usize] as usize, indptr[slot as usize + 1] as usize);
+            for &e in &indices[lo..hi] {
+                edge_slots.insert(e);
+                incidences.push((e, slot, role.clone()));
+            }
+        }
+    }
+    incidences.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+
+    let mut nodes = Vec::new();
+    let columns = snapshot.columns();
+    for v in snapshot.vertices() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("node".into(), node_id(snapshot, v)?);
+        let mut attrs = serde_json::Map::new();
+        for c in &columns {
+            if c == HIF_ID_COLUMN {
+                continue;
+            }
+            if let Some(val) = snapshot.get_property(v, c)? {
+                if val != Value::Null {
+                    attrs.insert(c.clone(), json_of(&val));
+                }
+            }
+        }
+        if !attrs.is_empty() {
+            obj.insert("attrs".into(), Json::Object(attrs));
+        }
+        nodes.push(Json::Object(obj));
+    }
+
+    let edges: Vec<Json> = edge_slots
+        .iter()
+        .map(|&e| {
+            let mut o = serde_json::Map::new();
+            o.insert("edge".into(), Json::Number(e.into()));
+            Json::Object(o)
+        })
+        .collect();
+
+    let mut inc_json = Vec::with_capacity(incidences.len());
+    for (e, slot, role) in &incidences {
+        let v = snapshot.vertex_at_slot(*slot).expect("filtered to live slots above");
+        let mut o = serde_json::Map::new();
+        o.insert("edge".into(), Json::Number((*e).into()));
+        o.insert("node".into(), node_id(snapshot, v)?);
+        if role != DEFAULT_ROLE {
+            o.insert("direction".into(), Json::String(role.clone()));
+        }
+        inc_json.push(Json::Object(o));
+    }
+
+    let mut doc = serde_json::Map::new();
+    doc.insert("network-type".into(), Json::String("undirected".into()));
+    doc.insert("nodes".into(), Json::Array(nodes));
+    doc.insert("edges".into(), Json::Array(edges));
+    doc.insert("incidences".into(), Json::Array(inc_json));
+    Ok(serde_json::to_string_pretty(&Json::Object(doc)).expect("a JSON object of scalars serialises"))
+}
+
+/// [`export_hif_string`] straight to a file. Returns the number of incidences written.
+pub fn export_hif(snapshot: &Snapshot, hyper_relation: &str, path: impl AsRef<Path>) -> Result<usize> {
+    let text = export_hif_string(snapshot, hyper_relation)?;
+    let count = serde_json::from_str::<Json>(&text)
+        .ok()
+        .and_then(|d| d.get("incidences").and_then(|i| i.as_array().map(|a| a.len())))
+        .unwrap_or(0);
+    std::fs::write(path, text)?;
+    Ok(count)
 }

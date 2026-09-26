@@ -75,6 +75,24 @@ pub enum Error {
     /// The checkpoint directory holds files this build cannot read (bad magic, unsupported
     /// format version, truncated/inconsistent data). The message is the store's own.
     Checkpoint(String),
+    /// An interchange file (MatrixMarket, CSV, HIF) failed validation (T-091). Staged the
+    /// same way HIF import is: `stage` is `"schema"` (header/shape), `"ids"` (referential
+    /// and uniqueness checks) or `"commit"`, and nothing is written to the database unless
+    /// every earlier stage passed. `line` is the 1-based line (or row) number in the source
+    /// when the failure is attributable to one.
+    Format {
+        /// `"matrix-market"`, `"csv"` or `"hif"`.
+        format: &'static str,
+        /// Which validation stage rejected the input.
+        stage: &'static str,
+        /// The file the failure is in, when several are read at once (the CSV importer reads
+        /// a vertices file and an edges file).
+        file: Option<String>,
+        /// 1-based line/row number, when the failure is attributable to one.
+        line: Option<usize>,
+        /// What was wrong.
+        message: String,
+    },
     /// A HIF document failed validation. `stage` is `"schema"`, `"ids"`, or `"commit"`.
     Hif {
         /// Which validation stage rejected the document.
@@ -117,6 +135,16 @@ impl fmt::Display for Error {
             }
             Error::Io(e) => write!(f, "I/O error: {e}"),
             Error::Checkpoint(m) => write!(f, "checkpoint error: {m}"),
+            Error::Format { format, stage, file, line, message } => {
+                write!(f, "{format} rejected at stage {stage:?}")?;
+                if let Some(file) = file {
+                    write!(f, " in {file}")?;
+                }
+                if let Some(line) = line {
+                    write!(f, " at line {line}")?;
+                }
+                write!(f, ": {message}")
+            }
             Error::Hif { stage, message } => write!(f, "HIF import rejected at stage {stage:?}: {message}"),
             Error::NotInView { slot: Some(s) } => write!(f, "slot {s} is not in the live view"),
             Error::NotInView { slot: None } => write!(f, "id is not in the live view"),

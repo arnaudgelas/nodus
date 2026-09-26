@@ -17,7 +17,12 @@
 //!   [`Snapshot::reach`], [`Snapshot::gather`], the D-27 builder ([`VertexQuery`],
 //!   [`RowQuery`], [`HyperEdgeQuery`]) and its owned form ([`QuerySpec`] +
 //!   [`Snapshot::execute`]), and the CSR export ([`CsrView`]).
-//! - [`hif::import_hif`]: the HIF JSON hypergraph interchange format, staged validation.
+//! - [`analytics`] (T-070/T-071/T-072, §34): [`LiveView`] plus BFS, connected components,
+//!   PageRank, triangle count, degree statistics and the hypergraph kernels, over facade
+//!   types; one-shot forms hang off [`Snapshot`].
+//! - Interchange (T-091): [`hif::import_hif`]/[`hif::export_hif`] (JSON hypergraph
+//!   interchange), [`io::matrix_market`] and [`io::csv`], all with staged validation and
+//!   line-numbered [`Error::Format`] diagnostics.
 //!
 //! # The full loop: open, write, query, save, load
 //!
@@ -78,6 +83,7 @@ pub mod analytics;
 pub mod database;
 pub mod error;
 pub mod hif;
+pub mod io;
 pub mod query;
 pub mod snapshot;
 
@@ -87,7 +93,12 @@ pub use analytics::{
 };
 pub use database::{label_column, Database, RelationKind, WriteTxn, LABEL_COLUMN_PREFIX};
 pub use error::{Error, Result};
-pub use hif::{import_hif, import_hif_str, HifImport};
+pub use hif::{export_hif, export_hif_string, import_hif, import_hif_str, HifImport};
+pub use io::csv::{export_csv, export_csv_strings, import_csv, import_csv_str, CsvImport, CsvOptions, CsvType};
+pub use io::matrix_market::{
+    export_matrix_market, export_matrix_market_string, import_matrix_market, import_matrix_market_str, Field,
+    MatrixMarketImport, MatrixMarketOptions,
+};
 pub use query::{
     explain, BridgeKind, ComembershipForm, Direction, Executor, HyperEdgeQuery, MaxHops, Plan, PlanOp, PlanStep,
     Predicate, QueryResult, QuerySource, QuerySpec, QueryStep, RoleOp, Row, RowQuery, StepKind, VertexQuery,
