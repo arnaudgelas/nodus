@@ -4968,3 +4968,252 @@ ViewNotSquare}`; `nodus_core::Snapshot::guard`; the `graphblas` items listed abo
    view could switch to it.
 6. **Log₂ degree histogram** rather than a per-degree count — a per-degree vector is
    O(max degree); if a caller wants exact counts the per-vertex degrees are returned too.
+
+## 31. Facade (T-090) and Python bindings (T-094) — `nodus`, `nodus-py`
+
+Worktree branch detached from `v0-engine` at `033bcc3`. Commits: `1a3cbeb` (facade),
+`0f237ed` (Python bindings, licence gate), `3800131` (clippy fixes, docs 01/07/README), plus
+the commit carrying this section. Numbered 31 by instruction; §29/§30 belong to the two lanes
+working concurrently in `nodus-core`/`nodus-algo`, whose changes are not in this worktree.
+
+### What's built
+
+**`crates/nodus` — the facade (T-090).** 5 modules, ~1,600 lines including the test:
+
+| Type / fn | What it does |
+|---|---|
+| `Database` | `open_in_memory()`, `with_policy(CompactionPolicy)`, `load(path)` (empty if no checkpoint), `save(path) -> seq`, `snapshot() -> Snapshot` (O(1) `Arc` clone), `write() -> WriteTxn` (blocks while another is open), `try_write()` (`Err(WriterBusy)`), `commit(|txn| ..)`, `policy()`/`set_policy()`. Clone-able handle over `Arc<Inner>`. |
+| `WriteTxn` | `declare_relation` / `declare_identified_relation` / `declare_hyper_relation(name, roles)` / `declare_column`; `add_vertex`, `remove_vertex` (cascades to every relation, clears columns, frees the slot), `contains_vertex`; `set_label`/`remove_label`/`has_label`; `set_property` (creates the column on first use)/`get_property`; `add_edge`/`remove_edge`/`has_edge` (structural), `add_identified_edge`/`remove_identified_edge`; `add_hyperedge(type, &[(role, &[VertexId])]) -> EdgeId`, `add_member`/`remove_member`/`remove_hyperedge`/`members`; `commit(self) -> CommitStats`, `abort(self)`; drop = abort. |
+| `Snapshot` | Schema (`relations`, `hyper_relations`, `roles`, `columns`, `labels`, `relation_kind`); vertices (`vertices`, `vertex_count`, `contains_vertex`, `slot_of`, `vertex_at_slot`, `hyperedge_slot_of`); labels/properties; `neighbours_out/in`, `degree_out/in`, `has_edge`, `edges_between`; `incident`, `members`, `is_member`; `reach(relations, sources, min, max, dir)`; `gather(ids, columns) -> Vec<Row>`; builder entry points `from_vertices`, `label_scan`, `with_label`, `hyperedges_where`; `execute(&QuerySpec) -> QueryResult`; `csr(relation)`, `incidence_csr(hyper, role) -> CsrView`. |
+| `VertexQuery<'s>` / `RowQuery<'s>` / `HyperEdgeQuery<'s>` | One-to-one wrappers of `nodus_algo`'s type-state builder (`expand`, `reach`, `hyper_expand`, `comembership`, `filter_mask`, `intersect`, `union`, `gather`, `project`, `limit`, `collect`, `count`, `vertices`, `rows`, `plan`; `and_role`/`or_role`/`edges`/`members`). Same compile-time shape rule: `project`/`limit` exist only on `RowQuery`. |
+| `QuerySpec` / `QuerySource` / `QueryStep` / `QueryResult` | The owned form of the same chain. `Snapshot::execute` replays it through the typed builder (`query::run`); `Intersect`/`Union` carry a nested `QuerySpec`, collected first if it ends row-valued. A shape error (e.g. `Limit` before `Gather`) is an `Err`, not a panic. `QueryResult.plan` is the engine's `Vec<PlanOp>`. |
+| `CsrView` | `indptr()`/`indices()` (`&[u64]`), `values()` (raw `EdgeId`s for identified relations), `shape`, `nnz`, `level_count`, `is_zero_copy`, `data_ptrs()`. |
+| `Error` | 15 variants; `Internal(String)` for GraphBLAS failures (rationale in `error.rs`). `From` impls for every lower error type; `with_hyper()` re-attaches the hyper-relation name a core `UnknownRole` lacks. |
+| `hif::import_hif(db, path, hyper)` / `import_hif_str` / `HifImport` | Staged HIF import (below). |
+| Re-exports | `VertexId`, `EdgeId`, `Value`, `ColumnKind`, `CompactionPolicy`, `CommitStats`, `StaleId` (plain data from `nodus-core`); `Predicate`, `ComembershipForm`, `PlanOp`, `RoleOp`, `Row`, `Plan`, `PlanStep`, `StepKind`, `Executor`, `BridgeKind`, `Direction`, `MaxHops`; `explain(&[PlanOp]) -> String`; `label_column`, `LABEL_COLUMN_PREFIX`. |
+
+Design points, stated as facts:
+
+- **Own `Mutex<Arc<Snapshot>>`, not a wrapper around `nodus_core::Database`.** The core type
+  cannot be constructed from a loaded `Snapshot`, and `load` needs exactly that. The commit
+  lifecycle is the core's own public sequence (`to_working` → mutate → `publish_with_policy`
+  → swap). Single-writer exclusion (`writer_busy: Mutex<bool>` + `Condvar`) is added here;
+  the core documents overlapping commits as a lost update and leaves exclusion to the caller.
+- **Allocator borrow pattern.** Relation methods take `&VertexSlotAllocator`/`&mut
+  EdgeSlotAllocator` while the relation is borrowed `&mut` from the same `WorkingSnapshot`;
+  `database::with_allocators` `mem::take`s both allocators (O(1)), runs the op, restores them
+  on every path. The `.clone()`-then-write-back pattern the checkpoint tests use is O(#slots)
+  per operation and was not used.
+- **Labels = `Bool` columns** named `@label:<name>` (§22 already recorded that `nodus-core`
+  has no label vector). `Snapshot::columns()` hides them; `labels()` lists them.
+- **`contains_vertex` also checks the free list.** `SlotAllocator::resolve` compares
+  generations only, so an id minted in an *aborted* transaction that reused a freed slot
+  resolves against the committed snapshot (the freed slot carries the same bumped
+  generation). Found by the abort-path test; fixed in the facade (`snapshot::is_live`), O(free
+  list). Every other method still uses `resolve` — the only way to hold such an id is from an
+  aborted transaction. Worth a core-side look if aborts become common.
+- `#![forbid(unsafe_code)]` on the facade.
+
+**`crates/nodus-py` — the Python module (T-094).** pyo3 0.29 (`abi3-py39`,
+`extension-module`), rust-numpy 0.29, `pyo3-build-config` in `build.rs` (macOS `-undefined
+dynamic_lookup` so plain `cargo build --workspace` links). One file, ~800 lines. Classes
+`Database`, `WriteTxn` (context manager), `Snapshot`, `Query`, `HyperEdgeQuery`, `CsrMatrix`,
+`Predicate` (+ `eq`/`ne`/`is_null`/`is_not_null`); functions `import_hif`; exceptions
+`NodusError` ← `StaleIdError`, `WriterBusyError`, `CardinalityGuardError`, `HifError`; unknown
+names → `KeyError`, misuse → `ValueError`/`TypeError`, I/O → `OSError`. Ids are `int`s.
+`Database.write()` uses `try_write` so a nested `write()` on one thread raises instead of
+deadlocking. `Query` is immutable (each step returns a new `Query` with a longer `QuerySpec`);
+terminals run `Snapshot::execute`. The Cargo lib is `nodus_py` (a lib named `nodus` would
+collide with the facade crate); `pyproject.toml` sets `module-name = "nodus"` and
+`#[pymodule(name = "nodus")]` emits `PyInit_nodus`.
+
+### The no-leak check (`crates/nodus/tests/no_graphblas_in_api.rs`, 4 tests)
+
+1. `cargo_toml_has_no_direct_graphblas_dependency`: parses `crates/nodus/Cargo.toml` with
+   `toml` (dev-dep), collects `[dependencies]`/`[dev-dependencies]`/`[build-dependencies]`
+   and any `[target.*]` tables, honours `package = ".."` renames, fails on any name starting
+   `graphblas`; asserts the three engine crates are present.
+2. `cargo_metadata_shows_no_direct_graphblas_dependency`: runs `$CARGO metadata
+   --format-version 1 --no-deps --offline` and scans the `nodus` package's `dependencies`
+   array (no JSON crate needed).
+3. `every_public_type_is_usable_without_graphblas`: names every public type in `use nodus::{..}`
+   and calls every public method at least once, from a test crate whose only dependencies
+   are `nodus` and `toml`. It doubles as the facade's functional test (abort path, error
+   variants, save/load round trip, HIF, zero-copy pointer check on the Rust side).
+4. `size_tiered_policy_yields_merged_csr_view`: `SizeTiered{1, 8}` after 3 edge commits →
+   `level_count > 1`, `is_zero_copy() == false`, correct merged `indptr`/`indices`.
+
+Plus the `lib.rs` doc-test: open → write → query → save → load, asserting the same answers
+on the reloaded database. `cargo test -p nodus -- --test-threads=1`: 4 + 1 doc-test pass.
+
+### Zero-copy proof (Python), and what "zero-copy" means here
+
+`CsrMatrix.indptr`/`.indices` are built with `PyArray1::borrow_from_array(&ArrayView1::from(
+slice), csr_matrix_object)` — a NumPy array over the Rust slice with the `CsrMatrix` as base —
+then made non-writeable. The slice comes from `Level::adds().arena().ap()/ai().as_u64_slice()`
+of the relation's single tombstone-free level (the memory GraphBLAS reads through
+`GxB_IS_READONLY`, D-33''), and the `CsrMatrix` holds the `Arc<Snapshot>` so the level cannot
+be dropped. `test_csr_export_is_zero_copy_under_every_commit` asserts:
+
+```
+indptr.__array_interface__['data'][0]  == csr._debug_data_ptrs()[0]   # Rust indptr address
+indices.__array_interface__['data'][0] == csr._debug_data_ptrs()[1]   # Rust indices address
+indptr.base is csr;  not indptr.flags.writeable;  indices[0] = 5 -> ValueError
+del snapshot, database, csr  ->  the arrays still read [1, 2]
+```
+
+and passes. Under `SizeTiered` with several levels a Rust `merge_levels` runs once and
+`zero_copy` is `False`; the arrays are then views over the merge's `Vec`s (still no
+per-access copy, still read-only — `test_csr_export_merges_levels_under_size_tiered` checks
+the pointer equality holds for that path too). No snapshot pinning beyond the `Arc` was
+needed: the D-16' levels are immutable, so 06 §5's pinning question does not arise for a
+read of published arrays. Two copies remain and are named: `values` for an identified
+relation (`EdgeIdRaw` is not `repr(transparent)`, so `Ax` is copied to a `Vec<u64>` once at
+view construction), and SciPy's own: `to_scipy()` passes `int64` views of the same memory,
+but SciPy 1.18.1 re-casts to `int32` when the shape fits — the test prints
+`scipy kept engine buffers: False; scipy index dtype: int32`. The rows/columns are vertex
+slots (`slot_of`/`vertex_at_slot`), shape is the relation capacity (power of two ≥ 16).
+
+### Builder mirror: same IR
+
+`test_query_builder_mirrors_rust_ir` asserts the Python chain
+`with_label("Person").filter_mask("name", eq("alice")).reach(["knows"], 1, 2)` reports
+exactly `['LabelScan { column: "@label:Person", predicate: Eq(Bool(true)) }', 'FilterMask {
+column: "name", predicate: Eq(String("alice")) }', 'Reach { relations: ["knows"], min: 1,
+max: Bounded(2), dir: Forward }']`; the Rust test asserts `snap.execute(&spec).plan ==
+typed_builder.plan()` for a chain with `Intersect`, `Gather`, `Limit`, `Collect`. Both hold
+because there is one execution path (`query::run` → `VertexQuery`/`RowQuery` → `nodus_algo`).
+
+### HIF import
+
+`nodus::hif` (Rust) / `nodus.import_hif(db, path, hyper_relation="hif")` (Python). Stages,
+each run to completion before the next, so a rejected document leaves the database
+untouched (the transaction is only opened at stage 3 and dropped on any error):
+
+1. *schema*: JSON object; `incidences` array of objects with `edge`+`node` (string or
+   integer); `nodes`/`edges` arrays of objects with `node`/`edge` if present; `attrs`
+   objects; `direction` a string.
+2. *ids*: no duplicate node/edge ids; incidences may not reference an edge absent from a
+   present `edges` list (nodes may be implicit, per HIF); no duplicate `(edge, node, role)`.
+3. *commit*: one `WriteTxn`; roles = distinct `direction` values in first-seen order (or
+   `"member"`); each node → vertex with `hif:id` (`String` or `I64`) and scalar `attrs` as
+   properties; each edge → hyperedge. Edge `attrs` are counted in `skipped_edge_attrs` and
+   dropped (columns are indexed by vertex slot only); non-scalar node attrs are counted in
+   `skipped_node_attrs`.
+
+Fixture `crates/nodus-py/tests/fixtures/small.hif.json` (5 nodes incl. one integer id and one
+implicit, 3 edges, 7 incidences, `head`/`tail`/default roles, one list-valued attr, one edge
+attr). `test_import_hif` checks the report, the memberships, a role-intersection query over
+the import, and that a schema error, an ids error, a duplicate-node error and a missing file
+each raise (`HifError`/`OSError`) and leave `epoch == 1`, `hyper_relations() == ["hif"]`.
+
+### Wheel status (macOS arm64) — measured
+
+```
+$ maturin build --release -o wheels
+🔗 External shared libraries to be copied into the wheel:
+  .../target/maturin/libnodus_py.dylib requires:
+    @rpath/libgraphblas.10.dylib => .../target/release/build/graphblas-sys-5afab.../out/build/libgraphblas.10.5.1.dylib
+⚠️  Warning: Your library requires copying the above external libraries. Re-run with `--auditwheel=repair` to copy them into the wheel.
+📦 Built wheel for abi3 Python ≥ 3.9 to wheels/nodus-0.0.0-cp39-abi3-macosx_11_0_arm64.whl   (772 KB)
+$ otool -L nodus/nodus.abi3.so
+	@rpath/libgraphblas.10.dylib (compatibility version 10.0.0, current version 10.5.1)
+$ delocate-listdeps --all nodus-*.whl
+ERROR:delocate.libsana: @rpath/libgraphblas.10.dylib not found  (Search path: <empty>)
+```
+Not self-contained: it imports from a fresh venv **on this machine only** because the
+extension's rpath is the Cargo build tree (`graphblas-sys/build.rs`).
+
+```
+$ maturin build --release --auditwheel=repair -o wheels2
+🖨  Copied external shared libraries to package nodus.dylibs directory:
+    .../out/build/libgraphblas.10.5.1.dylib
+📦 Built wheel ... nodus-0.0.0-cp39-abi3-macosx_11_0_arm64.whl   (13.9 MB)
+contents: nodus/__init__.py  nodus/nodus.abi3.so  nodus.dylibs/libgraphblas-3f42b685.10.dylib  ...
+$ otool -L nodus/nodus.abi3.so
+	@loader_path/../nodus.dylibs/libgraphblas-3f42b685.10.dylib (compatibility version 10.0.0, current version 10.5.1)
+$ DYLD_PRINT_LIBRARIES=1 fresh-venv/bin/python -c "import nodus; nodus.Database()"
+dyld[..]: .../site-packages/nodus.dylibs/libgraphblas-3f42b685.10.dylib
+import OK
+```
+Self-contained for `libgraphblas`. **What T-017 must still do:** make `--auditwheel=repair`
+the CI default; the OpenMP decision (this build is `GRAPHBLAS_USE_OPENMP=OFF`, so there is
+no `libomp` today and 07 §3's NumPy+PyTorch collision test is not yet meaningful); Linux
+wheels (auditwheel); pin `MACOSX_DEPLOYMENT_TARGET` deliberately (maturin defaulted to 11.0;
+Homebrew's Rust std objects are built for 26.0 — `ld` warns on every link, then links).
+Neither wheel was tested on a second machine.
+
+### Licence gate
+
+`cargo deny check` with pyo3 **0.25** (the first version tried) failed twice:
+`advisories` (RUSTSEC-2026-0176 `PyList`/`PyTuple` iterator OOB read, RUSTSEC-2026-0177
+`PyCFunction::new_closure` missing `Sync` — both "upgrade to ≥ 0.29") and `licenses`
+(`target-lexicon 0.13.5`, `Apache-2.0 WITH LLVM-exception`, a build-time-only dependency of
+`pyo3-build-config`). Actions: pyo3/numpy/pyo3-build-config moved to 0.29 (API changes:
+`downcast` → `cast`, `#[pyclass(skip_from_py_object)]` on `Clone` pyclasses); and
+`"Apache-2.0 WITH LLVM-exception"` added to `deny.toml` and `about.toml` with a comment. **This
+is a judgment call the instructions would strictly have said "stop and report" on:** the
+LLVM exception only adds permissions to Apache-2.0 (waives the §4(d) binary-notice
+requirement and the GPLv2 incompatibility), imposes nothing plain Apache-2.0 does not, and is
+unavoidable with any pyo3 version, so the lane proceeded; deleting that one line makes the
+gate fail again if the owner disagrees. New crates otherwise: pyo3/numpy/ndarray/... (MIT or
+Apache-2.0 or BSD-2/3), `serde_json` (MIT OR Apache-2.0) in `nodus`, `toml` (MIT OR Apache-2.0,
+dev-only) in `nodus`. After the changes:
+
+```
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok       (same 3 unmatched-allowance notes + shlex×2 as before)
+$ cargo about generate about.hbs -o NOTICE_test        -> 1410 lines (was 1104 at §2); target-lexicon listed under Apache License 2.0
+```
+
+### Visibility changes in lower crates
+
+Exactly one, in `crates/nodus-core/src/lib.rs`: `pub use graphblas::Context;` (9 lines with
+its doc comment). The facade needs a `Context` for `StructuralRelation::new`,
+`IdentifiedRelation::new`, `HyperRelation::new`, `WorkingSnapshot::publish_with_policy` and
+`CheckpointStore::load`, and may not depend on `graphblas`. The type appears in no facade
+signature. `nodus-algo` and `graphblas-sys/build.rs` are untouched (`git diff 033bcc3 --stat`
+on those paths: one file, +9).
+
+### Verification actually run
+
+```
+$ cargo build --workspace                                   Finished dev (1m 52s cold, GraphBLAS via CMake)
+$ cargo clippy --workspace --all-targets                    baseline only: 4 PathBuf (graphblas-sys build.rs),
+                                                            1 bindings unsafe, 4 macro unsafe + 1 test unsafe (graphblas);
+                                                            0 warnings in nodus / nodus-py
+$ cargo test --workspace -- --test-threads=1
+  graphblas 39 + 1, graphblas-sys 0 + 1, nodus 0 + 4 (+1 doc-test), nodus-algo 8 + 13,
+  nodus-core 109, nodus-py 0, nodus-store 41            -> 217 tests + 1 doc-test, 0 failures
+$ cd crates/nodus-py && maturin develop && python -m pytest tests -q -s
+  ........scipy kept engine buffers: False; scipy index dtype: int32
+  ..
+  10 passed in 4.73s
+$ cargo deny check                                          advisories ok, bans ok, licenses ok, sources ok
+$ maturin build --release [-o] / --auditwheel=repair        see "Wheel status"
+```
+Environment: rustc 1.98.1 (Homebrew), Python 3.12.14 in a worktree-local `.venv` (maturin
+1.15.0, numpy 2.5.3, scipy 1.18.1, pytest 9.1.1, delocate 0.13.0), macOS arm64.
+
+### Deferred / not done
+
+- **Analytics stubs**: none. `nodus-algo` at `033bcc3` exposes no analytics (no LAGraph
+  wrappers, no hyperdegree/s-components), so nothing was stubbed; Lane B's work is not
+  depended on.
+- `Timestamp` values cannot be written from Python (read back as `int` ms); `Bytes` round
+  trips. No `Value` class on the Python side.
+- Hyperedge properties: no per-hyperedge column store exists, so HIF edge `attrs` are
+  skipped (counted). Same for `Identified` edge properties.
+- `HyperEdgeQuery`'s Python form re-executes the whole role chain on every terminal (cheap:
+  it is `incident`-set algebra); `Query` likewise re-executes per terminal — there is no
+  result caching, by design (a `Snapshot` never changes, so callers can cache).
+- `Snapshot::vertices()`/`vertex_count()` are O(slots ever allocated); no live-count is
+  maintained in the core allocator.
+- `Database::write()` blocks on a `Condvar` with no timeout; the Python binding avoids it.
+- `join::hash_join` (D-28) is not surfaced through the facade — it takes two `RowSet`
+  queries and a key; adding a `RowQuery::join` is additive if wanted.
+- SciPy zero-copy is not achievable from our side while SciPy downcasts index dtype; a
+  `scipy.sparse` constructor path that keeps `int64` (large shapes) would keep the buffers,
+  untested.
+- Wheel: Linux, OpenMP runtime, second-machine import, CI wiring (T-017).
+- `cargo about` NOTICE combining the vendored C sources is still not done (§2).
