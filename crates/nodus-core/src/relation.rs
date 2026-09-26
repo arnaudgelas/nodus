@@ -9,12 +9,15 @@
 //!   entry (existence only).
 //!
 //! **D-15'/D-16' Stage 1:** the *published* form of
-//! a structural relation ([`PublishedStructuralRelation`]) is an ordered list of immutable
-//! [`crate::level::Level`]s, and the *writer's* form ([`WorkingStructuralRelation`]) records
-//! a commit's net write-set and, at publish, merges it with the base level(s) by a Rust
-//! merge-join into one new level. [`StructuralRelation`] itself (the standalone owned-matrix
-//! form below) is unchanged and still what callers construct and insert; `IdentifiedRelation`
-//! and `HyperRelation` have **not** been moved onto levels yet (still T-034's dup+republish).
+//! each relation kind ([`PublishedStructuralRelation`], [`PublishedIdentifiedRelation`]) is an
+//! ordered list of immutable [`crate::level::Level`]s, and the *writer's* form
+//! ([`WorkingStructuralRelation`], [`WorkingIdentifiedRelation`]) records a commit's net
+//! write-set ([`crate::level::WorkingLevels`]) and, at publish, merges it with the base
+//! level(s) by a Rust merge-join into one new level. [`StructuralRelation`] and
+//! [`IdentifiedRelation`] themselves (the standalone owned-matrix forms below) are unchanged
+//! and still what callers construct and insert. An identified relation's levels are **valued**
+//! (`Level<EdgeIdRaw>`: the cell holds the pair's representative `EdgeId`) and its side tables
+//! are plain Rust maps carried alongside -- see [`PublishedIdentifiedRelation`].
 //! - [`IdentifiedRelation`]: `A_R : UINT64` caching a representative `EdgeId` per `(s,t)`,
 //!   backed by side tables (plain `HashMap`s -- D-05's "no hash maps" rule is specifically
 //!   about the slot/generation identity path in `id.rs`, not arbitrary auxiliary indexes
@@ -70,12 +73,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
-use graphblas::container::{self, PublishedMatrix};
+use graphblas::container::PublishedMatrix;
 use graphblas::{ops, Context, GraphBlasError, GraphBlasType, Matrix, Vector};
 use graphblas_sys as ffi;
 
 use crate::id::{EdgeId, EdgeSlotAllocator, Slot, StaleId, VertexId, VertexSlotAllocator};
-use crate::level::{merge_levels, Level, LevelCsr, LevelInput};
+use crate::level::{published_column, published_row, Level, LevelValue, WorkingLevels};
+
+pub use crate::level::CommitStats;
 
 /// Errors from relation operations.
 #[derive(Debug)]
@@ -411,7 +416,10 @@ impl PublishedStructuralRelation {
         // Held for the *entire* GraphBLAS-touching sequence, including the private
         // `Vector::new`/`set_element`/`wait` calls -- see the struct doc comment.
         let _read_guard = self.guard.read().expect("relation guard poisoned");
-        let idx = level_column_or_row(level.adds(), dim, v_idx, dir)?;
+        let idx = match dir {
+            Direction::Out => published_row(level.adds(), dim, dim, v_idx)?,
+            Direction::In => published_column(level.adds(), dim, dim, v_idx)?,
+        };
         Ok(idx.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
     }
 
@@ -421,59 +429,17 @@ impl PublishedStructuralRelation {
     /// changes separately; see [`WorkingStructuralRelation`].
     pub fn to_working(&self) -> WorkingStructuralRelation {
         WorkingStructuralRelation {
-            base: self.levels.clone(),
-            writes: BTreeMap::new(),
-            writes_by_col: BTreeSet::new(),
-            capacity: self.capacity,
+            levels: WorkingLevels::from_base(self.levels.clone(), self.capacity, self.capacity),
             guard: Arc::clone(&self.guard),
         }
     }
 }
 
-/// Row `v` (`Out`) or column `v` (`In`) of a published BOOL matrix, as slot indices, via
-/// `vxm`/`mxv` with a one-hot vector over the `LOR_LAND_BOOL` semiring -- T-021's existing
-/// read primitive, factored so both the published and the working form use one copy.
-/// The caller holds the database-wide guard.
-fn level_column_or_row(matrix: &PublishedMatrix<bool>, dim: u64, v_idx: u64, dir: Direction) -> Result<Vec<u64>> {
-    let ctx = Context::new();
-    let mut u = Vector::<bool>::new(&ctx, dim)?;
-    u.set_element(v_idx, true)?;
-    u.wait()?;
-    let mut w = Vector::<bool>::new(&ctx, dim)?;
-    let semiring = ops::Semiring::lor_land_bool(&ctx);
-    match dir {
-        // w' = u' * A: row v of A.
-        Direction::Out => ops::vxm_published(&mut w, None, None, semiring, &u, matrix, None)?,
-        // w = A * u: column v of A.
-        Direction::In => ops::mxv_published(&mut w, None, None, semiring, matrix, &u, None)?,
-    }
-    w.wait()?;
-    let (idx, _) = w.extract_tuples()?;
-    Ok(idx)
-}
-
 impl StructuralRelation {
-    /// Publishes this owned relation's matrix (D-33''/T-019'': `wait`, unload-into-container,
-    /// read-only reload -- O(nnz), under `guard`'s exclusive lock) and wraps it as the single
-    /// level of a [`PublishedStructuralRelation`] at `epoch`. This is the *owned-matrix*
-    /// route into the level structure; a commit's normal route is
-    /// [`WorkingStructuralRelation::publish`], which never has an owned matrix.
-    pub fn publish(
-        self,
-        ctx: &Context,
-        guard: std::sync::Arc<std::sync::RwLock<()>>,
-        epoch: u64,
-    ) -> Result<PublishedStructuralRelation> {
-        let matrix = {
-            let _write_guard = guard.write().expect("relation guard poisoned");
-            container::publish(ctx, self.matrix)?
-        };
-        Ok(PublishedStructuralRelation {
-            levels: vec![Arc::new(Level::from_published(matrix, epoch, self.capacity))],
-            capacity: self.capacity,
-            guard,
-        })
-    }
+    // `StructuralRelation::publish` (the owned-matrix `container::publish` route into a
+    // one-level relation, kept by §24 with zero callers) was removed in §25 so that no
+    // `container::publish`/`dup_to_owned` call remains anywhere in this crate: the only way
+    // into a published relation is a working form's `publish` (Rust merge + O(1) load).
 
     /// Rebuilds a structural relation directly from a full `(s_idx, t_idx)` entry list at a
     /// given `capacity`, bypassing `add_edge`/the vertex allocator entirely.
@@ -515,41 +481,14 @@ impl StructuralRelation {
 /// [`Database::commit`](crate::snapshot::Database::commit) mutation closure gets from
 /// `WorkingSnapshot::structural_mut`. Same mutation/read API as [`StructuralRelation`]
 /// (`add_edge`/`remove_edge`/`has_edge`/`neighbours_*`/`degree_*`/`on_vertex_deleted`/
-/// `capacity`), so existing callers compile unchanged; different representation:
-///
-/// - `base`: the published, immutable levels the commit started from (`Arc`-shared with
-///   every reader of the snapshot it was built from; read in place, never copied, never
-///   modified).
-/// - `writes`: **this transaction's net write-set**, a `BTreeMap<(row, col), bool>` --
-///   `true` = "this commit adds the edge", `false` = "this commit deletes it". Kept *net*:
-///   an add of a pair the base already holds is a no-op (and cancels a pending delete), a
-///   delete of a pair the base lacks just cancels a pending add. So an entry `true` always
-///   means "absent in base, present after", and `false` "present in base, absent after" --
-///   the adds and tombstones of the level this produces are disjoint and every tombstone
-///   shadows a real edge.
-///
-/// **Why record ops instead of diffing (the choice the task asked to document).** The two
-/// candidates were (a) let the closure mutate a dup'd matrix and diff it against the base
-/// afterwards, or (b) record what the closure does. (a) costs O(nnz) *twice* (the dup and the
-/// diff) and is exactly the O(state) commit Stage 1 exists to remove; (b) is O(changes) by
-/// construction: every `add_edge`/`remove_edge` is one `BTreeMap` insert/remove, and
-/// `publish` walks the map once, already sorted by `(row, col)`, straight into a CSR. The
-/// reads the closure may perform (`has_edge` for `add_edge`'s dedup, `neighbours_*`) are
-/// answered from `writes` first, then from `base` -- row reads by pure-Rust arena lookups
-/// (D-33''), column reads by `mxv` on the base level under the shared guard.
-///
-/// **What this is not (guardrail 1).** `writes` is a transaction's
-/// uncommitted write-set -- the batch every write-ahead-logged database has between "the
-/// closure ran" and "the commit published" -- not a matrix, not same-dimension with anything,
-/// not accumulated across commits, and never synchronized into a base: it is consumed
-/// *once*, by [`Self::publish`], to build a new peer level, and dropped with the working copy.
+/// `capacity`), so existing callers compile unchanged; different representation: a
+/// [`WorkingLevels<bool>`] -- the published, immutable base levels the commit started from
+/// (read in place) plus **this transaction's net write-set**. See [`WorkingLevels`]'s doc
+/// comment for the representation, the op-recording-not-diffing choice, and the guardrail-1
+/// statement (the write-set is a transaction's uncommitted batch, consumed once
+/// by [`Self::publish`] to build a peer level, never a delta to a base).
 pub struct WorkingStructuralRelation {
-    base: Vec<Arc<Level>>,
-    writes: BTreeMap<(u64, u64), bool>,
-    /// `(col, row)` of every key in `writes`, so column reads (`neighbours_in`,
-    /// `on_vertex_deleted`'s column half) are O(log n + answer) rather than a scan.
-    writes_by_col: BTreeSet<(u64, u64)>,
-    capacity: u64,
+    levels: WorkingLevels<bool>,
     guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
@@ -558,10 +497,7 @@ impl WorkingStructuralRelation {
     /// declared inside the current commit.
     pub fn new_empty(capacity: u64, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Self {
         WorkingStructuralRelation {
-            base: Vec::new(),
-            writes: BTreeMap::new(),
-            writes_by_col: BTreeSet::new(),
-            capacity,
+            levels: WorkingLevels::new_empty(capacity, capacity),
             guard,
         }
     }
@@ -578,61 +514,28 @@ impl WorkingStructuralRelation {
         };
         let mut w = Self::new_empty(rel.capacity(), guard);
         for (r, c) in entries {
-            w.writes.insert((r, c), true);
-            w.writes_by_col.insert((c, r));
+            w.levels.record_add(r, c, true);
         }
         Ok(w)
     }
 
     /// The dimension the level this commit produces will have.
     pub fn capacity(&self) -> u64 {
-        self.capacity
+        self.levels.nrows()
     }
 
     /// Number of net changes recorded so far (adds + deletes). Informational.
     pub fn pending_writes(&self) -> usize {
-        self.writes.len()
+        self.levels.pending_writes()
     }
 
     /// D-10' doubling -- but here it is **only a number**: no matrix is resized (guardrail
     /// 5). The level this commit emits is created at the new capacity; the base levels stay
     /// at theirs and remain valid because every index they hold is below it.
     fn ensure_capacity(&mut self, needed: u64) {
-        if needed > self.capacity {
-            self.capacity = grown_capacity(self.capacity, needed);
-        }
-    }
-
-    fn base_has(&self, r: u64, c: u64) -> bool {
-        crate::level::levels_contain(&self.base, r, c)
-    }
-
-    fn current_has(&self, r: u64, c: u64) -> bool {
-        match self.writes.get(&(r, c)) {
-            Some(&is_add) => is_add,
-            None => self.base_has(r, c),
-        }
-    }
-
-    fn record_add(&mut self, r: u64, c: u64) {
-        if self.base_has(r, c) {
-            // Cancels a pending delete, if any; base already has it.
-            if self.writes.remove(&(r, c)).is_some() {
-                self.writes_by_col.remove(&(c, r));
-            }
-        } else {
-            self.writes.insert((r, c), true);
-            self.writes_by_col.insert((c, r));
-        }
-    }
-
-    fn record_delete(&mut self, r: u64, c: u64) {
-        if self.base_has(r, c) {
-            self.writes.insert((r, c), false);
-            self.writes_by_col.insert((c, r));
-        } else if self.writes.remove(&(r, c)).is_some() {
-            // Cancels a pending add; base never had it.
-            self.writes_by_col.remove(&(c, r));
+        if needed > self.capacity() {
+            let cap = grown_capacity(self.capacity(), needed);
+            self.levels.set_dims(cap, cap);
         }
     }
 
@@ -641,11 +544,11 @@ impl WorkingStructuralRelation {
     pub fn add_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
-        if self.current_has(s_idx, t_idx) {
+        if self.levels.contains(s_idx, t_idx) {
             return Ok(false);
         }
         self.ensure_capacity(s_idx.max(t_idx) + 1);
-        self.record_add(s_idx, t_idx);
+        self.levels.record_add(s_idx, t_idx, true);
         Ok(true)
     }
 
@@ -655,10 +558,10 @@ impl WorkingStructuralRelation {
     pub fn remove_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
-        if !self.current_has(s_idx, t_idx) {
+        if !self.levels.contains(s_idx, t_idx) {
             return Ok(false);
         }
-        self.record_delete(s_idx, t_idx);
+        self.levels.record_delete(s_idx, t_idx);
         Ok(true)
     }
 
@@ -667,19 +570,24 @@ impl WorkingStructuralRelation {
     pub fn has_edge(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
-        Ok(self.current_has(s_idx, t_idx))
+        Ok(self.levels.contains(s_idx, t_idx))
     }
 
     /// Vertices reachable from `v` by one outgoing edge, as of this point in the commit.
     pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
-        Ok(self.row_indices(v_idx)?.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
+        Ok(self.levels.row(v_idx).into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
     }
 
     /// Vertices with an outgoing edge to `v`, as of this point in the commit.
     pub fn neighbours_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
-        Ok(self.col_indices(v_idx)?.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
+        Ok(self
+            .levels
+            .col(v_idx, &self.guard)?
+            .into_iter()
+            .map(|i| verts.id(Slot::from_index(i)))
+            .collect())
     }
 
     /// Out-degree of `v`.
@@ -692,164 +600,37 @@ impl WorkingStructuralRelation {
         Ok(self.neighbours_in(verts, v)?.len() as u64)
     }
 
-    /// Row `r` as it stands now: base row (pure-Rust arena read, newest-wins over levels)
-    /// with this commit's write-set applied. Sorted.
-    fn row_indices(&self, r: u64) -> Result<Vec<u64>> {
-        let mut cols: BTreeSet<u64> = crate::level::levels_row(&self.base, r).into_iter().collect();
-        for (&(_, c), &is_add) in self.writes.range((r, 0)..=(r, u64::MAX)) {
-            if is_add {
-                cols.insert(c);
-            } else {
-                cols.remove(&c);
-            }
-        }
-        Ok(cols.into_iter().collect())
-    }
-
-    /// Column `c` as it stands now: base column via `mxv` on each base level's matrices
-    /// (newest wins; under the shared guard), with this commit's write-set applied. Sorted.
-    fn col_indices(&self, c: u64) -> Result<Vec<u64>> {
-        let mut rows: BTreeSet<u64> = BTreeSet::new();
-        if !self.base.is_empty() {
-            let _read_guard = self.guard.read().expect("relation guard poisoned");
-            // Newest wins across levels: a row decided by a newer level (as add or tombstone)
-            // is not revisited by an older one.
-            let mut decided: BTreeSet<u64> = BTreeSet::new();
-            for level in &self.base {
-                if c >= level.dim() {
-                    continue;
-                }
-                let adds = level_column_or_row(level.adds(), level.dim(), c, Direction::In)?;
-                let tombs = match level.tombstones() {
-                    Some(t) => level_column_or_row(t, level.dim(), c, Direction::In)?,
-                    None => Vec::new(),
-                };
-                for r in tombs {
-                    decided.insert(r);
-                }
-                for r in adds {
-                    if decided.insert(r) {
-                        rows.insert(r);
-                    }
-                }
-            }
-        }
-        for &(_, r) in self.writes_by_col.range((c, 0)..=(c, u64::MAX)) {
-            match self.writes.get(&(r, c)) {
-                Some(true) => {
-                    rows.insert(r);
-                }
-                Some(false) => {
-                    rows.remove(&r);
-                }
-                None => unreachable!("writes_by_col out of sync with writes"),
-            }
-        }
-        Ok(rows.into_iter().collect())
-    }
-
     /// Vertex-delete cascade (T-021 item #5): records a delete for every edge whose row or
     /// column is `slot`, so the level this commit produces carries no edge to/from a freed
     /// slot. O(degree · log changes) plus one column read.
     pub fn on_vertex_deleted(&mut self, slot: Slot) -> Result<()> {
         let idx = slot.index();
-        for c in self.row_indices(idx)? {
-            self.record_delete(idx, c);
+        for c in self.levels.row(idx) {
+            self.levels.record_delete(idx, c);
         }
-        for r in self.col_indices(idx)? {
-            self.record_delete(r, idx);
+        for r in self.levels.col(idx, &self.guard)? {
+            self.levels.record_delete(r, idx);
         }
         Ok(())
     }
 
-    /// **The Stage 1 commit path for one relation** -- policy: compact after every commit.
-    ///
-    /// 1. If nothing changed and the base is already a single level at the current
-    ///    capacity, return it **as is**: O(1), the base `Arc<Level>` is shared with the new
-    ///    snapshot (the design's "old levels are `Arc`-shared; O(#levels) pointer copies").
-    ///    A commit that touches one relation costs the others nothing.
-    /// 2. Otherwise build this commit's level as a Rust CSR from the write-set
-    ///    ([`LevelCsr::from_sorted_writes`], O(changes + dim)), then **merge** it with the
-    ///    base level(s) via [`merge_levels`] -- a k-way Rust merge-join over the base's owned
-    ///    `Ap/Ai` arrays (`PublishedMatrix::arena()`, D-33'', read directly, no FFI) and the
-    ///    new CSR, newest first, tombstones deleting matching entries -- into a *new* CSR at
-    ///    the current capacity (O(nnz + changes + dim)); copy it into GraphBLAS-allocated
-    ///    arenas ([`Level::arenas_from_csr`], O(nnz), a `memcpy`). **All of this runs outside
-    ///    the guard.**
-    /// 3. Take the database-wide **exclusive** guard for **only** [`Level::from_arenas`] --
-    ///    the O(1) container load (`PublishedMatrix::from_arena`), the sole GraphBLAS work on
-    ///    this path. `stats.guarded` accumulates exactly the time spent holding it.
-    /// 4. Return a relation whose level list is `[merged]`. The base levels are not freed or
-    ///    cleared here: they are dropped when the last `Arc` referencing them (a reader's old
-    ///    `Arc<Snapshot>`, or the previous current snapshot) goes away.
-    ///
-    /// Not in this method, by design: `eWiseAdd`/`eWiseMult`/`mxm`/any accumulate on an
-    /// existing matrix; any resize; any clear; any count-of-changes threshold. Stage 2 would
-    /// replace step 2's "merge with every base level" with "push `[new] ++ base` and merge
-    /// only when the tiering policy says so" -- same [`merge_levels`], `older_levels_remain =
-    /// true` for a partial merge -- and keep steps 3-4.
+    /// The Stage 1 commit path for one relation: [`WorkingLevels::publish`] (reuse the base
+    /// `Arc<Level>` if untouched; else Rust merge outside the guard, O(1) container load
+    /// inside it). Updates `stats.relations_merged`/`relations_reused`.
     pub fn publish(self, epoch: u64, stats: &mut CommitStats) -> Result<PublishedStructuralRelation> {
-        if self.writes.is_empty() && self.base.len() == 1 && self.base[0].dim() == self.capacity {
+        let capacity = self.capacity();
+        let published = self.levels.publish(epoch, &self.guard, stats)?;
+        if published.merged {
+            stats.relations_merged += 1;
+        } else {
             stats.relations_reused += 1;
-            return Ok(PublishedStructuralRelation {
-                levels: self.base,
-                capacity: self.capacity,
-                guard: self.guard,
-            });
         }
-
-        // --- outside the guard: O(changes) CSR build, O(nnz) merge, O(nnz) memcpy ---
-        let t0 = std::time::Instant::now();
-        let incoming = LevelCsr::from_sorted_writes(self.capacity, epoch, self.writes.iter());
-        let mut inputs: Vec<LevelInput<'_>> = Vec::with_capacity(self.base.len() + 1);
-        inputs.push(LevelInput::from_csr(&incoming));
-        inputs.extend(self.base.iter().map(|l| LevelInput::from_level(l)));
-        let merged = merge_levels(&inputs, self.capacity, epoch, false);
-        debug_assert_eq!(merged.tomb_nnz(), 0, "full compaction leaves no tombstones");
-        stats.merged_nnz += merged.adds_nnz() as u64;
-        stats.changes += incoming.adds_nnz() as u64 + incoming.tomb_nnz() as u64;
-        let arenas = Level::arenas_from_csr(&merged)?;
-        drop(inputs);
-        stats.unguarded += t0.elapsed();
-
-        // --- inside the guard: the O(1) container load, nothing else ---
-        let level = {
-            let t1 = std::time::Instant::now();
-            let _write_guard = self.guard.write().expect("relation guard poisoned");
-            let level = Level::from_arenas(arenas)?;
-            stats.guarded += t1.elapsed();
-            level
-        };
-        stats.relations_merged += 1;
-
         Ok(PublishedStructuralRelation {
-            levels: vec![Arc::new(level)],
-            capacity: self.capacity,
+            levels: published.levels,
+            capacity,
             guard: self.guard,
         })
     }
-}
-
-/// Where a commit's time went, per `Database::commit` (informational; §24's timing test
-/// reports these). `guarded` is time spent holding the database-wide exclusive guard --
-/// i.e. time during which every reader's GraphBLAS-backed accessor is blocked -- and at
-/// Stage 1 covers only O(1) container loads. `unguarded` is the Rust-side CSR build +
-/// merge + copy for structural relations. Neither includes the caller's mutation closure.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CommitStats {
-    /// Wall time holding the exclusive guard (structural relations only; the not-yet-
-    /// leveled identified/hyper kinds still hold it for their whole dup/publish).
-    pub guarded: std::time::Duration,
-    /// Wall time in the Rust-side build/merge/copy, outside the guard.
-    pub unguarded: std::time::Duration,
-    /// Structural relations republished by merge this commit.
-    pub relations_merged: u32,
-    /// Structural relations whose single base level was reused untouched (no changes).
-    pub relations_reused: u32,
-    /// Total entries in the merged level(s) produced this commit.
-    pub merged_nnz: u64,
-    /// Total net adds + deletes this commit recorded across structural relations.
-    pub changes: u64,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -861,8 +642,21 @@ pub struct CommitStats {
 /// the module doc comment) -- `graphblas`'s own `GraphBlasType` impls only cover
 /// `bool`/`f64`/`i64`/`i32`. Rust's orphan rule allows a foreign trait for a local type, so
 /// this type (not `u64` itself) is what makes `Matrix<EdgeIdRaw>` possible.
+///
+/// Public since D-15'/D-16' put identified relations on levels: it is the value type of an
+/// identified relation's levels (`Level<EdgeIdRaw>`, see [`PublishedIdentifiedRelation`]),
+/// which appear in that type's public accessors. The wrapped value is `EdgeId::to_raw()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct EdgeIdRaw(u64);
+pub struct EdgeIdRaw(pub u64);
+
+impl LevelValue for EdgeIdRaw {
+    /// Not iso: every cell carries its own representative edge id.
+    const ISO: bool = false;
+    fn iso_value() -> Self {
+        // Never used for a non-iso value type (see `LevelValue::iso_value`).
+        EdgeIdRaw::default()
+    }
+}
 
 impl GraphBlasType for EdgeIdRaw {
     unsafe fn grb_type() -> ffi::GrB_Type {
@@ -948,18 +742,131 @@ impl GraphBlasType for EdgeIdRaw {
     }
 }
 
+/// An identified relation's **side tables**: every parallel edge between every pair, in both
+/// directions. `by_st`: `s_slot -> t_slot -> [EdgeId]` (insertion order); `by_ts`: the same
+/// edges keyed `t_slot -> s_slot`, for reverse-direction lookups without a transpose.
+///
+/// **These are plain Rust maps, not a second matrix** (stated for guardrail 1, see
+/// [`crate::level`]): they are not same-dimension with anything, not a GraphBLAS object, and
+/// nothing is ever synchronized *into* them by matrix arithmetic. The matrix cell for a pair
+/// is a derived *representative* (the last entry of `by_st[s][t]`); multiplicity is this
+/// table's list length (D-06 as corrected in `docs/V0-SCAFFOLD-STATUS.md` §13).
+#[derive(Debug, Clone, Default)]
+struct SideTables {
+    by_st: HashMap<u64, HashMap<u64, Vec<EdgeId>>>,
+    by_ts: HashMap<u64, HashMap<u64, Vec<EdgeId>>>,
+}
+
+impl SideTables {
+    fn insert(&mut self, s: u64, t: u64, edge: EdgeId) {
+        self.by_st.entry(s).or_default().entry(t).or_default().push(edge);
+        self.by_ts.entry(t).or_default().entry(s).or_default().push(edge);
+    }
+
+    /// Remove one edge from both directions; `true` if it was present.
+    fn remove(&mut self, s: u64, t: u64, edge: EdgeId) -> bool {
+        if !Self::remove_from(&mut self.by_st, s, t, edge) {
+            return false;
+        }
+        let removed_from_ts = Self::remove_from(&mut self.by_ts, t, s, edge);
+        debug_assert!(removed_from_ts, "by_st/by_ts fell out of sync");
+        true
+    }
+
+    fn remove_from(table: &mut HashMap<u64, HashMap<u64, Vec<EdgeId>>>, outer: u64, inner_key: u64, edge: EdgeId) -> bool {
+        let Some(inner) = table.get_mut(&outer) else {
+            return false;
+        };
+        let Some(list) = inner.get_mut(&inner_key) else {
+            return false;
+        };
+        let Some(pos) = list.iter().position(|&e| e == edge) else {
+            return false;
+        };
+        list.remove(pos);
+        if list.is_empty() {
+            inner.remove(&inner_key);
+        }
+        if inner.is_empty() {
+            table.remove(&outer);
+        }
+        true
+    }
+
+    /// The edges `s -> t`, in insertion order (empty slice if none).
+    fn list(&self, s: u64, t: u64) -> &[EdgeId] {
+        self.by_st.get(&s).and_then(|inner| inner.get(&t)).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn representative(&self, s: u64, t: u64) -> Option<EdgeId> {
+        self.list(s, t).last().copied()
+    }
+
+    /// Drop every edge touching slot `idx`, in both directions.
+    fn remove_vertex(&mut self, idx: u64) {
+        self.by_st.remove(&idx);
+        for inner in self.by_st.values_mut() {
+            inner.remove(&idx);
+        }
+        self.by_st.retain(|_, inner| !inner.is_empty());
+
+        self.by_ts.remove(&idx);
+        for inner in self.by_ts.values_mut() {
+            inner.remove(&idx);
+        }
+        self.by_ts.retain(|_, inner| !inner.is_empty());
+    }
+
+    fn neighbours_out(&self, verts: &VertexSlotAllocator, v_idx: u64) -> Vec<VertexId> {
+        self.by_st
+            .get(&v_idx)
+            .map(|inner| inner.keys().map(|&t| verts.id(Slot::from_index(t))).collect())
+            .unwrap_or_default()
+    }
+
+    fn neighbours_in(&self, verts: &VertexSlotAllocator, v_idx: u64) -> Vec<VertexId> {
+        self.by_ts
+            .get(&v_idx)
+            .map(|inner| inner.keys().map(|&s| verts.id(Slot::from_index(s))).collect())
+            .unwrap_or_default()
+    }
+
+    fn degree_out(&self, v_idx: u64) -> u64 {
+        self.by_st
+            .get(&v_idx)
+            .map(|inner| inner.values().map(|l| l.len() as u64).sum())
+            .unwrap_or(0)
+    }
+
+    fn degree_in(&self, v_idx: u64) -> u64 {
+        self.by_ts
+            .get(&v_idx)
+            .map(|inner| inner.values().map(|l| l.len() as u64).sum())
+            .unwrap_or(0)
+    }
+
+    /// Every `(s_idx, t_idx, EdgeId)` triple, flattened out of `by_st`.
+    fn edges(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
+        self.by_st.iter().flat_map(|(&s, inner)| {
+            inner
+                .iter()
+                .flat_map(move |(&t, list)| list.iter().map(move |&e| (s, t, e)))
+        })
+    }
+}
+
 /// D-06's `Identified` relation kind: `A_R : UINT64` caching a representative `EdgeId` per
 /// `(s,t)`, plus side tables (`by_st`/`by_ts`) holding the full multi-edge set in each
 /// direction. See the module doc comment for why multiplicity is tracked via the side
 /// tables' list length rather than literally via "tag bit 63" in the matrix cell.
+///
+/// This is the standalone owned-matrix form callers construct and insert
+/// (`WorkingSnapshot::insert_identified`); a commit's working form is
+/// [`WorkingIdentifiedRelation`].
 pub struct IdentifiedRelation {
     matrix: Matrix<EdgeIdRaw>,
     capacity: u64,
-    /// `s_slot -> t_slot -> [EdgeId]` (every edge `s -> t`, in insertion order).
-    by_st: HashMap<u64, HashMap<u64, Vec<EdgeId>>>,
-    /// `t_slot -> s_slot -> [EdgeId]` (the same edges, indexed for reverse-direction
-    /// lookups without a transpose).
-    by_ts: HashMap<u64, HashMap<u64, Vec<EdgeId>>>,
+    tables: SideTables,
 }
 
 impl IdentifiedRelation {
@@ -969,8 +876,7 @@ impl IdentifiedRelation {
         Ok(Self {
             matrix,
             capacity: INITIAL_CAPACITY,
-            by_st: HashMap::new(),
-            by_ts: HashMap::new(),
+            tables: SideTables::default(),
         })
     }
 
@@ -982,8 +888,7 @@ impl IdentifiedRelation {
         Ok(Self {
             matrix: self.matrix.dup(ctx)?,
             capacity: self.capacity,
-            by_st: self.by_st.clone(),
-            by_ts: self.by_ts.clone(),
+            tables: self.tables.clone(),
         })
     }
 
@@ -1019,8 +924,7 @@ impl IdentifiedRelation {
         let edge_id = edges.allocate_id();
         self.matrix.set_element(s_idx, t_idx, EdgeIdRaw(edge_id.to_raw()))?;
         self.matrix.wait()?;
-        self.by_st.entry(s_idx).or_default().entry(t_idx).or_default().push(edge_id);
-        self.by_ts.entry(t_idx).or_default().entry(s_idx).or_default().push(edge_id);
+        self.tables.insert(s_idx, t_idx, edge_id);
         Ok(edge_id)
     }
 
@@ -1029,51 +933,18 @@ impl IdentifiedRelation {
     pub fn remove_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId, edge: EdgeId) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
-        if !Self::remove_from_side_table(&mut self.by_st, s_idx, t_idx, edge) {
+        if !self.tables.remove(s_idx, t_idx, edge) {
             return Ok(false);
         }
-        let removed_from_ts = Self::remove_from_side_table(&mut self.by_ts, t_idx, s_idx, edge);
-        debug_assert!(removed_from_ts, "by_st/by_ts fell out of sync");
         self.sync_matrix_cell(s_idx, t_idx)?;
         Ok(true)
-    }
-
-    fn remove_from_side_table(
-        table: &mut HashMap<u64, HashMap<u64, Vec<EdgeId>>>,
-        outer: u64,
-        inner_key: u64,
-        edge: EdgeId,
-    ) -> bool {
-        let Some(inner) = table.get_mut(&outer) else {
-            return false;
-        };
-        let Some(list) = inner.get_mut(&inner_key) else {
-            return false;
-        };
-        let Some(pos) = list.iter().position(|&e| e == edge) else {
-            return false;
-        };
-        list.remove(pos);
-        if list.is_empty() {
-            inner.remove(&inner_key);
-        }
-        if inner.is_empty() {
-            table.remove(&outer);
-        }
-        true
     }
 
     /// Re-derives the matrix cell for `(s_idx, t_idx)` from `by_st` after a removal: the
     /// new representative is the most-recently-remaining edge, or the cell is dropped
     /// entirely if no edges remain.
     fn sync_matrix_cell(&mut self, s_idx: u64, t_idx: u64) -> Result<()> {
-        let remaining = self
-            .by_st
-            .get(&s_idx)
-            .and_then(|inner| inner.get(&t_idx))
-            .and_then(|list| list.last())
-            .copied();
-        match remaining {
+        match self.tables.representative(s_idx, t_idx) {
             Some(representative) => {
                 self.matrix.set_element(s_idx, t_idx, EdgeIdRaw(representative.to_raw()))?;
                 self.matrix.wait()?;
@@ -1101,12 +972,7 @@ impl IdentifiedRelation {
     pub fn edges_between(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Vec<EdgeId>> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
-        Ok(self
-            .by_st
-            .get(&s_idx)
-            .and_then(|inner| inner.get(&t_idx))
-            .cloned()
-            .unwrap_or_default())
+        Ok(self.tables.list(s_idx, t_idx).to_vec())
     }
 
     /// Whether at least one `s -> t` edge exists.
@@ -1117,21 +983,13 @@ impl IdentifiedRelation {
     /// Distinct vertices `v` has an outgoing edge to.
     pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
-        Ok(self
-            .by_st
-            .get(&v_idx)
-            .map(|inner| inner.keys().map(|&t| verts.id(Slot::from_index(t))).collect())
-            .unwrap_or_default())
+        Ok(self.tables.neighbours_out(verts, v_idx))
     }
 
     /// Distinct vertices with an outgoing edge to `v`.
     pub fn neighbours_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
-        Ok(self
-            .by_ts
-            .get(&v_idx)
-            .map(|inner| inner.keys().map(|&s| verts.id(Slot::from_index(s))).collect())
-            .unwrap_or_default())
+        Ok(self.tables.neighbours_in(verts, v_idx))
     }
 
     /// Out-degree of `v`: total outgoing edges, including parallel ones (D-06:
@@ -1139,183 +997,29 @@ impl IdentifiedRelation {
     /// use `neighbours_out(..).len()` for the distinct-neighbour count).
     pub fn degree_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
         let v_idx = resolve_vertex(verts, v)?.index();
-        Ok(self
-            .by_st
-            .get(&v_idx)
-            .map(|inner| inner.values().map(|l| l.len() as u64).sum())
-            .unwrap_or(0))
+        Ok(self.tables.degree_out(v_idx))
     }
 
     /// In-degree of `v`: total incoming edges, including parallel ones.
     pub fn degree_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
         let v_idx = resolve_vertex(verts, v)?.index();
-        Ok(self
-            .by_ts
-            .get(&v_idx)
-            .map(|inner| inner.values().map(|l| l.len() as u64).sum())
-            .unwrap_or(0))
+        Ok(self.tables.degree_in(v_idx))
     }
 
     /// Vertex-delete cascade (task item #5): drops every edge touching `slot`, in both
     /// side tables and the matrix.
     pub fn on_vertex_deleted(&mut self, slot: Slot) -> Result<()> {
         let idx = slot.index();
-        self.by_st.remove(&idx);
-        for inner in self.by_st.values_mut() {
-            inner.remove(&idx);
-        }
-        self.by_st.retain(|_, inner| !inner.is_empty());
-
-        self.by_ts.remove(&idx);
-        for inner in self.by_ts.values_mut() {
-            inner.remove(&idx);
-        }
-        self.by_ts.retain(|_, inner| !inner.is_empty());
-
+        self.tables.remove_vertex(idx);
         self.rebuild_matrix_dropping(|r, c| r == idx || c == idx)
     }
-}
 
-/// T-034: the read-only, genuinely-`Sync` counterpart of [`IdentifiedRelation`]. Every read
-/// method [`Snapshot`](crate::snapshot::Snapshot) needs (`edges_between`/`has_edge`/
-/// `neighbours_out`/`neighbours_in`/`degree_out`/`degree_in`) is answered entirely by the
-/// side tables (`by_st`/`by_ts`) -- plain `HashMap`/`Vec` data, already `Sync` -- exactly like
-/// [`IdentifiedRelation`]'s own equivalents (see the module doc comment: "`Identified` has no
-/// matrix-based neighbour query"). The published `matrix` field is carried along purely so
-/// [`Self::to_mutable`] can hand it back for the writer's next mutation; no read method here
-/// touches it.
-///
-/// `Sync` for free, same reasoning as [`PublishedStructuralRelation`]: `PublishedMatrix<
-/// EdgeIdRaw>` is `Sync` (`graphblas::container`'s audited impl, generic over any
-/// `GraphBlasType`, `EdgeIdRaw` included), `u64`/`HashMap<u64, HashMap<u64, Vec<EdgeId>>>`, and
-/// `Arc<RwLock<()>>` are ordinary `Sync` data -- no `unsafe impl` needed here.
-///
-/// **`guard` is carried here too, even though no *read* method ever touches `self.matrix` --
-/// this is not a leftover, it is required by what this task actually found.** An earlier
-/// draft reasoned "no reader touches this matrix, so no guard is needed at all" -- true only
-/// for the *read* side. [`PublishedStructuralRelation`]'s doc comment records the real,
-/// empirically-confirmed hazard this whole `guard` mechanism exists for: this vendored,
-/// OpenMP-less GraphBLAS build is not safe for a thread running the container
-/// publish/unpublish/dup lifecycle concurrently with another thread's GraphBLAS work, **even
-/// when that other object is unrelated** -- not narrowly "the same matrix", but also not
-/// "any two GraphBLAS calls of any kind" (an independent check found ordinary reads/writes
-/// on unrelated objects, with no dup/container-publish involved, did not race across 24,000
-/// operations -- see the scoped explanation on [`PublishedStructuralRelation`]).
-/// [`Self::to_mutable`]'s `dup_to_owned` and [`IdentifiedRelation::publish`]'s
-/// `container::publish` both still call into that same shared, non-reentrant engine, so they
-/// still need to be excluded from running at the same time as any other relation's reader
-/// accessors -- hence `guard` is the *same* database-wide `Arc` every other relation in this
-/// `Snapshot` shares, threaded forward by [`crate::snapshot::WorkingSnapshot::publish`] (the
-/// same way it threads it into [`StructuralRelation::publish`]), just never `read()`-locked
-/// here, since nothing on the read side needs to wait for it.
-pub struct PublishedIdentifiedRelation {
-    matrix: PublishedMatrix<EdgeIdRaw>,
-    capacity: u64,
-    by_st: HashMap<u64, HashMap<u64, Vec<EdgeId>>>,
-    by_ts: HashMap<u64, HashMap<u64, Vec<EdgeId>>>,
-    guard: std::sync::Arc<std::sync::RwLock<()>>,
-}
-
-impl PublishedIdentifiedRelation {
-    /// The matrix's dimension at the time it was published.
-    pub fn capacity(&self) -> u64 {
-        self.capacity
-    }
-
-    /// All edges `s -> t` (empty if none).
-    pub fn edges_between(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Vec<EdgeId>> {
-        let s_idx = resolve_vertex(verts, s)?.index();
-        let t_idx = resolve_vertex(verts, t)?.index();
-        Ok(self
-            .by_st
-            .get(&s_idx)
-            .and_then(|inner| inner.get(&t_idx))
-            .cloned()
-            .unwrap_or_default())
-    }
-
-    /// Whether at least one `s -> t` edge exists.
-    pub fn has_edge(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
-        Ok(!self.edges_between(verts, s, t)?.is_empty())
-    }
-
-    /// Distinct vertices `v` has an outgoing edge to.
-    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
-        let v_idx = resolve_vertex(verts, v)?.index();
-        Ok(self
-            .by_st
-            .get(&v_idx)
-            .map(|inner| inner.keys().map(|&t| verts.id(Slot::from_index(t))).collect())
-            .unwrap_or_default())
-    }
-
-    /// Distinct vertices with an outgoing edge to `v`.
-    pub fn neighbours_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
-        let v_idx = resolve_vertex(verts, v)?.index();
-        Ok(self
-            .by_ts
-            .get(&v_idx)
-            .map(|inner| inner.keys().map(|&s| verts.id(Slot::from_index(s))).collect())
-            .unwrap_or_default())
-    }
-
-    /// Out-degree of `v`, including parallel edges.
-    pub fn degree_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
-        let v_idx = resolve_vertex(verts, v)?.index();
-        Ok(self
-            .by_st
-            .get(&v_idx)
-            .map(|inner| inner.values().map(|l| l.len() as u64).sum())
-            .unwrap_or(0))
-    }
-
-    /// In-degree of `v`, including parallel edges.
-    pub fn degree_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
-        let v_idx = resolve_vertex(verts, v)?.index();
-        Ok(self
-            .by_ts
-            .get(&v_idx)
-            .map(|inner| inner.values().map(|l| l.len() as u64).sum())
-            .unwrap_or(0))
-    }
-
-    /// Every `(s_idx, t_idx, EdgeId)` triple this relation currently holds, flattened out of
-    /// `by_st` (inner-`Vec` insertion order preserved per `(s_idx, t_idx)` pair; order across
-    /// different pairs is unspecified but irrelevant -- see [`IdentifiedRelation::from_edges`]
-    /// for why). Added for D-24 (checkpoint save, `nodus-store`'s `checkpoint` module): this
-    /// is a plain data read (no GraphBLAS call at all, matching this relation's own module
-    /// doc comment: "`Identified` has no matrix-based neighbour query") that gives the
-    /// checkpoint writer everything needed to reconstruct this relation later -- the
-    /// `UINT64`-typed matrix cell is only ever a derived *representative* of the last entry
-    /// in a pair's list (see [`IdentifiedRelation::sync_matrix_cell`]), so it carries no
-    /// information `by_st` doesn't already have.
+    /// Every `(s_idx, t_idx, EdgeId)` triple this relation holds (see
+    /// [`PublishedIdentifiedRelation::edges`]). Used by [`WorkingIdentifiedRelation::
+    /// from_relation`] to adopt a standalone-built relation as one commit's write-set --
+    /// a plain data read, no GraphBLAS call.
     pub fn edges(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
-        self.by_st.iter().flat_map(|(&s, inner)| {
-            inner
-                .iter()
-                .flat_map(move |(&t, list)| list.iter().map(move |&e| (s, t, e)))
-        })
-    }
-}
-
-impl IdentifiedRelation {
-    /// Publishes this relation's matrix (D-33''/T-019'') and returns the read-only,
-    /// genuinely-`Sync` [`PublishedIdentifiedRelation`] a [`Snapshot`](crate::snapshot::Snapshot)
-    /// actually stores. See [`StructuralRelation::publish`]'s doc comment for the lifecycle,
-    /// and [`PublishedIdentifiedRelation`]'s own doc comment for why `guard` is threaded
-    /// through here even though no *read* method on the published form ever needs it.
-    pub fn publish(self, ctx: &Context, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Result<PublishedIdentifiedRelation> {
-        let matrix = {
-            let _write_guard = guard.write().expect("relation guard poisoned");
-            container::publish(ctx, self.matrix)?
-        };
-        Ok(PublishedIdentifiedRelation {
-            matrix,
-            capacity: self.capacity,
-            by_st: self.by_st,
-            by_ts: self.by_ts,
-            guard,
-        })
+        self.tables.edges()
     }
 
     /// Rebuilds an identified relation directly from a full `(s_idx, t_idx, EdgeId)` triple
@@ -1343,31 +1047,436 @@ impl IdentifiedRelation {
         rel.ensure_capacity(grown_capacity(INITIAL_CAPACITY, capacity.max(INITIAL_CAPACITY)))?;
         for (s_idx, t_idx, edge_id) in entries {
             rel.matrix.set_element(s_idx, t_idx, EdgeIdRaw(edge_id.to_raw()))?;
-            rel.by_st.entry(s_idx).or_default().entry(t_idx).or_default().push(edge_id);
-            rel.by_ts.entry(t_idx).or_default().entry(s_idx).or_default().push(edge_id);
+            rel.tables.insert(s_idx, t_idx, edge_id);
         }
         rel.matrix.wait()?;
         Ok(rel)
     }
 }
 
+/// T-034 made this the read-only, genuinely-`Sync` counterpart of [`IdentifiedRelation`] a
+/// [`Snapshot`](crate::snapshot::Snapshot) stores; **D-15'/D-16' Stage 1 (§25) re-based it on
+/// an ordered list of immutable *valued* levels** (`Level<EdgeIdRaw>`, newest first) plus the
+/// side tables, shared by `Arc`.
+///
+/// - `levels`: the representative matrix. Each level's `adds` is a `UINT64` matrix whose cell
+///   `(s, t)` is `EdgeId::to_raw()` of the pair's representative edge (the last of
+///   `by_st[s][t]`), stored non-iso (one value per entry). A commit that changes a pair's
+///   representative writes the pair with the new value into its level; the merge lets the
+///   newest value win. Stage 1 policy = compact after every commit, so the list holds exactly
+///   one level with no tombstones after every commit (`compacted()`, debug-asserted), as for
+///   [`PublishedStructuralRelation`].
+/// - `tables`: **the side tables are plain Rust maps, not a second matrix** (guardrail 1,
+///   see `SideTables`). They are `Arc`-shared: an untouched relation's commit reuses the
+///   same `Arc<SideTables>` (O(1), like its `Arc<Level>`); a touched relation's commit builds
+///   a *new* `SideTables` in Rust from the base tables and the transaction's per-edge ops
+///   (newest wins per edge id: this commit's removals delete entries, its adds append) and
+///   publishes that -- the old tables drop when their last `Arc` does. At Stage 1 that build
+///   is a clone-and-apply (O(edges + changes), the same order as the level merge it runs
+///   beside); a Stage 2 with several levels would carry per-level side-table deltas and merge
+///   them by the same newest-wins rule.
+///
+/// Every read method (`edges_between`/`has_edge`/`neighbours_*`/`degree_*`) is answered by
+/// the side tables -- plain `HashMap`/`Vec` data, no GraphBLAS call -- exactly as
+/// [`IdentifiedRelation`]'s equivalents are (module doc comment: "`Identified` has no
+/// matrix-based neighbour query"). [`Self::representative`] reads the level (pure Rust arena
+/// lookup) so tests can check the matrix agrees with the tables.
+///
+/// `Sync` for free: `Arc<Level<EdgeIdRaw>>` (`PublishedMatrix<T>`'s audited impl is generic
+/// over any `GraphBlasType`), `Arc<SideTables>`, `u64`, `Arc<RwLock<()>>` -- no `unsafe impl`.
+/// `guard` is the database-wide `Arc<RwLock<()>>` every relation shares (see
+/// [`PublishedStructuralRelation`]); the write path takes it exclusively around only the O(1)
+/// container load of the merged level. No read method here needs it.
+pub struct PublishedIdentifiedRelation {
+    levels: Vec<Arc<Level<EdgeIdRaw>>>,
+    capacity: u64,
+    tables: Arc<SideTables>,
+    guard: std::sync::Arc<std::sync::RwLock<()>>,
+}
+
 impl PublishedIdentifiedRelation {
-    /// Reverse of [`IdentifiedRelation::publish`], non-destructively -- see
-    /// [`PublishedStructuralRelation::to_mutable`]'s doc comment for why this dup-based
-    /// round trip (not [`container::PublishedMatrix::unpublish`]) is the right direction for
-    /// a writer's working copy, and for why `self.guard`'s exclusive lock is taken around the
-    /// `dup_to_owned` call even though nothing reads `self.matrix` concurrently -- the
-    /// empirically-found hazard this closes is the publish/unpublish/dup lifecycle versus
-    /// concurrent GraphBLAS work on other objects, not specific to this matrix (see
-    /// [`PublishedStructuralRelation`]'s doc comment for the scoped explanation and the
-    /// independent check that rules out a broader "any two GraphBLAS calls race" reading).
-    pub fn to_mutable(&self, ctx: &Context) -> Result<IdentifiedRelation> {
-        let _write_guard = self.guard.write().expect("relation guard poisoned");
-        Ok(IdentifiedRelation {
-            matrix: self.matrix.dup_to_owned(ctx)?,
-            capacity: self.capacity,
-            by_st: self.by_st.clone(),
-            by_ts: self.by_ts.clone(),
+    /// The matrix's dimension at the time it was published.
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// The level list (valued levels), newest first.
+    pub fn levels(&self) -> &[Arc<Level<EdgeIdRaw>>] {
+        &self.levels
+    }
+
+    /// The single compacted level Stage 1 holds (debug-asserts the Stage 1 invariant).
+    fn compacted(&self) -> &Level<EdgeIdRaw> {
+        debug_assert_eq!(self.levels.len(), 1, "Stage 1: exactly one level after every commit");
+        debug_assert!(self.levels[0].tombstones().is_none(), "Stage 1: the compacted level has no tombstones");
+        &self.levels[0]
+    }
+
+    /// The published representative matrix backing this relation: the compacted level's
+    /// adds (`UINT64`, one `EdgeId::to_raw()` per present pair).
+    pub fn matrix(&self) -> &PublishedMatrix<EdgeIdRaw> {
+        self.compacted().adds()
+    }
+
+    /// The representative edge the **matrix** holds for `s -> t` (pure-Rust arena read of the
+    /// compacted level, no GraphBLAS call), or `None` if the pair is absent. Always equal to
+    /// the last entry of `edges_between(s, t)`; exposed so tests can check the two agree.
+    pub fn representative(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Option<EdgeId>> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        Ok(crate::level::levels_value(&self.levels, s_idx, t_idx).map(|raw| EdgeId::from_raw(raw.0)))
+    }
+
+    /// All edges `s -> t` (empty if none).
+    pub fn edges_between(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Vec<EdgeId>> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        Ok(self.tables.list(s_idx, t_idx).to_vec())
+    }
+
+    /// Whether at least one `s -> t` edge exists.
+    pub fn has_edge(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
+        Ok(!self.edges_between(verts, s, t)?.is_empty())
+    }
+
+    /// Distinct vertices `v` has an outgoing edge to.
+    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self.tables.neighbours_out(verts, v_idx))
+    }
+
+    /// Distinct vertices with an outgoing edge to `v`.
+    pub fn neighbours_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self.tables.neighbours_in(verts, v_idx))
+    }
+
+    /// Out-degree of `v`, including parallel edges.
+    pub fn degree_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self.tables.degree_out(v_idx))
+    }
+
+    /// In-degree of `v`, including parallel edges.
+    pub fn degree_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self.tables.degree_in(v_idx))
+    }
+
+    /// Every `(s_idx, t_idx, EdgeId)` triple this relation currently holds, flattened out of
+    /// `by_st` (inner-`Vec` insertion order preserved per `(s_idx, t_idx)` pair; order across
+    /// different pairs is unspecified but irrelevant -- see [`IdentifiedRelation::from_edges`]
+    /// for why). Added for D-24 (checkpoint save, `nodus-store`'s `checkpoint` module): this
+    /// is a plain data read (no GraphBLAS call at all) that gives the checkpoint writer
+    /// everything needed to reconstruct this relation later -- the `UINT64`-typed matrix cell
+    /// is only ever a derived *representative* of the last entry in a pair's list, so it
+    /// carries no information `by_st` doesn't already have.
+    pub fn edges(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
+        self.tables.edges()
+    }
+
+    /// Rebuild the writer's working form for the next commit: O(#levels) `Arc` clones plus
+    /// one `Arc` clone of the side tables -- **no GraphBLAS call, no copy** (what replaced
+    /// T-034's O(nnz) `dup_to_owned` + side-table clone).
+    pub fn to_working(&self) -> WorkingIdentifiedRelation {
+        WorkingIdentifiedRelation {
+            levels: WorkingLevels::from_base(self.levels.clone(), self.capacity, self.capacity),
+            base_tables: Arc::clone(&self.tables),
+            adds: BTreeMap::new(),
+            removes: BTreeMap::new(),
+            touched_by_t: BTreeSet::new(),
+            guard: Arc::clone(&self.guard),
+        }
+    }
+}
+
+/// **The writer's working form of an identified relation (D-15'/D-16' Stage 1)** -- what a
+/// [`Database::commit`](crate::snapshot::Database::commit) mutation closure gets from
+/// `WorkingSnapshot::identified_mut`. Same mutation/read API as [`IdentifiedRelation`]
+/// (`add_edge`/`remove_edge`/`edges_between`/`has_edge`/`neighbours_*`/`degree_*`/
+/// `on_vertex_deleted`/`capacity`), so existing callers compile unchanged. Representation:
+///
+/// - `levels`: a [`WorkingLevels<EdgeIdRaw>`] over the published representative-matrix levels
+///   -- this transaction's *matrix* write-set. Maintained **eagerly**: after every op on a
+///   pair `(s, t)` the pair's new representative (last of its current edge list) is compared
+///   with the base's and recorded as `record_add(s, t, new_rep)` (absent in base, or the
+///   representative changed) or `record_delete(s, t)` (no edges left); `WorkingLevels` nets
+///   it against the base so an op sequence that restores the base's representative leaves no
+///   entry.
+/// - `base_tables` + `adds`/`removes`: the side-table half of the same transaction write-set.
+///   `base_tables` is the published `Arc<SideTables>` (read in place, never modified);
+///   `adds[(s,t)]` are the edges this commit added for the pair (in order); `removes[(s,t)]`
+///   the *base* edges it removed. The current edge list for a pair is `base list − removes ++
+///   adds`. An edge added and then removed within the commit simply leaves `adds`. At
+///   [`Self::publish`], a touched relation's new `SideTables` is built in Rust from
+///   `base_tables` by applying `removes` then `adds` (newest wins per edge id); an untouched
+///   one reuses the `Arc`.
+///
+/// Guardrail 1 applies to all three exactly as to `WorkingLevels::writes`: a transaction's
+/// uncommitted batch, consumed once by [`Self::publish`], never a delta to a base.
+pub struct WorkingIdentifiedRelation {
+    levels: WorkingLevels<EdgeIdRaw>,
+    base_tables: Arc<SideTables>,
+    adds: BTreeMap<(u64, u64), Vec<EdgeId>>,
+    removes: BTreeMap<(u64, u64), Vec<EdgeId>>,
+    /// `(t, s)` of every key in `adds` or `removes`, for column-side reads.
+    touched_by_t: BTreeSet<(u64, u64)>,
+    guard: std::sync::Arc<std::sync::RwLock<()>>,
+}
+
+impl WorkingIdentifiedRelation {
+    /// A working relation with no base at all, at `capacity` -- the state of a relation
+    /// declared inside the current commit.
+    pub fn new_empty(capacity: u64, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Self {
+        WorkingIdentifiedRelation {
+            levels: WorkingLevels::new_empty(capacity, capacity),
+            base_tables: Arc::new(SideTables::default()),
+            adds: BTreeMap::new(),
+            removes: BTreeMap::new(),
+            touched_by_t: BTreeSet::new(),
+            guard,
+        }
+    }
+
+    /// Adopt a standalone-built [`IdentifiedRelation`] (a fresh `new`, or a checkpoint's
+    /// `from_edges`) as a working relation with no base: every edge it holds becomes an add
+    /// in this commit's write-set. O(edges of `rel`); reads only its side tables (the matrix
+    /// cell is derived from them), so **no GraphBLAS call**.
+    pub fn from_relation(rel: &IdentifiedRelation, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Self {
+        let mut w = Self::new_empty(rel.capacity(), guard);
+        // Preserve each pair's insertion order (the representative is the last one).
+        let mut per_pair: BTreeMap<(u64, u64), Vec<EdgeId>> = BTreeMap::new();
+        for (s, t, e) in rel.edges() {
+            per_pair.entry((s, t)).or_default().push(e);
+        }
+        for (&(s, t), list) in &per_pair {
+            for &e in list {
+                w.push_add(s, t, e);
+            }
+        }
+        w
+    }
+
+    /// The dimension the level this commit produces will have.
+    pub fn capacity(&self) -> u64 {
+        self.levels.nrows()
+    }
+
+    fn ensure_capacity(&mut self, needed: u64) {
+        if needed > self.capacity() {
+            let cap = grown_capacity(self.capacity(), needed);
+            self.levels.set_dims(cap, cap);
+        }
+    }
+
+    /// The edges `s -> t` as of this point in the commit: base list minus this commit's
+    /// removals, then this commit's adds, in order.
+    fn current_list(&self, s: u64, t: u64) -> Vec<EdgeId> {
+        let removed = self.removes.get(&(s, t));
+        let mut list: Vec<EdgeId> = self
+            .base_tables
+            .list(s, t)
+            .iter()
+            .copied()
+            .filter(|e| removed.is_none_or(|r| !r.contains(e)))
+            .collect();
+        if let Some(added) = self.adds.get(&(s, t)) {
+            list.extend_from_slice(added);
+        }
+        list
+    }
+
+    /// Re-derive the matrix write for pair `(s, t)` from its current edge list.
+    fn sync_cell(&mut self, s: u64, t: u64) {
+        match self.current_list(s, t).last() {
+            Some(rep) => self.levels.record_add(s, t, EdgeIdRaw(rep.to_raw())),
+            None => self.levels.record_delete(s, t),
+        }
+    }
+
+    fn push_add(&mut self, s: u64, t: u64, edge: EdgeId) {
+        self.adds.entry((s, t)).or_default().push(edge);
+        self.touched_by_t.insert((t, s));
+        self.sync_cell(s, t);
+    }
+
+    /// Remove one edge of pair `(s, t)`; `true` if it was present as of now.
+    fn remove_one(&mut self, s: u64, t: u64, edge: EdgeId) -> bool {
+        if let Some(added) = self.adds.get_mut(&(s, t)) {
+            if let Some(pos) = added.iter().position(|&e| e == edge) {
+                added.remove(pos);
+                if added.is_empty() {
+                    self.adds.remove(&(s, t));
+                }
+                self.touched_by_t.insert((t, s));
+                self.sync_cell(s, t);
+                return true;
+            }
+        }
+        let in_base = self.base_tables.list(s, t).contains(&edge);
+        let already_removed = self.removes.get(&(s, t)).is_some_and(|r| r.contains(&edge));
+        if !in_base || already_removed {
+            return false;
+        }
+        self.removes.entry((s, t)).or_default().push(edge);
+        self.touched_by_t.insert((t, s));
+        self.sync_cell(s, t);
+        true
+    }
+
+    /// Adds a new edge `s -> t`, minting a fresh `EdgeId` from `edges` (the one shared
+    /// `EdgeSlotAllocator`, D-12). A second `s -> t` edge is a genuine parallel edge, not a
+    /// no-op (D-06). The pair's representative becomes this new edge.
+    pub fn add_edge(
+        &mut self,
+        verts: &VertexSlotAllocator,
+        edges: &mut EdgeSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+    ) -> Result<EdgeId> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        self.ensure_capacity(s_idx.max(t_idx) + 1);
+        let edge_id = edges.allocate_id();
+        self.push_add(s_idx, t_idx, edge_id);
+        Ok(edge_id)
+    }
+
+    /// Removes one specific edge (there may be several parallel `s -> t` edges; this
+    /// removes only the one matching `edge`). Returns `true` if it was found and removed.
+    /// O(parallel edges of the pair + log changes); no rebuild.
+    pub fn remove_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId, edge: EdgeId) -> Result<bool> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        Ok(self.remove_one(s_idx, t_idx, edge))
+    }
+
+    /// All edges `s -> t` as of this point in the commit (empty if none). Pure Rust.
+    pub fn edges_between(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Vec<EdgeId>> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        Ok(self.current_list(s_idx, t_idx))
+    }
+
+    /// Whether at least one `s -> t` edge exists as of this point in the commit.
+    pub fn has_edge(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        Ok(self.levels.contains(s_idx, t_idx))
+    }
+
+    /// Candidate targets of row `s`: base targets plus this commit's touched targets.
+    fn row_candidates(&self, s: u64) -> BTreeSet<u64> {
+        let mut out: BTreeSet<u64> = self.base_tables.by_st.get(&s).map(|inner| inner.keys().copied().collect()).unwrap_or_default();
+        out.extend(self.adds.range((s, 0)..=(s, u64::MAX)).map(|(&(_, t), _)| t));
+        out
+    }
+
+    /// Candidate sources of column `t`: base sources plus this commit's touched sources.
+    fn col_candidates(&self, t: u64) -> BTreeSet<u64> {
+        let mut out: BTreeSet<u64> = self.base_tables.by_ts.get(&t).map(|inner| inner.keys().copied().collect()).unwrap_or_default();
+        out.extend(self.touched_by_t.range((t, 0)..=(t, u64::MAX)).map(|&(_, s)| s));
+        out
+    }
+
+    /// Distinct vertices `v` has an outgoing edge to, as of this point in the commit.
+    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self
+            .row_candidates(v_idx)
+            .into_iter()
+            .filter(|&t| self.levels.contains(v_idx, t))
+            .map(|t| verts.id(Slot::from_index(t)))
+            .collect())
+    }
+
+    /// Distinct vertices with an outgoing edge to `v`, as of this point in the commit.
+    pub fn neighbours_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self
+            .col_candidates(v_idx)
+            .into_iter()
+            .filter(|&s| self.levels.contains(s, v_idx))
+            .map(|s| verts.id(Slot::from_index(s)))
+            .collect())
+    }
+
+    /// Out-degree of `v`, including parallel edges.
+    pub fn degree_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self
+            .row_candidates(v_idx)
+            .into_iter()
+            .map(|t| self.current_list(v_idx, t).len() as u64)
+            .sum())
+    }
+
+    /// In-degree of `v`, including parallel edges.
+    pub fn degree_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self
+            .col_candidates(v_idx)
+            .into_iter()
+            .map(|s| self.current_list(s, v_idx).len() as u64)
+            .sum())
+    }
+
+    /// Vertex-delete cascade: records the removal of every edge touching `slot`, in both
+    /// directions, so the level and side tables this commit produces carry none of them.
+    pub fn on_vertex_deleted(&mut self, slot: Slot) -> Result<()> {
+        let idx = slot.index();
+        let mut pairs: Vec<(u64, u64)> = self.row_candidates(idx).into_iter().map(|t| (idx, t)).collect();
+        pairs.extend(self.col_candidates(idx).into_iter().map(|s| (s, idx)));
+        for (s, t) in pairs {
+            for e in self.current_list(s, t) {
+                self.remove_one(s, t, e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The Stage 1 commit path for one identified relation: the representative matrix goes
+    /// through [`WorkingLevels::publish`] (reuse the base `Arc<Level>` if untouched; else
+    /// Rust merge outside the guard, O(1) container load inside it), and the side tables are
+    /// either the base `Arc<SideTables>` reused (untouched) or a **new** `SideTables` built in
+    /// Rust from the base plus this commit's per-edge ops (removals first, then adds --
+    /// newest wins per edge id). Nothing GraphBLAS touches the side tables; nothing is
+    /// cleared or modified in place.
+    pub fn publish(self, epoch: u64, stats: &mut CommitStats) -> Result<PublishedIdentifiedRelation> {
+        let capacity = self.capacity();
+        let touched = !self.adds.is_empty() || !self.removes.is_empty();
+        let published = self.levels.publish(epoch, &self.guard, stats)?;
+        // A removal that leaves the representative unchanged changes the tables but not the
+        // matrix: the level is reused, the tables are rebuilt, the relation counts as merged.
+        if published.merged || touched {
+            stats.relations_merged += 1;
+        } else {
+            stats.relations_reused += 1;
+        }
+        let tables = if touched {
+            let t0 = std::time::Instant::now();
+            let mut tables: SideTables = (*self.base_tables).clone();
+            for (&(s, t), list) in &self.removes {
+                for &e in list {
+                    let removed = tables.remove(s, t, e);
+                    debug_assert!(removed, "removed edge was not in the base tables");
+                }
+            }
+            for (&(s, t), list) in &self.adds {
+                for &e in list {
+                    tables.insert(s, t, e);
+                }
+            }
+            stats.unguarded += t0.elapsed();
+            Arc::new(tables)
+        } else {
+            self.base_tables
+        };
+        Ok(PublishedIdentifiedRelation {
+            levels: published.levels,
+            capacity,
+            tables,
+            guard: self.guard,
         })
     }
 }
@@ -1499,8 +1608,8 @@ mod tests {
         verts.free(slot_a);
         rel.on_vertex_deleted(slot_a).unwrap();
 
-        assert!(rel.by_st.is_empty());
-        assert!(rel.by_ts.is_empty());
+        assert!(rel.tables.by_st.is_empty());
+        assert!(rel.tables.by_ts.is_empty());
         let (rows, cols, _) = rel.matrix.extract_tuples().unwrap();
         assert!(rows.is_empty() && cols.is_empty());
     }

@@ -16,6 +16,14 @@
 //! holds one `Matrix<bool>` per declared role, all sharing the same row dimension (vertices)
 //! and the same column dimension (this type's hyperedges).
 //!
+//! **D-15'/D-16' Stage 1:** the
+//! *published* form ([`PublishedHyperRelation`]) holds **one immutable level list per role**
+//! (`Vec<Arc<Level<bool>>>`, see [`crate::level`]) and the *writer's* form
+//! ([`WorkingHyperRelation`]) one [`crate::level::WorkingLevels`] per role; a commit merges
+//! each touched role's write-set with its base level by the same Rust merge-join structural
+//! relations use. [`HyperRelation`] itself (the standalone owned-matrix form below) is
+//! unchanged and still what callers construct and insert.
+//!
 //! Per Q-04, a `UINT32` membership ordinal/weight is explicitly optional in the design and
 //! left for a later task -- this module implements the plain `BOOL` iso form only. The
 //! extension point is [`HyperRelation`]'s per-role `Matrix<bool>`: a future task that needs
@@ -80,11 +88,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
-use graphblas::container::{self, PublishedMatrix};
+use graphblas::container::PublishedMatrix;
 use graphblas::{ops, Context, GraphBlasError, Matrix, Vector};
 
 use crate::id::{EdgeId, EdgeSlotAllocator, Slot, StaleId, VertexId, VertexSlotAllocator};
+use crate::level::{published_column, published_row, CommitStats, Level, WorkingLevels};
+use crate::relation::RelationError;
 
 /// Errors from hyper-relation operations.
 #[derive(Debug)]
@@ -123,6 +134,17 @@ impl std::error::Error for HyperRelationError {}
 impl From<GraphBlasError> for HyperRelationError {
     fn from(e: GraphBlasError) -> Self {
         HyperRelationError::GraphBlas(e)
+    }
+}
+
+/// The shared level machinery (`crate::level`) reports through `RelationError`; a
+/// hyper-relation's working form maps it onto its own error type.
+impl From<RelationError> for HyperRelationError {
+    fn from(e: RelationError) -> Self {
+        match e {
+            RelationError::StaleVertex(s) => HyperRelationError::StaleVertex(s),
+            RelationError::GraphBlas(g) => HyperRelationError::GraphBlas(g),
+        }
     }
 }
 
@@ -452,33 +474,30 @@ impl HyperRelation {
     }
 }
 
-/// T-034: the read-only, genuinely-`Sync` counterpart of [`HyperRelation`], backed by one
-/// `graphblas::container::PublishedMatrix<bool>` per declared role instead of a plain,
-/// unpublished `Matrix<bool>`. Exposes exactly the read methods
-/// [`Snapshot`](crate::snapshot::Snapshot) needs (`is_member`/`incident`/`members`/`roles`/
-/// `vertex_capacity`/`edge_capacity`) -- no mutation API, since `PublishedMatrix` has none.
+/// T-034 made this the read-only, genuinely-`Sync` counterpart of [`HyperRelation`] a
+/// [`Snapshot`](crate::snapshot::Snapshot) stores; **D-15'/D-16' Stage 1 (§25) re-based it on
+/// one immutable level list per declared role** (`Vec<Arc<Level<bool>>>`, newest first, each
+/// level `vertex_capacity x edge_capacity`).
 ///
-/// `Sync` for free, same reasoning as [`crate::relation::PublishedStructuralRelation`]:
-/// `HashMap<String, PublishedMatrix<bool>>` (`PublishedMatrix` is `Sync`, `String` is `Sync`,
-/// a `HashMap` of two `Sync` types is `Sync`), `Vec<String>`, `u64`, and `Arc<RwLock<()>>` are
-/// all `Sync` -- no `unsafe impl` needed in this module.
+/// **Per-role level lists, not one level holding one CSR per role** (the choice the task left
+/// open, documented here): each role's incidence matrix `H_{T,r}` is its own relation-shaped
+/// object -- same read primitives (`vxm`/`mxv` on one BOOL matrix), same merge -- so a role
+/// simply reuses [`crate::level::WorkingLevels`] and [`crate::level::merge_levels`] directly,
+/// rectangular. The roles are tied together only by sharing the column (hyperedge) dimension
+/// and the hyperedge id space (D-12, the shared `EdgeSlotAllocator`): `delete_hyperedge`
+/// records one tombstone per role for the hyperedge's column (one entry per present member),
+/// `remove_member` a single tombstone in one role. A role untouched by a commit reuses its
+/// `Arc<Level>` even when sibling roles merged. Stage 1 policy = compact after every commit,
+/// so every role holds exactly one level with no tombstones after every commit
+/// (`compacted()`, debug-asserted).
 ///
-/// **`guard` exists for the same real, empirically-found reason as
-/// [`crate::relation::PublishedStructuralRelation`]'s own `guard`** -- read that struct's doc
-/// comment for the full two-round story: a per-instance `RwLock<()>` (Round 1) was tried
-/// first and found insufficient, because the hazard this closes is engine-wide, not scoped to
-/// one `GrB_Matrix` object -- a concurrent `wait`/`GrB_Matrix_dup`/unload-load-wait sequence
-/// on *any* matrix racing a reader's `mxv`/`vxm`/`extractElement` on *any other* matrix
-/// reliably crashed this vendored GraphBLAS build (T-015-P never tested that combination).
-/// `guard` here is therefore **the same database-wide `Arc<RwLock<()>>`** every relation in a
-/// `Snapshot` shares (threaded forward exactly like
-/// [`crate::relation::PublishedStructuralRelation`]'s), not a fresh lock per instance and not
-/// even a lock scoped to just this relation's own roles. One `guard` covers **every** role's
-/// matrix (also coarser than per-role -- a writer's `to_mutable` call dups every role's matrix
-/// together anyway, so one relation-wide exclusive section costs no more blocking in practice
-/// than per-role locks would, for far less bookkeeping).
+/// `Sync` for free (`HashMap<String, Vec<Arc<Level<bool>>>>`, `Vec<String>`, `u64`,
+/// `Arc<RwLock<()>>`); `guard` is the database-wide `Arc<RwLock<()>>` every relation shares --
+/// see [`crate::relation::PublishedStructuralRelation`]'s doc comment for the hazard it
+/// closes. Every read method takes it `read()` for its whole GraphBLAS-touching sequence; the
+/// write path takes it `write()` around only the O(1) container load per merged role.
 pub struct PublishedHyperRelation {
-    role_matrices: HashMap<String, PublishedMatrix<bool>>,
+    role_levels: HashMap<String, Vec<Arc<Level<bool>>>>,
     role_order: Vec<String>,
     vertex_capacity: u64,
     edge_capacity: u64,
@@ -501,20 +520,31 @@ impl PublishedHyperRelation {
         self.edge_capacity
     }
 
-    fn matrix(&self, role: &str) -> Result<&PublishedMatrix<bool>> {
-        self.role_matrices
-            .get(role)
-            .ok_or_else(|| HyperRelationError::UnknownRole(role.to_string()))
+    /// The level list of `role`, newest first, or `None` if `role` isn't declared here.
+    pub fn role_levels(&self, role: &str) -> Option<&[Arc<Level<bool>>]> {
+        self.role_levels.get(role).map(Vec::as_slice)
     }
 
-    /// The published incidence matrix for `role`, or `None` if `role` isn't declared here.
-    /// Added for D-24 (checkpoint save, `nodus-store`'s `checkpoint` module): the checkpoint
-    /// writer streams each role's on-disk CSR image directly from its
-    /// `PublishedMatrix::arena()` (per `docs/design/05-persistence.md` §1's `inc/<T>/<r>`
-    /// files), which requires a public accessor rather than this module's internal
-    /// `Result`-returning `matrix` helper.
+    /// The single compacted level of `role` Stage 1's read path reads (debug-asserts the
+    /// Stage 1 invariant).
+    fn compacted(&self, role: &str) -> Result<&Level<bool>> {
+        let levels = self
+            .role_levels
+            .get(role)
+            .ok_or_else(|| HyperRelationError::UnknownRole(role.to_string()))?;
+        debug_assert_eq!(levels.len(), 1, "Stage 1: exactly one level per role after every commit");
+        debug_assert!(levels[0].tombstones().is_none(), "Stage 1: the compacted level has no tombstones");
+        Ok(&levels[0])
+    }
+
+    /// The published incidence matrix for `role` (its compacted level's adds), or `None` if
+    /// `role` isn't declared here. Added for D-24 (checkpoint save, `nodus-store`'s
+    /// `checkpoint` module): the checkpoint writer streams each role's on-disk CSR image
+    /// directly from its `PublishedMatrix::arena()` (per `docs/design/05-persistence.md` §1's
+    /// `inc/<T>/<r>` files). Kept with the same shape under levels because, at Stage 1, "the
+    /// matrix" is exactly one level's adds -- so the on-disk format is unchanged.
     pub fn role_matrix(&self, role: &str) -> Option<&PublishedMatrix<bool>> {
-        self.role_matrices.get(role)
+        self.compacted(role).ok().map(Level::adds)
     }
 
     /// Whether `vertex` plays `role` in `hyperedge`.
@@ -528,11 +558,12 @@ impl PublishedHyperRelation {
     ) -> Result<bool> {
         let v_idx = resolve_vertex(verts, vertex)?;
         let e_idx = resolve_edge(edges, hyperedge)?;
-        if v_idx >= self.vertex_capacity || e_idx >= self.edge_capacity {
+        let level = self.compacted(role)?;
+        if v_idx >= level.nrows() || e_idx >= level.ncols() {
             return Ok(false);
         }
         let _read_guard = self.guard.read().expect("relation guard poisoned");
-        Ok(self.matrix(role)?.extract_element(v_idx, e_idx)?.is_some())
+        Ok(level.adds().extract_element(v_idx, e_idx)?.is_some())
     }
 
     /// `incident(v, T, r) = vxm(v, H_{T,r})`: the hyperedges (of this type) in which `v` plays
@@ -545,24 +576,15 @@ impl PublishedHyperRelation {
         role: &str,
     ) -> Result<Vec<EdgeId>> {
         let v_idx = resolve_vertex(verts, vertex)?;
-        let matrix = self.matrix(role)?;
-        if v_idx >= self.vertex_capacity {
+        let level = self.compacted(role)?;
+        if v_idx >= level.nrows() {
             return Ok(Vec::new());
         }
         // Held for the entire GraphBLAS-touching sequence, not just `vxm_published` -- see
-        // the struct doc comment's account of this task's empirically-found, engine-wide
-        // hazard (private `Vector::new`/`set_element`/`wait` calls need covering too).
+        // the struct doc comment (private `Vector::new`/`set_element`/`wait` calls need
+        // covering too).
         let _read_guard = self.guard.read().expect("relation guard poisoned");
-        let ctx = Context::new();
-        let mut u = Vector::<bool>::new(&ctx, self.vertex_capacity)?;
-        u.set_element(v_idx, true)?;
-        u.wait()?;
-        let mut w = Vector::<bool>::new(&ctx, self.edge_capacity)?;
-        let semiring = ops::Semiring::lor_land_bool(&ctx);
-        // w' = u' * H_{T,r}: row v of H_{T,r}.
-        ops::vxm_published(&mut w, None, None, semiring, &u, matrix, None)?;
-        w.wait()?;
-        let (idx, _) = w.extract_tuples()?;
+        let idx = published_row(level.adds(), level.nrows(), level.ncols(), v_idx)?;
         Ok(idx.into_iter().map(|i| edges.id(Slot::from_index(i))).collect())
     }
 
@@ -576,48 +598,52 @@ impl PublishedHyperRelation {
         role: &str,
     ) -> Result<Vec<VertexId>> {
         let e_idx = resolve_edge(edges, hyperedge)?;
-        let matrix = self.matrix(role)?;
-        if e_idx >= self.edge_capacity {
+        let level = self.compacted(role)?;
+        if e_idx >= level.ncols() {
             return Ok(Vec::new());
         }
         // See `incident`'s comment: held for the whole GraphBLAS-touching sequence.
         let _read_guard = self.guard.read().expect("relation guard poisoned");
-        let ctx = Context::new();
-        let mut u = Vector::<bool>::new(&ctx, self.edge_capacity)?;
-        u.set_element(e_idx, true)?;
-        u.wait()?;
-        let mut w = Vector::<bool>::new(&ctx, self.vertex_capacity)?;
-        let semiring = ops::Semiring::lor_land_bool(&ctx);
-        // w = H_{T,r} * e: column e of H_{T,r}.
-        ops::mxv_published(&mut w, None, None, semiring, matrix, &u, None)?;
-        w.wait()?;
-        let (idx, _) = w.extract_tuples()?;
+        let idx = published_column(level.adds(), level.nrows(), level.ncols(), e_idx)?;
         Ok(idx.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
+    }
+
+    /// Rebuild the writer's working form for the next commit: **O(#roles · #levels) `Arc`
+    /// clones, no GraphBLAS call, no copy** (what replaced T-034's per-role O(nnz)
+    /// `dup_to_owned`).
+    pub fn to_working(&self) -> WorkingHyperRelation {
+        let roles = self
+            .role_levels
+            .iter()
+            .map(|(role, levels)| {
+                (
+                    role.clone(),
+                    WorkingLevels::from_base(levels.clone(), self.vertex_capacity, self.edge_capacity),
+                )
+            })
+            .collect();
+        WorkingHyperRelation {
+            roles,
+            role_order: self.role_order.clone(),
+            vertex_capacity: self.vertex_capacity,
+            edge_capacity: self.edge_capacity,
+            guard: Arc::clone(&self.guard),
+        }
     }
 }
 
 impl HyperRelation {
-    /// Publishes every role's matrix (D-33''/T-019'') and returns the read-only,
-    /// genuinely-`Sync` [`PublishedHyperRelation`] a [`Snapshot`](crate::snapshot::Snapshot)
-    /// actually stores. See [`crate::relation::StructuralRelation::publish`]'s doc comment
-    /// for the lifecycle and why `guard` is the same `Arc` threaded forward across
-    /// generations, not freshly created here.
-    pub fn publish(self, ctx: &Context, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Result<PublishedHyperRelation> {
-        let role_matrices = {
-            let _write_guard = guard.write().expect("relation guard poisoned");
-            let mut role_matrices = HashMap::with_capacity(self.role_matrices.len());
-            for (role, matrix) in self.role_matrices {
-                role_matrices.insert(role, container::publish(ctx, matrix)?);
-            }
-            role_matrices
-        };
-        Ok(PublishedHyperRelation {
-            role_matrices,
-            role_order: self.role_order,
-            vertex_capacity: self.vertex_capacity,
-            edge_capacity: self.edge_capacity,
-            guard,
-        })
+    /// Every role's stored `(v_idx, e_idx)` entries, via `extractTuples` (O(nnz)), in role
+    /// declaration order. Used by [`WorkingHyperRelation::from_relation`] to adopt a
+    /// standalone-built hyper-relation (a fresh `new`, or a checkpoint's `from_role_entries`)
+    /// as one commit's write-set.
+    pub fn role_entries(&self) -> Result<RoleEntries> {
+        let mut out = Vec::with_capacity(self.role_order.len());
+        for role in &self.role_order {
+            let (rows, cols, _) = self.matrix(role)?.extract_tuples()?;
+            out.push((role.clone(), rows.into_iter().zip(cols).collect()));
+        }
+        Ok(out)
     }
 
     /// Rebuilds a hyper-relation directly from a per-role `(v_idx, e_idx)` entry list at
@@ -657,23 +683,285 @@ impl HyperRelation {
     }
 }
 
-impl PublishedHyperRelation {
-    /// Reverse of [`HyperRelation::publish`], non-destructively -- see
-    /// [`crate::relation::PublishedStructuralRelation::to_mutable`]'s doc comment for why this
-    /// dup-based round trip is the right direction for a writer's working copy, and this
-    /// struct's own doc comment for why `guard`'s **exclusive** lock is taken around every
-    /// role's `dup_to_owned` call below (the same empirically-found, engine-wide hazard).
-    pub fn to_mutable(&self, ctx: &Context) -> Result<HyperRelation> {
-        let _write_guard = self.guard.write().expect("relation guard poisoned");
-        let mut role_matrices = HashMap::with_capacity(self.role_matrices.len());
-        for (role, matrix) in &self.role_matrices {
-            role_matrices.insert(role.clone(), matrix.dup_to_owned(ctx)?);
+/// Per-role `(v_idx, e_idx)` membership lists, in role declaration order -- the shape
+/// [`HyperRelation::role_entries`] returns and [`HyperRelation::from_role_entries`] accepts.
+pub type RoleEntries = Vec<(String, Vec<(u64, u64)>)>;
+
+/// **The writer's working form of a hyper-relation (D-15'/D-16' Stage 1)** -- what a
+/// [`Database::commit`](crate::snapshot::Database::commit) mutation closure gets from
+/// `WorkingSnapshot::hyper_mut`. Same mutation/read API as [`HyperRelation`]
+/// (`create_hyperedge`/`add_member`/`remove_member`/`is_member`/`delete_hyperedge`/
+/// `incident`/`members`/`on_vertex_deleted`/`roles`/`vertex_capacity`/`edge_capacity`), so
+/// existing callers compile unchanged. Representation: **one [`WorkingLevels<bool>`] per
+/// role** (the role's published base levels, read in place, plus this transaction's net
+/// write-set for that role), all sharing the row (vertex) and column (hyperedge) dimensions
+/// this commit will emit levels at. See [`WorkingLevels`]'s doc comment for the write-set's
+/// representation and the guardrail-1 statement.
+///
+/// `create_hyperedge` still mints from the caller's **shared** `EdgeSlotAllocator` (D-12 --
+/// the same instance binary-edge relations mint from; see the module doc comment) and only
+/// grows the column dimension *number* (guardrail 5: no matrix is resized). `delete_hyperedge`
+/// reads the hyperedge's column in every role (write-set + `mxv` on the base level under the
+/// shared guard) and records a delete per present member -- the tombstone-per-role the design
+/// describes.
+pub struct WorkingHyperRelation {
+    roles: HashMap<String, WorkingLevels<bool>>,
+    role_order: Vec<String>,
+    vertex_capacity: u64,
+    edge_capacity: u64,
+    guard: std::sync::Arc<std::sync::RwLock<()>>,
+}
+
+impl WorkingHyperRelation {
+    /// A working hyper-relation with no base at all, declaring `roles`, at the given
+    /// capacities -- the state of a hyper-relation declared inside the current commit.
+    pub fn new_empty(
+        roles: &[&str],
+        vertex_capacity: u64,
+        edge_capacity: u64,
+        guard: std::sync::Arc<std::sync::RwLock<()>>,
+    ) -> Result<Self> {
+        if roles.is_empty() {
+            return Err(HyperRelationError::NoRoles);
         }
-        Ok(HyperRelation {
-            role_matrices,
-            role_order: self.role_order.clone(),
+        let mut role_levels = HashMap::with_capacity(roles.len());
+        let mut role_order = Vec::with_capacity(roles.len());
+        for &role in roles {
+            if role_levels.contains_key(role) {
+                return Err(HyperRelationError::DuplicateRole(role.to_string()));
+            }
+            role_levels.insert(role.to_string(), WorkingLevels::new_empty(vertex_capacity, edge_capacity));
+            role_order.push(role.to_string());
+        }
+        Ok(WorkingHyperRelation {
+            roles: role_levels,
+            role_order,
+            vertex_capacity,
+            edge_capacity,
+            guard,
+        })
+    }
+
+    /// Adopt a standalone-built [`HyperRelation`] (a fresh `new`, or a checkpoint's
+    /// `from_role_entries`) as a working hyper-relation with no base: every membership it
+    /// holds becomes an add in this commit's write-set for its role. O(Σ nnz of `rel`'s
+    /// roles); takes the shared guard around the `extractTuples` calls.
+    pub fn from_relation(rel: &HyperRelation, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Result<Self> {
+        let entries = {
+            let _read_guard = guard.read().expect("relation guard poisoned");
+            rel.role_entries()?
+        };
+        let roles: Vec<&str> = rel.roles().collect();
+        let mut w = Self::new_empty(&roles, rel.vertex_capacity(), rel.edge_capacity(), guard)?;
+        for (role, pairs) in entries {
+            let levels = w.role_mut(&role)?;
+            for (v, e) in pairs {
+                levels.record_add(v, e, true);
+            }
+        }
+        Ok(w)
+    }
+
+    /// This type's declared role names, in declaration order.
+    pub fn roles(&self) -> impl Iterator<Item = &str> {
+        self.role_order.iter().map(String::as_str)
+    }
+
+    /// The row (vertex) dimension the levels this commit produces will have.
+    pub fn vertex_capacity(&self) -> u64 {
+        self.vertex_capacity
+    }
+
+    /// The column (hyperedge) dimension the levels this commit produces will have.
+    pub fn edge_capacity(&self) -> u64 {
+        self.edge_capacity
+    }
+
+    fn role(&self, role: &str) -> Result<&WorkingLevels<bool>> {
+        self.roles
+            .get(role)
+            .ok_or_else(|| HyperRelationError::UnknownRole(role.to_string()))
+    }
+
+    fn role_mut(&mut self, role: &str) -> Result<&mut WorkingLevels<bool>> {
+        self.roles
+            .get_mut(role)
+            .ok_or_else(|| HyperRelationError::UnknownRole(role.to_string()))
+    }
+
+    /// D-10' doubling of either dimension -- **only numbers** (guardrail 5): every role's
+    /// emitted level is created at the new dimensions; base levels stay at theirs.
+    fn ensure_capacities(&mut self, vertices_needed: u64, edges_needed: u64) {
+        let mut changed = false;
+        if vertices_needed > self.vertex_capacity {
+            self.vertex_capacity = grown_capacity(self.vertex_capacity, vertices_needed);
+            changed = true;
+        }
+        if edges_needed > self.edge_capacity {
+            self.edge_capacity = grown_capacity(self.edge_capacity, edges_needed);
+            changed = true;
+        }
+        if changed {
+            for levels in self.roles.values_mut() {
+                levels.set_dims(self.vertex_capacity, self.edge_capacity);
+            }
+        }
+    }
+
+    /// Creates a new, empty hyperedge (no members in any role yet) by minting a fresh
+    /// `EdgeId` from the caller-supplied, **shared** `EdgeSlotAllocator` (D-12 -- see the
+    /// module doc comment). Reserves column capacity for it (a number only).
+    pub fn create_hyperedge(&mut self, edges: &mut EdgeSlotAllocator) -> Result<EdgeId> {
+        let id = edges.allocate_id();
+        self.ensure_capacities(0, id.slot() + 1);
+        Ok(id)
+    }
+
+    /// Adds `vertex` as a member of `hyperedge` in `role`. Returns `true` if this was a new
+    /// membership, `false` if `vertex` already played `role` in `hyperedge`.
+    pub fn add_member(
+        &mut self,
+        verts: &VertexSlotAllocator,
+        edges: &EdgeSlotAllocator,
+        hyperedge: EdgeId,
+        role: &str,
+        vertex: VertexId,
+    ) -> Result<bool> {
+        self.role(role)?;
+        let v_idx = resolve_vertex(verts, vertex)?;
+        let e_idx = resolve_edge(edges, hyperedge)?;
+        self.ensure_capacities(v_idx + 1, e_idx + 1);
+        let levels = self.role_mut(role)?;
+        if levels.contains(v_idx, e_idx) {
+            return Ok(false);
+        }
+        levels.record_add(v_idx, e_idx, true);
+        Ok(true)
+    }
+
+    /// Removes `vertex`'s membership in `role` of `hyperedge`, if present. Returns `true` if
+    /// it was actually removed. O(log changes): one write-set entry (a single tombstone in
+    /// the level this commit produces for `role`); no rebuild.
+    pub fn remove_member(
+        &mut self,
+        verts: &VertexSlotAllocator,
+        edges: &EdgeSlotAllocator,
+        hyperedge: EdgeId,
+        role: &str,
+        vertex: VertexId,
+    ) -> Result<bool> {
+        let v_idx = resolve_vertex(verts, vertex)?;
+        let e_idx = resolve_edge(edges, hyperedge)?;
+        let levels = self.role_mut(role)?;
+        if !levels.contains(v_idx, e_idx) {
+            return Ok(false);
+        }
+        levels.record_delete(v_idx, e_idx);
+        Ok(true)
+    }
+
+    /// Whether `vertex` plays `role` in `hyperedge`, as of this point in the commit. Pure
+    /// Rust (write-set, then binary search in the base level's arena row).
+    pub fn is_member(
+        &self,
+        verts: &VertexSlotAllocator,
+        edges: &EdgeSlotAllocator,
+        hyperedge: EdgeId,
+        role: &str,
+        vertex: VertexId,
+    ) -> Result<bool> {
+        let v_idx = resolve_vertex(verts, vertex)?;
+        let e_idx = resolve_edge(edges, hyperedge)?;
+        Ok(self.role(role)?.contains(v_idx, e_idx))
+    }
+
+    /// Deletes `hyperedge`: records the removal of every membership in its column across
+    /// **every** role -- one tombstone per present member per role in the levels this commit
+    /// produces. Does **not** free `hyperedge`'s slot in `edges` (see the module doc comment).
+    pub fn delete_hyperedge(&mut self, edges: &EdgeSlotAllocator, hyperedge: EdgeId) -> Result<()> {
+        let e_idx = resolve_edge(edges, hyperedge)?;
+        for role in self.role_order.clone() {
+            let members = self.role(&role)?.col(e_idx, &self.guard)?;
+            let levels = self.role_mut(&role)?;
+            for v in members {
+                levels.record_delete(v, e_idx);
+            }
+        }
+        Ok(())
+    }
+
+    /// `incident(v, T, r)`: the hyperedges in which `v` plays `role`, as of this point in the
+    /// commit (pure-Rust row read over base + write-set).
+    pub fn incident(
+        &self,
+        verts: &VertexSlotAllocator,
+        edges: &EdgeSlotAllocator,
+        vertex: VertexId,
+        role: &str,
+    ) -> Result<Vec<EdgeId>> {
+        let v_idx = resolve_vertex(verts, vertex)?;
+        Ok(self
+            .role(role)?
+            .row(v_idx)
+            .into_iter()
+            .map(|i| edges.id(Slot::from_index(i)))
+            .collect())
+    }
+
+    /// `members(e, T, r)`: the vertices playing `role` in hyperedge `e`, as of this point in
+    /// the commit (column read: `mxv` on the base level under the shared guard, plus the
+    /// write-set).
+    pub fn members(
+        &self,
+        verts: &VertexSlotAllocator,
+        edges: &EdgeSlotAllocator,
+        hyperedge: EdgeId,
+        role: &str,
+    ) -> Result<Vec<VertexId>> {
+        let e_idx = resolve_edge(edges, hyperedge)?;
+        Ok(self
+            .role(role)?
+            .col(e_idx, &self.guard)?
+            .into_iter()
+            .map(|i| verts.id(Slot::from_index(i)))
+            .collect())
+    }
+
+    /// Vertex-delete awareness: records the removal of every membership of `slot` across
+    /// **every** role, so no level this commit produces keeps a stale row for a freed vertex.
+    pub fn on_vertex_deleted(&mut self, slot: Slot) -> Result<()> {
+        let idx = slot.index();
+        for levels in self.roles.values_mut() {
+            for e in levels.row(idx) {
+                levels.record_delete(idx, e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The Stage 1 commit path for one hyper-relation: every role goes through
+    /// [`WorkingLevels::publish`] independently (reuse its base `Arc<Level>` if untouched and
+    /// at the current dimensions; else Rust merge outside the guard, O(1) container load
+    /// inside it). The relation counts as merged in `stats` if any role merged.
+    pub fn publish(self, epoch: u64, stats: &mut CommitStats) -> Result<PublishedHyperRelation> {
+        let mut role_levels = HashMap::with_capacity(self.roles.len());
+        let mut any_merged = false;
+        for (role, levels) in self.roles {
+            let published = levels.publish(epoch, &self.guard, stats)?;
+            any_merged |= published.merged;
+            role_levels.insert(role, published.levels);
+        }
+        if any_merged {
+            stats.relations_merged += 1;
+        } else {
+            stats.relations_reused += 1;
+        }
+        Ok(PublishedHyperRelation {
+            role_levels,
+            role_order: self.role_order,
             vertex_capacity: self.vertex_capacity,
             edge_capacity: self.edge_capacity,
+            guard: self.guard,
         })
     }
 }

@@ -1,67 +1,42 @@
 //! D-14: single-writer, many-reader snapshots via `Arc`-swap, with `Snapshot` now backed by
 //! the D-33''/T-019'' **published** (read-only, genuinely `Sync`) relation forms (T-034).
 //!
-//! What *has* changed relative to the previous version of this module is [`Database::read`]: it
-//! is O(1) again (a cheap `Arc::clone`), not O(current state size).
+//! Every relation kind's published form is a list of immutable peer [`crate::level::Level`]s; a
+//! commit builds one new level from the transaction's write-set, merges it with the base level(s)
+//! by a **Rust merge-join** into a *new* level (outside the guard), container-loads that level
+//! (O(1), inside the guard), and swaps in a new `Snapshot` whose untouched relations share their
+//! `Arc<Level>`s with the previous one. No matrix-matrix arithmetic, no count-of-changes trigger,
+//! nothing cleared and reused, no resize. Stage 1 policy = compact after every commit. The reader
+//! side is the plain, decades-old MVCC pattern (a reader holds an `Arc<Snapshot>`; a writer swaps
+//! a pointer to a new immutable one).
 //!
 //! Builds on T-020's [`crate::id`] (`VertexSlotAllocator`/`EdgeSlotAllocator`), T-021's
-//! [`crate::relation`] (`StructuralRelation`/`IdentifiedRelation`, and their new T-034
-//! published counterparts), T-023's [`crate::hyper_relation`] (`HyperRelation`/
-//! `PublishedHyperRelation`), and T-030's [`crate::columns`] (`Column`). There is no
-//! catalog/schema layer yet (T-022+), so both [`Snapshot`] and [`WorkingSnapshot`] index each
-//! collection by a plain `String` name rather than through a real catalog type — the same
-//! "not this task's job" scope note T-030's own report already made about `columns.rs`.
+//! [`crate::relation`] (`StructuralRelation`/`IdentifiedRelation` and their published and
+//! working forms), T-023's [`crate::hyper_relation`] (`HyperRelation`/
+//! `PublishedHyperRelation`/`WorkingHyperRelation`), T-030's [`crate::columns`] (`Column`),
+//! and D-15'/D-16''s [`crate::level`]. There is no catalog/schema layer yet (T-022+), so both
+//! [`Snapshot`] and [`WorkingSnapshot`] index each collection by a plain `String` name rather
+//! than through a real catalog type — the same "not this task's job" scope note T-030's own
+//! report already made about `columns.rs`.
 //!
-//! ## Published (read-only) relation forms — the real fix for `Database::read`'s cost (T-034)
+//! ## Published (read-only) relation forms (T-034) and working forms (D-15'/D-16')
 //!
-//! An earlier version of this module found `unsafe impl Sync for Snapshot {}` unsound (see
-//! `docs/V0-SCAFFOLD-STATUS.md` §19's Addendum) and, as a stopgap ("Option B"), made
-//! `Snapshot` genuinely not `Sync` and made `Database::read()` return an owned, O(current
-//! state size) deep clone instead of a shared `Arc<Snapshot>`. That Addendum explicitly named
-//! "Option A" — routing relation storage through the D-33''/T-019'' `PublishedMatrix`
-//! mechanism, restoring a cheap `Arc<Snapshot>` — as the architecturally correct fix, deferred
-//! because it was too large to land safely alongside a bug fix. **This module now implements
-//! Option A**, split per relation kind (see "Scope of this task" below for exactly which):
-//!
-//! - [`crate::relation::StructuralRelation`]/[`crate::relation::IdentifiedRelation`] and
-//!   [`crate::hyper_relation::HyperRelation`] keep their existing **mutable** API exactly as
-//!   it was — untouched, still used by [`WorkingSnapshot`] (the type a
-//!   [`Database::commit`] mutation closure actually operates on).
-//! - Each gained a **published, read-only counterpart** —
+//! - [`Snapshot`] holds the **published, read-only, genuinely-`Sync`** forms —
 //!   [`crate::relation::PublishedStructuralRelation`],
 //!   [`crate::relation::PublishedIdentifiedRelation`],
-//!   [`crate::hyper_relation::PublishedHyperRelation`] — wrapping a
-//!   `graphblas::container::PublishedMatrix<T>` (or one per role, for hyper-relations)
-//!   instead of a plain, unpublished `graphblas::Matrix<T>`, and exposing exactly the *read*
-//!   methods this module needs. `PublishedMatrix<T>` is genuinely `Sync` (see
-//!   `crates/graphblas/src/container.rs`'s own audited `unsafe impl`, added the task before
-//!   this one), so every one of these published wrapper types is `Sync` **for free**, via
-//!   ordinary auto-trait derivation — no `unsafe impl Sync` anywhere in `relation.rs`,
-//!   `hyper_relation.rs`, or this module.
-//! - [`Snapshot`] now holds the *published* forms. [`Database::commit`]'s mutation closure
-//!   still operates on the mutable forms, via a separate [`WorkingSnapshot`] built by calling
-//!   `to_mutable()` on every relation in the current `Arc<Snapshot>` (real `GrB_Matrix_dup`
-//!   under the hood, `PublishedMatrix::dup_to_owned` — **not** the destructive
-//!   `PublishedMatrix::unpublish`, since the published matrix a `to_mutable()` call reads from
-//!   may still be shared with concurrent readers via `Arc<Snapshot>` and must be left
-//!   untouched). After `mutate` runs, every relation in the `WorkingSnapshot` is published
-//!   back (`.publish(ctx)`) into a fresh [`Snapshot`], which is what actually gets swapped in.
-//!   This is exactly the D-33'' lifecycle `docs/design/03-topology-storage.md` §2 describes:
-//!   unload → owned reload → mutate → republish (here, "unload" is the non-destructive
-//!   dup-based variant, for the reason just given).
-//!
-//! ## Scope of this task (T-034): what got the full treatment, honestly stated
-//!
-//! **All three relation kinds got the full published-form treatment** —
-//! `StructuralRelation`, `IdentifiedRelation`, and `HyperRelation` each have a working
-//! `Published*` counterpart, and [`Snapshot`] stores all three in published form. This turned
-//! out feasible in one task (rather than needing to scope down to just `StructuralRelation`,
-//! which the task anticipated as a fallback) because the read APIs involved are small and, for
-//! `IdentifiedRelation` specifically, don't even touch the matrix at all (its
-//! `edges_between`/`has_edge`/`neighbours_*`/`degree_*` are answered entirely by the
-//! `by_st`/`by_ts` side tables — see [`crate::relation::PublishedIdentifiedRelation`]'s doc
-//! comment). `HyperRelation`'s published form (`PublishedHyperRelation`) follows the same
-//! pattern as `StructuralRelation`'s, once per declared role.
+//!   [`crate::hyper_relation::PublishedHyperRelation`] — each a level list over
+//!   `graphblas::container::PublishedMatrix<T>` (genuinely `Sync`, see
+//!   `crates/graphblas/src/container.rs`'s audited `unsafe impl`), so every one of these is
+//!   `Sync` **for free** via auto-trait derivation — no `unsafe impl Sync` anywhere in
+//!   `relation.rs`, `hyper_relation.rs`, `level.rs`, or this module.
+//! - [`WorkingSnapshot`] holds the **working** forms —
+//!   [`crate::relation::WorkingStructuralRelation`],
+//!   [`crate::relation::WorkingIdentifiedRelation`],
+//!   [`crate::hyper_relation::WorkingHyperRelation`] — built by [`Snapshot::to_working`]
+//!   with O(#levels) `Arc` clones and **no GraphBLAS call** (T-034's `dup_to_owned` per
+//!   relation is gone). After `mutate` runs, [`WorkingSnapshot::publish`] runs each
+//!   relation's Stage 1 commit path and produces a fresh [`Snapshot`], which is what actually
+//!   gets swapped in.
 //!
 //! ## `Snapshot: Sync` — the real justification, re-derived, not reasserted
 //!
@@ -97,11 +72,11 @@ use std::sync::{Arc, Mutex};
 use graphblas::Context;
 
 use crate::columns::Column;
-use crate::hyper_relation::{HyperRelation, HyperRelationError, PublishedHyperRelation};
+use crate::hyper_relation::{HyperRelation, HyperRelationError, PublishedHyperRelation, WorkingHyperRelation};
 use crate::id::{EdgeSlotAllocator, VertexSlotAllocator};
 use crate::relation::{
     CommitStats, IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation,
-    RelationError, StructuralRelation, WorkingStructuralRelation,
+    RelationError, StructuralRelation, WorkingIdentifiedRelation, WorkingStructuralRelation,
 };
 
 /// Errors that can arise while building, mutating, or publishing a snapshot.
@@ -224,28 +199,27 @@ impl Snapshot {
     /// Builds a [`WorkingSnapshot`] a [`Database::commit`] mutation closure can actually
     /// mutate.
     ///
-    /// - **Structural relations (D-15'/D-16' Stage 1):** `to_working()` -- O(#levels) `Arc`
-    ///   clones of the published levels, **no GraphBLAS call, no copy**. The working form
-    ///   reads those levels in place and records this commit's changes separately (see
-    ///   [`WorkingStructuralRelation`]).
-    /// - **Identified and hyper relations (not yet on levels):** still T-034's
-    ///   `to_mutable()` -- real `GrB_Matrix_dup` (O(nnz)) under `self.guard`'s exclusive
-    ///   lock, **not** the destructive `PublishedMatrix::unpublish`, because `self` may still
-    ///   be reachable through a concurrently-held `Arc<Snapshot>`.
-    pub fn to_working(&self, ctx: &Context) -> Result<WorkingSnapshot> {
+    /// **All three relation kinds (D-15'/D-16' Stage 1):** `to_working()` -- O(#levels) `Arc`
+    /// clones of the published levels (plus, for an identified relation, one `Arc` clone of
+    /// its side tables), **no GraphBLAS call, no copy, no guard taken**. Each working form
+    /// reads its levels in place and records this commit's changes separately (see
+    /// [`WorkingStructuralRelation`]/[`WorkingIdentifiedRelation`]/[`WorkingHyperRelation`]).
+    /// T-034's `to_mutable()` (`GrB_Matrix_dup`, O(nnz), under the exclusive guard) is gone
+    /// from every kind.
+    pub fn to_working(&self) -> WorkingSnapshot {
         let mut structural = HashMap::with_capacity(self.structural.len());
         for (name, rel) in &self.structural {
             structural.insert(name.clone(), rel.to_working());
         }
         let mut identified = HashMap::with_capacity(self.identified.len());
         for (name, rel) in &self.identified {
-            identified.insert(name.clone(), rel.to_mutable(ctx)?);
+            identified.insert(name.clone(), rel.to_working());
         }
         let mut hyper = HashMap::with_capacity(self.hyper.len());
         for (name, rel) in &self.hyper {
-            hyper.insert(name.clone(), rel.to_mutable(ctx)?);
+            hyper.insert(name.clone(), rel.to_working());
         }
-        Ok(WorkingSnapshot {
+        WorkingSnapshot {
             vertex_allocator: self.vertex_allocator.clone(),
             edge_allocator: self.edge_allocator.clone(),
             structural,
@@ -254,7 +228,7 @@ impl Snapshot {
             columns: self.columns.clone(),
             epoch: self.epoch,
             guard: std::sync::Arc::clone(&self.guard),
-        })
+        }
     }
 
     /// The vertex id allocator as it stood at this snapshot's commit.
@@ -314,9 +288,9 @@ impl Snapshot {
 }
 
 /// The **mutable** working copy a [`Database::commit`] mutation closure actually operates on
-/// (T-034). Identified/hyper relations here are the ordinary mutable [`IdentifiedRelation`]/
-/// [`HyperRelation`] (their existing APIs unchanged); structural relations are the D-15'/
-/// D-16' [`WorkingStructuralRelation`] (same method names as [`StructuralRelation`], so a
+/// (T-034). Every relation kind here is its D-15'/D-16' working form --
+/// [`WorkingStructuralRelation`]/[`WorkingIdentifiedRelation`]/[`WorkingHyperRelation`] (same
+/// method names as [`StructuralRelation`]/[`IdentifiedRelation`]/[`HyperRelation`], so a
 /// closure calling `structural_mut(..).add_edge(..)` is unchanged, but backed by the
 /// published levels plus this commit's write-set rather than a duplicated matrix). A `WorkingSnapshot` is never shared
 /// across threads (it lives entirely inside one [`Database::commit`] call, on the thread that
@@ -325,10 +299,10 @@ impl Snapshot {
 pub struct WorkingSnapshot {
     vertex_allocator: VertexSlotAllocator,
     edge_allocator: EdgeSlotAllocator,
-    /// D-15'/D-16' Stage 1: the writer's level-based working form, not an owned matrix.
+    /// D-15'/D-16' Stage 1: the writer's level-based working forms, not owned matrices.
     structural: HashMap<String, WorkingStructuralRelation>,
-    identified: HashMap<String, IdentifiedRelation>,
-    hyper: HashMap<String, HyperRelation>,
+    identified: HashMap<String, WorkingIdentifiedRelation>,
+    hyper: HashMap<String, WorkingHyperRelation>,
     columns: HashMap<String, Column>,
     /// Epoch of the snapshot this was built from; the commit publishing this produces
     /// epoch `+ 1`.
@@ -363,18 +337,20 @@ impl WorkingSnapshot {
     /// holding the *previous* generation of this `Snapshot`. See [`Snapshot`]'s `guard` field
     /// doc comment for why this must be a single shared lock, not one per relation.
     ///
-    /// **D-15'/D-16' Stage 1:** structural relations go through
-    /// [`WorkingStructuralRelation::publish`] -- Rust merge outside the guard, O(1) container
-    /// load inside it, untouched relations reuse their level `Arc` -- and report where their
-    /// time went in `stats`. Identified/hyper relations still take T-034's O(nnz)
-    /// `container::publish` route under the exclusive guard.
+    /// **D-15'/D-16' Stage 1:** every relation kind goes through its working form's
+    /// `publish` ([`WorkingStructuralRelation::publish`]/[`WorkingIdentifiedRelation::
+    /// publish`]/[`WorkingHyperRelation::publish`]) -- Rust merge outside the guard, O(1)
+    /// container load inside it, untouched relations reuse their level `Arc` -- and reports
+    /// where the time went in `stats`. No relation kind uses `container::publish` or
+    /// `dup_to_owned` on this path any more. `ctx` is kept in the signature for callers
+    /// (`nodus-store`'s checkpoint load) though nothing here needs it.
     pub fn publish(self, ctx: &Context) -> Result<Snapshot> {
         let mut stats = CommitStats::default();
         self.publish_with_stats(ctx, &mut stats)
     }
 
     /// [`Self::publish`], accumulating [`CommitStats`].
-    pub fn publish_with_stats(self, ctx: &Context, stats: &mut CommitStats) -> Result<Snapshot> {
+    pub fn publish_with_stats(self, _ctx: &Context, stats: &mut CommitStats) -> Result<Snapshot> {
         let epoch = self.epoch + 1;
         let mut structural = HashMap::with_capacity(self.structural.len());
         for (name, rel) in self.structural {
@@ -382,11 +358,11 @@ impl WorkingSnapshot {
         }
         let mut identified = HashMap::with_capacity(self.identified.len());
         for (name, rel) in self.identified {
-            identified.insert(name, rel.publish(ctx, std::sync::Arc::clone(&self.guard))?);
+            identified.insert(name, rel.publish(epoch, stats)?);
         }
         let mut hyper = HashMap::with_capacity(self.hyper.len());
         for (name, rel) in self.hyper {
-            hyper.insert(name, rel.publish(ctx, std::sync::Arc::clone(&self.guard))?);
+            hyper.insert(name, rel.publish(epoch, stats)?);
         }
         Ok(Snapshot {
             vertex_allocator: self.vertex_allocator,
@@ -445,41 +421,48 @@ impl WorkingSnapshot {
         Ok(())
     }
 
-    /// Looks up an identified relation by name.
-    pub fn identified(&self, name: &str) -> Option<&IdentifiedRelation> {
+    /// Looks up an identified relation by name (its D-15' working form).
+    pub fn identified(&self, name: &str) -> Option<&WorkingIdentifiedRelation> {
         self.identified.get(name)
     }
 
-    /// A mutable handle to an identified relation by name.
-    pub fn identified_mut(&mut self, name: &str) -> Option<&mut IdentifiedRelation> {
+    /// A mutable handle to an identified relation by name (its D-15' working form -- same
+    /// method names as [`IdentifiedRelation`]).
+    pub fn identified_mut(&mut self, name: &str) -> Option<&mut WorkingIdentifiedRelation> {
         self.identified.get_mut(name)
     }
 
     /// Declares a new, named identified relation. See [`Self::insert_structural`]'s doc
-    /// comment on the shared-namespace/name-collision rule.
+    /// comment on the shared-namespace/name-collision rule. The given [`IdentifiedRelation`]
+    /// is adopted as this commit's write-set for the new relation
+    /// ([`WorkingIdentifiedRelation::from_relation`], O(its edges), no GraphBLAS call).
     pub fn insert_identified(&mut self, name: impl Into<String>, rel: IdentifiedRelation) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
-        self.identified.insert(name, rel);
+        let working = WorkingIdentifiedRelation::from_relation(&rel, std::sync::Arc::clone(&self.guard));
+        self.identified.insert(name, working);
         Ok(())
     }
 
-    /// Looks up a hyper-relation by name.
-    pub fn hyper(&self, name: &str) -> Option<&HyperRelation> {
+    /// Looks up a hyper-relation by name (its D-15' working form).
+    pub fn hyper(&self, name: &str) -> Option<&WorkingHyperRelation> {
         self.hyper.get(name)
     }
 
-    /// A mutable handle to a hyper-relation by name.
-    pub fn hyper_mut(&mut self, name: &str) -> Option<&mut HyperRelation> {
+    /// A mutable handle to a hyper-relation by name (its D-15' working form -- same method
+    /// names as [`HyperRelation`]).
+    pub fn hyper_mut(&mut self, name: &str) -> Option<&mut WorkingHyperRelation> {
         self.hyper.get_mut(name)
     }
 
     /// Declares a new, named hyper-relation. See [`Self::insert_structural`]'s doc comment
-    /// on the shared-namespace/name-collision rule.
+    /// on the shared-namespace/name-collision rule. The given [`HyperRelation`] is adopted as
+    /// this commit's per-role write-sets ([`WorkingHyperRelation::from_relation`], O(its nnz)).
     pub fn insert_hyper(&mut self, name: impl Into<String>, rel: HyperRelation) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
-        self.hyper.insert(name, rel);
+        let working = WorkingHyperRelation::from_relation(&rel, std::sync::Arc::clone(&self.guard))?;
+        self.hyper.insert(name, working);
         Ok(())
     }
 
@@ -556,21 +539,16 @@ impl Database {
 
     /// Commits a batch of mutations, publishing a brand-new snapshot atomically.
     ///
-    /// **Cost model, stated plainly (the naive-form limitation this module is explicit about
-    /// paying for now):** every call to `commit` still deep-copies the *entire current
-    /// snapshot's* relations into a mutable [`WorkingSnapshot`] (every relation's/
-    /// hyper-relation's matrix via real `GrB_Matrix_dup`, every column, both slot allocators)
-    /// before `mutate` even runs -- **O(current state size), not O(changes in this
-    /// transaction)** -- and pays the mirror-image cost again publishing every relation back
-    /// afterward. A database with a million-edge relation pays for duplicating (and
-    /// republishing) that whole relation on every single commit, even a commit that adds one
-    /// edge to an unrelated, tiny relation. This is *exactly* the cost
-    /// `docs/design/06-concurrency-v1.md` §2's `Base + Δ⁺/Δ⁻` incremental-fold design
-    /// (D-15/D-16) exists to eliminate -- currently (see this
-    /// module's own doc comment) -- so it is not fixed here. **What *did* change: only
-    /// `commit`'s cost is O(state) now -- [`Database::read`] is back to O(1)**, unlike the
-    /// version of this module immediately before T-034 (see the module doc comment's
-    /// "Published (read-only) relation forms" section).
+    /// **Cost model (D-15'/D-16' Stage 1, all three relation kinds):** building the
+    /// [`WorkingSnapshot`] is O(#relations · #levels) `Arc` clones (plus a clone of the two
+    /// slot allocators and the columns), with no GraphBLAS call. Publishing costs, per
+    /// *touched* relation, a Rust merge of its write-set with its base level -- O(nnz +
+    /// changes) outside the database-wide guard -- and one O(1) container load inside it;
+    /// an untouched relation is O(1) (its `Arc<Level>` is reused). Commit latency is
+    /// therefore still O(nnz of the touched relations) *by Stage 1 policy* (compact after
+    /// every commit); readers' GraphBLAS calls are blocked only for the O(1) loads. Stage 2
+    /// (size-tiered compaction) makes the per-commit cost O(changes); see
+    /// `docs/V0-SCAFFOLD-STATUS.md` §24/§25.
     ///
     /// Single-writer is assumed, exactly as D-14 specifies ("single writer, many readers") --
     /// this method does not itself serialize concurrent callers against each other for
@@ -602,7 +580,7 @@ impl Database {
     {
         let mut stats = CommitStats::default();
         let current = self.read();
-        let mut working = current.to_working(&self.ctx)?;
+        let mut working = current.to_working();
         drop(current);
         mutate(&mut working)?;
         let published = working.publish_with_stats(&self.ctx, &mut stats)?;
