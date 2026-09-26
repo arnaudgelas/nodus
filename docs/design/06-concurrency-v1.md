@@ -27,12 +27,27 @@ pattern — O'Neil et al. 1996, Bigtable 2006, LevelDB/RocksDB — applied to pu
 ```
 Relation state in a snapshot:   [ L_0 (newest) , L_1 , … , L_k (oldest) ]
 
-Level = { adds: PublishedMatrix<bool>, tombstones: PublishedMatrix<bool>, epoch, dim }
+Level<V> = { adds: PublishedMatrix<V>, tombstones: PublishedMatrix<bool>, epoch, nrows, ncols }
+   V = bool      for Structural relations and each HyperRelation role (iso pattern)
+   V = EdgeIdRaw for Identified relations (the representative EdgeId per (s,t), a UINT64 value)
 ```
 
 Every level is a first-class, immutable, read-only `PublishedMatrix` (D-33''/T-019''). A
 level is *the data* for the commits it covers — it is not a pending accumulator waiting to be
 applied to a privileged base, because there is no privileged base: levels are peers.
+
+- **Valued levels.** Identified relations carry a value (the representative `EdgeId`) per
+  entry, so `Level` is generic over its add-value type. Newest-wins applies to the value too:
+  the newest level mentioning `(r, c)` supplies it. Tombstones are always a plain BOOL
+  pattern. `HyperRelation` uses one BOOL level list *per role*; a hyperedge deletion is one
+  tombstone per role that had a member.
+- **Identified side tables are Rust maps, not matrices.** Multi-edge multiplicity
+  (`by_st`/`by_ts`: `(s,t) → Vec<EdgeId>`, per the D-06 correction) lives in ordinary Rust
+  maps `Arc`-shared by the published relation, rebuilt in Rust when a commit touches that
+  relation. They are not a matrix, not same-dimension with anything, and never synchronized
+  into one. Their rebuild is currently O(edges) per touching commit (~108 ms at 10⁶ edges vs
+  ~8 ms for a structural commit) — a persistent-map problem, the top Stage-2 cost item, and
+  unrelated to GraphBLAS or to the withdrawn design.
 
 ### Write path
 
