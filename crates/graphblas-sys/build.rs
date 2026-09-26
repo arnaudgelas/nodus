@@ -199,11 +199,43 @@ fn link_vendored(manifest_dir: &PathBuf, _out_dir: &PathBuf) -> PathBuf {
             .unwrap_or_else(|| "none".to_string())
     );
 
+    // D-04 keeps the JIT **off** in every shipped build (no runtime compiler,
+    // no cache directory, no `$HOME/.SuiteSparse` writes). `GRAPHBLAS_JIT=on`
+    // exists only so T-018 can build a JIT-enabled library side by side and
+    // measure the gap; it is not a supported configuration.
+    println!("cargo:rerun-if-env-changed=GRAPHBLAS_JIT");
+    let jit = matches!(
+        env::var("GRAPHBLAS_JIT")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "on" | "1" | "true" | "yes"
+    );
+    if jit {
+        println!(
+            "cargo:warning=graphblas-sys: GRAPHBLAS_JIT=on -- building the vendored GraphBLAS \
+             with the runtime JIT ENABLED. This is a T-018 measurement build, not a shipping \
+             configuration (D-04 ships JIT OFF)."
+        );
+    }
+
     let mut cfg = cmake::Config::new(&src_dir);
-    cfg.define("GRAPHBLAS_USE_JIT", "OFF")
+    cfg.define("GRAPHBLAS_USE_JIT", if jit { "ON" } else { "OFF" })
         .define("GRAPHBLAS_COMPACT", "OFF")
         .define("BUILD_SHARED_LIBS", "ON")
         .define("GRAPHBLAS_DEMOS", "OFF")
+        // nodus never wants the CUDA or Fortran halves of the SuiteSparse
+        // policy layer, and they are not merely unused: `SuiteSparsePolicy`
+        // defaults `SUITESPARSE_USE_CUDA` to ON and, under
+        // `SUITESPARSE_USE_STRICT=ON` (which the `GRAPHBLAS_OPENMP=on` arm
+        // below sets so a missing OpenMP is fatal), a *missing* CUDA toolkit
+        // becomes a `FATAL_ERROR` too -- "CUDA required for SuiteSparse but not
+        // found". That made `GRAPHBLAS_OPENMP=on` unbuildable on every machine
+        // without CUDA, i.e. every macOS machine. Turning both off explicitly
+        // keeps `strict` meaning only "OpenMP must be real".
+        .define("SUITESPARSE_USE_CUDA", "OFF")
+        .define("SUITESPARSE_USE_FORTRAN", "OFF")
         .profile("Release")
         .very_verbose(false)
         .build_target("GraphBLAS");

@@ -34,6 +34,56 @@ create_exception!(nodus, StaleIdError, NodusError, "An id whose entity has been 
 create_exception!(nodus, WriterBusyError, NodusError, "Another write transaction is open.");
 create_exception!(nodus, CardinalityGuardError, NodusError, "Matrix co-membership refused (estimate over budget).");
 create_exception!(nodus, HifError, NodusError, "A HIF document failed staged validation.");
+create_exception!(
+    nodus,
+    ForkUnsafeError,
+    NodusError,
+    "The engine was used in a process that inherited it across fork()."
+);
+
+// ---------------------------------------------------------------------------
+// S-01: fork() safety.
+//
+// SuiteSparse:GraphBLAS 10.5.1 does not support being *used* after `fork()`.
+// Its own `GxB_atfork_child` (vendor/GraphBLAS/Source/atfork/) replaces every
+// arena's malloc with a function that returns NULL and wipes the OpenMP locks,
+// precisely so that a child which touches GraphBLAS gets `GrB_OUT_OF_MEMORY`
+// rather than deadlocking on a lock held by a thread that does not exist in the
+// child. `GxB_atfork_prepare`/`GxB_atfork_parent` are both no-ops in 10.5.1.
+//
+// A `fork()` from a process with OpenMP worker threads running (the default
+// wheel build, D-03) is undefined behaviour in any case: only async-signal-safe
+// calls are legal between `fork()` and `exec()`, and `malloc` is not one.
+//
+// nodus therefore **refuses** to be used in a forked child rather than crashing
+// in it. The mechanism is the pid recorded when the extension module was
+// imported: any engine entry point called from a different pid raises
+// `ForkUnsafeError` with the actionable fix (use the `spawn` start method).
+// ---------------------------------------------------------------------------
+
+/// The pid that imported this extension module.
+static IMPORT_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Refuse to enter the engine from a process that inherited it across `fork()`.
+#[inline]
+fn fork_guard() -> PyResult<()> {
+    let owner = IMPORT_PID.load(std::sync::atomic::Ordering::Relaxed);
+    let current = std::process::id();
+    if owner != 0 && owner != current {
+        return Err(ForkUnsafeError::new_err(format!(
+            "nodus was imported in process {owner} and is being used in process {current}, \
+             which inherited it across fork(). The embedded SuiteSparse:GraphBLAS library is \
+             not fork-safe: its own at-fork child handler disables allocation, so engine calls \
+             in a forked child fail or hang. Fix: use the 'spawn' start method \
+             (multiprocessing.set_start_method('spawn', force=True), or \
+             multiprocessing.get_context('spawn'), or \
+             concurrent.futures.ProcessPoolExecutor(mp_context=...)), and open the database in \
+             each worker rather than inheriting it. On macOS 'spawn' is already the default; \
+             on Linux it is not."
+        )));
+    }
+    Ok(())
+}
 
 fn to_py_err(e: Error) -> PyErr {
     let msg = e.to_string();
@@ -182,29 +232,34 @@ struct PyDatabase {
 #[pymethods]
 impl PyDatabase {
     #[new]
-    fn new() -> Self {
-        PyDatabase { inner: nodus::Database::open_in_memory() }
+    fn new() -> PyResult<Self> {
+        fork_guard()?;
+        Ok(PyDatabase { inner: nodus::Database::open_in_memory() })
     }
 
     /// Load the current checkpoint under `path` (an empty database if there is none).
     #[staticmethod]
     fn load(path: &str) -> PyResult<Self> {
+        fork_guard()?;
         Ok(PyDatabase { inner: nodus::Database::load(path).py()? })
     }
 
     /// Write the current snapshot as a new checkpoint under `path`; returns its sequence number.
     fn save(&self, path: &str) -> PyResult<u64> {
+        fork_guard()?;
         self.inner.save(path).py()
     }
 
     /// The current snapshot (immutable, O(1)).
-    fn snapshot(&self) -> PySnapshot {
-        PySnapshot { inner: self.inner.snapshot() }
+    fn snapshot(&self) -> PyResult<PySnapshot> {
+        fork_guard()?;
+        Ok(PySnapshot { inner: self.inner.snapshot() })
     }
 
     /// Begin a write transaction; raises `WriterBusyError` if one is already open. Use as a
     /// context manager: `with db.write() as txn: ...`.
     fn write(&self) -> PyResult<PyWriteTxn> {
+        fork_guard()?;
         Ok(PyWriteTxn { inner: Some(self.inner.try_write().py()?) })
     }
 
@@ -223,6 +278,7 @@ impl PyDatabase {
     /// `set_policy("size_tiered", fanout=4, min_levels=2)`.
     #[pyo3(signature = (name, fanout=None, min_levels=None))]
     fn set_policy(&self, name: &str, fanout: Option<u64>, min_levels: Option<usize>) -> PyResult<()> {
+        fork_guard()?;
         let policy = match name {
             "every_commit" => CompactionPolicy::EveryCommit,
             "size_tiered" => {
@@ -251,10 +307,12 @@ struct PyWriteTxn {
 
 impl PyWriteTxn {
     fn t(&mut self) -> PyResult<&mut nodus::WriteTxn> {
+        fork_guard()?;
         self.inner.as_mut().ok_or_else(|| PyRuntimeError::new_err("transaction already committed or aborted"))
     }
 
     fn t_ref(&self) -> PyResult<&nodus::WriteTxn> {
+        fork_guard()?;
         self.inner.as_ref().ok_or_else(|| PyRuntimeError::new_err("transaction already committed or aborted"))
     }
 }
@@ -461,58 +519,71 @@ impl PySnapshot {
     }
 
     fn labels_of(&self, v: u64) -> PyResult<Vec<String>> {
+        fork_guard()?;
         self.inner.labels_of(vid(v)).py()
     }
 
     fn get_property<'py>(&self, py: Python<'py>, v: u64, column: &str) -> PyResult<Bound<'py, PyAny>> {
+        fork_guard()?;
         value_to_py(py, self.inner.get_property(vid(v), column).py()?)
     }
 
     fn neighbours_out(&self, relation: &str, v: u64) -> PyResult<Vec<u64>> {
+        fork_guard()?;
         Ok(raws(&self.inner.neighbours_out(relation, vid(v)).py()?))
     }
 
     fn neighbours_in(&self, relation: &str, v: u64) -> PyResult<Vec<u64>> {
+        fork_guard()?;
         Ok(raws(&self.inner.neighbours_in(relation, vid(v)).py()?))
     }
 
     fn degree_out(&self, relation: &str, v: u64) -> PyResult<u64> {
+        fork_guard()?;
         self.inner.degree_out(relation, vid(v)).py()
     }
 
     fn degree_in(&self, relation: &str, v: u64) -> PyResult<u64> {
+        fork_guard()?;
         self.inner.degree_in(relation, vid(v)).py()
     }
 
     fn has_edge(&self, relation: &str, s: u64, t: u64) -> PyResult<bool> {
+        fork_guard()?;
         self.inner.has_edge(relation, vid(s), vid(t)).py()
     }
 
     fn edges_between(&self, relation: &str, s: u64, t: u64) -> PyResult<Vec<u64>> {
+        fork_guard()?;
         Ok(self.inner.edges_between(relation, vid(s), vid(t)).py()?.iter().map(|e| e.to_raw()).collect())
     }
 
     fn incident(&self, hyper: &str, v: u64, role: &str) -> PyResult<Vec<u64>> {
+        fork_guard()?;
         Ok(self.inner.incident(hyper, vid(v), role).py()?.iter().map(|e| e.to_raw()).collect())
     }
 
     fn members(&self, hyper: &str, e: u64, role: &str) -> PyResult<Vec<u64>> {
+        fork_guard()?;
         Ok(raws(&self.inner.members(hyper, eid(e), role).py()?))
     }
 
     fn is_member(&self, hyper: &str, e: u64, role: &str, v: u64) -> PyResult<bool> {
+        fork_guard()?;
         self.inner.is_member(hyper, eid(e), role, vid(v)).py()
     }
 
     /// `reach(["knows"], [a], min_hops=1, max_hops=2, direction="out")`.
     #[pyo3(signature = (relations, sources, min_hops=1, max_hops=None, direction="out"))]
     fn reach(&self, relations: Vec<String>, sources: Vec<u64>, min_hops: usize, max_hops: Option<usize>, direction: &str) -> PyResult<Vec<u64>> {
+        fork_guard()?;
         let refs: Vec<&str> = relations.iter().map(String::as_str).collect();
         Ok(raws(&self.inner.reach(&refs, vids(&sources), min_hops, parse_max_hops(max_hops), parse_direction(direction)?).py()?))
     }
 
     /// `gather([a, b], ["name", "age"])` -> `[{"vertex": a, "name": ..., "age": ...}, ...]`.
     fn gather<'py>(&self, py: Python<'py>, ids: Vec<u64>, columns: Vec<String>) -> PyResult<Bound<'py, PyList>> {
+        fork_guard()?;
         let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
         rows_to_py(py, &self.inner.gather(vids(&ids), &refs).py()?)
     }
@@ -547,11 +618,13 @@ impl PySnapshot {
 
     /// CSR view of a binary relation's adjacency matrix.
     fn csr(&self, relation: &str) -> PyResult<PyCsrMatrix> {
+        fork_guard()?;
         Ok(PyCsrMatrix { inner: self.inner.csr(relation).py()? })
     }
 
     /// CSR view of the incidence matrix of `role` in hyper-relation `hyper`.
     fn incidence_csr(&self, hyper: &str, role: &str) -> PyResult<PyCsrMatrix> {
+        fork_guard()?;
         Ok(PyCsrMatrix { inner: self.inner.incidence_csr(hyper, role).py()? })
     }
 
@@ -587,6 +660,7 @@ impl PyQuery {
     }
 
     fn run(&self) -> PyResult<nodus::QueryResult> {
+        fork_guard()?;
         self.snapshot.execute(&self.spec).py()
     }
 }
@@ -707,6 +781,7 @@ struct PyHyperEdgeQuery {
 
 impl PyHyperEdgeQuery {
     fn run(&self) -> PyResult<nodus::HyperEdgeQuery<'_>> {
+        fork_guard()?;
         let mut it = self.ops.iter();
         let Some(RoleStep::From(role, v)) = it.next() else {
             return Err(PyRuntimeError::new_err("empty hyperedge query"));
@@ -860,6 +935,7 @@ impl PyCsrMatrix {
 #[pyfunction]
 #[pyo3(signature = (db, path, hyper_relation="hif"))]
 fn import_hif<'py>(py: Python<'py>, db: &PyDatabase, path: &str, hyper_relation: &str) -> PyResult<Bound<'py, PyDict>> {
+    fork_guard()?;
     let report = nodus::import_hif(&db.inner, path, hyper_relation).py()?;
     let d = PyDict::new(py);
     d.set_item("hyper_relation", &report.hyper_relation)?;
@@ -878,6 +954,9 @@ fn import_hif<'py>(py: Python<'py>, db: &PyDatabase, path: &str, hyper_relation:
 #[pymodule(name = "nodus")]
 fn nodus_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
+    // S-01: remember which process imported the engine, so `fork_guard` can refuse
+    // every engine entry point reached from a `fork()`ed child.
+    IMPORT_PID.store(std::process::id(), std::sync::atomic::Ordering::Relaxed);
     m.add_class::<PyDatabase>()?;
     m.add_class::<PyWriteTxn>()?;
     m.add_class::<PySnapshot>()?;
@@ -895,6 +974,7 @@ fn nodus_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("WriterBusyError", py.get_type::<WriterBusyError>())?;
     m.add("CardinalityGuardError", py.get_type::<CardinalityGuardError>())?;
     m.add("HifError", py.get_type::<HifError>())?;
+    m.add("ForkUnsafeError", py.get_type::<ForkUnsafeError>())?;
     m.add("LABEL_COLUMN_PREFIX", nodus::LABEL_COLUMN_PREFIX)?;
     m.add("HIF_ID_COLUMN", nodus::hif::HIF_ID_COLUMN)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
