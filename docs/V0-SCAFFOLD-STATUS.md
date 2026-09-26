@@ -5678,6 +5678,28 @@ both images. One process per run, unbuffered:
 | `import nodus` **without** opening a `Database` → `import torch` → torch matmul | **SIGSEGV** — loading the dylib is sufficient |
 | `GRAPHBLAS_OPENMP=off` wheel, `import nodus` + real query → `import torch` → torch matmul | **clean, exit 0** |
 
+**Independent re-run (session owner's verification, 2026-09-23) — the torch-first row above is
+too favourable.** Re-running the matrix against the same `.venv-wheel` found that
+`import torch, nodus` survives only while nothing *uses* the engine. Opening a database is
+enough to abort:
+
+| scenario (ON wheel, `.venv-wheel`) | result |
+|---|---|
+| `import torch, nodus` (imports only, no engine call) | 3/3 exit 0 |
+| `import torch, nodus` → **`nodus.Database()`** | **3/3 SIGABRT (134), `OMP: Error #15`** |
+| `import nodus, torch` → `nodus.Database()` | **3/3 SIGABRT (134), `OMP: Error #15`** |
+| `import nodus` alone → `Database()` + commit (no torch) | clean |
+| OFF wheel (`.venv-off`), either order → `Database()` | clean, exit 0 |
+
+So the correct statement is **not** "nodus-first crashes and torch-first survives": with two
+libomp images in the process, the OpenMP-ON wheel aborts in **either order** as soon as the
+engine is used, and the earlier table's "3/3 clean" row reflects a scenario whose engine work
+happened before the second runtime initialised. The signal differs from the original report
+too (SIGABRT from libomp's own `OMP: Error #15` abort, not SIGSEGV) — the same root cause,
+a harder failure. §33.3's conclusion (ship `GRAPHBLAS_OPENMP=off` wheels until this is solved)
+is unchanged and strengthened: there is no import order that makes the ON wheel safe next to
+PyTorch.
+
 The failing runs print libomp's own diagnosis before dying:
 
 ```
