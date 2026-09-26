@@ -1,4 +1,5 @@
 .venv/
+.venv-*/
 __pycache__/
 *.pyc
 .claude-flow/
@@ -11,6 +12,11 @@ harness/t015p/*.o
 # Rust workspace (T-001)
 /target
 **/target
+# T-017: side-by-side measurement target dirs and built wheels
+target-*/
+wheels/
+wheels-*/
+crates/nodus-py/wheels/
 Cargo.lock.bak
 *.log
 .DS_Store

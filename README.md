@@ -39,10 +39,7 @@ Python first.
 ## Python quick start (v0 engine branch, `v0-engine`)
 
 The `nodus` Python module is built from `crates/nodus-py` with maturin. There is no
-published wheel. `maturin build --release --auditwheel=repair` produces a macOS arm64 wheel
-with `libgraphblas` bundled; plain `maturin build` produces one that links the vendored
-`libgraphblas` by build-tree rpath and only imports on the machine that built it (see
-`docs/design/07-build-packaging.md` §5).
+published wheel. For a development install:
 
 ```sh
 git submodule update --init --depth 1 vendor/GraphBLAS
@@ -50,6 +47,33 @@ python3.12 -m venv .venv && . .venv/bin/activate
 pip install maturin numpy scipy pytest
 cd crates/nodus-py && maturin develop && pytest tests
 ```
+
+To build a **distributable** wheel use `scripts/build-wheel.sh`, not `maturin build`
+directly: plain `maturin build --release` links the vendored `libgraphblas` by build-tree
+rpath, so the wheel imports only on the machine that built it. The script runs maturin's
+repair step and then verifies self-containment, failing if the wheel still references
+anything outside itself.
+
+```sh
+scripts/build-wheel.sh -o wheels                        # GRAPHBLAS_OPENMP=on; needs `brew install libomp`
+GRAPHBLAS_OPENMP=off scripts/build-wheel.sh -o wheels   # serial GraphBLAS, no libomp bundled
+```
+
+Two things to know before using a wheel in anger
+(`docs/design/07-build-packaging.md` §3):
+
+- **OpenMP collision.** A `GRAPHBLAS_OPENMP=on` wheel bundles its own `libomp`. So does
+  PyTorch. On macOS, importing `nodus` *before* `torch` puts two LLVM OpenMP runtimes in
+  one process and crashes deterministically. Until that is resolved, build with
+  `GRAPHBLAS_OPENMP=off` if the process will also load PyTorch (or any other libomp
+  consumer). Linux has not been tested.
+- **No `fork`.** The engine refuses to be used in a process that inherited it across
+  `fork()`, raising `nodus.ForkUnsafeError`. Use the `spawn` start method
+  (`multiprocessing.get_context("spawn")`) and open the database in each worker. Importing
+  `nodus` and *then* forking is fine as long as no `Database` was opened first, so
+  `preload_app`-style servers still work.
+
+Linux wheels are not built yet; only macOS arm64 has been produced and tested.
 
 ```python
 import nodus
