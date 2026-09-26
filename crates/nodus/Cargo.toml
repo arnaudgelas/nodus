@@ -1,9 +1,25 @@
 [package]
 name = "nodus"
+description = "Public facade over the nodus hypergraph engine: no GraphBLAS types in the API."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+# T-090: the facade depends on the three engine crates only. `graphblas` / `graphblas-sys`
+# are deliberately absent -- `tests/no_graphblas_in_api.rs` parses this manifest and the
+# `cargo metadata` graph to enforce that.
+nodus-core = { path = "../nodus-core" }
+nodus-algo = { path = "../nodus-algo" }
+nodus-store = { path = "../nodus-store" }
+# HIF import (`src/hif.rs`): the JSON hypergraph interchange format. MIT OR Apache-2.0,
+# already on the D-01 allow-list.
+serde_json = "1"
+
+[dev-dependencies]
+# `tests/no_graphblas_in_api.rs` parses the manifest it is checking (MIT OR Apache-2.0).
+toml = "0.8"
 
 [lints]
 workspace = true

@@ -32,3 +32,12 @@ pub use snapshot::{Database, Snapshot, SnapshotError, WorkingSnapshot};
 pub use traversal::{
     k_hop, reach, two_hop_via_mxm, Direction, MaxHops, StructuralExpand, TraversalError,
 };
+
+/// The engine execution context, re-exported for the `nodus` facade (T-090).
+///
+/// The facade constructs relations (`StructuralRelation::new(&Context)`, ...) and loads
+/// checkpoints (`nodus_store::CheckpointStore::load(&Context)`) but must not depend on the
+/// `graphblas` crate directly (its compile-time no-leak rule, `crates/nodus/tests/`). This is
+/// the one path by which it obtains a `Context`; the type never appears in a facade public
+/// signature.
+pub use graphblas::Context;

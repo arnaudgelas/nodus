@@ -1,0 +1,223 @@
+//! The facade's single error type.
+//!
+//! Every lower crate has its own error enum (`nodus_core::SnapshotError`/`RelationError`/
+//! `HyperRelationError`/`TraversalError`, `nodus_algo::QueryError`,
+//! `nodus_store::CheckpointError`), and several of them carry a `graphblas::GraphBlasError`
+//! variant by name. The facade flattens all of them into one [`Error`] whose variants are
+//! either *caller-actionable* (a stale id, an unknown name, a name collision, a refused
+//! query, an I/O failure, an unreadable checkpoint, a malformed HIF file) or the opaque
+//! [`Error::Internal`].
+//!
+//! ## Why `Internal(String)` and not a `GraphBlas(..)` variant
+//!
+//! `graphblas::GraphBlasError` is a newtype over the FFI `GrB_Info` enum. Exposing it here
+//! would (a) make a `graphblas-sys` type part of the facade's ABI, which is exactly what
+//! T-090 forbids, and (b) hand the caller a value it cannot act on: at this layer a
+//! `GrB_OUT_OF_MEMORY`/`GrB_PANIC`/`GrB_INVALID_VALUE` is an engine fault, not a usage
+//! error (usage errors -- stale ids, unknown names -- are caught in Rust before the engine is
+//! called and surface as their own variants). The `Display` text of the underlying error is
+//! preserved in the string for diagnostics, so nothing is lost except the ability to `match`
+//! on a GraphBLAS status code, which no facade caller should be doing.
+
+use std::fmt;
+
+use nodus_algo::QueryError;
+use nodus_core::hyper_relation::HyperRelationError;
+use nodus_core::relation::RelationError;
+use nodus_core::snapshot::SnapshotError;
+use nodus_core::traversal::TraversalError;
+use nodus_core::StaleId;
+use nodus_store::CheckpointError;
+
+/// Every error the facade can return. See the module doc comment for the design.
+#[derive(Debug)]
+pub enum Error {
+    /// A `VertexId`/`EdgeId` did not resolve: its slot has been freed (and possibly reused)
+    /// since the id was minted, or it was never allocated by this database.
+    StaleId(StaleId),
+    /// A relation, hyper-relation, or column name that this database does not declare.
+    UnknownName(String),
+    /// A relation/hyper-relation/column name that is already taken (one flat namespace).
+    NameAlreadyExists(String),
+    /// A hyper-relation exists but does not declare the requested role.
+    UnknownRole {
+        /// The hyper-relation type.
+        hyper: String,
+        /// The role that is not declared on it.
+        role: String,
+    },
+    /// The role list handed to `declare_hyper_relation` is invalid (empty, or a duplicate).
+    InvalidRoles(String),
+    /// `.project` named a column that was not gathered onto the row set.
+    UngatheredColumn(String),
+    /// The guarded matrix co-membership form refused to run (D-13''); the estimate is
+    /// returned so the caller can add a mask or switch to the frontier form.
+    CardinalityGuardExceeded {
+        /// Estimated entries the dense-block computation would touch.
+        estimate: u128,
+        /// The budget it was checked against.
+        budget: u64,
+    },
+    /// Another write transaction is open on this database (single writer, D-14).
+    WriterBusy,
+    /// The transaction was already committed or aborted.
+    TransactionFinished,
+    /// An operation was applied to a relation of the wrong kind (e.g. `add_identified_edge`
+    /// on a structural relation).
+    WrongRelationKind {
+        /// The relation name.
+        name: String,
+        /// What the caller expected it to be.
+        expected: &'static str,
+    },
+    /// A filesystem error while saving or loading.
+    Io(std::io::Error),
+    /// The checkpoint directory holds files this build cannot read (bad magic, unsupported
+    /// format version, truncated/inconsistent data). The message is the store's own.
+    Checkpoint(String),
+    /// A HIF document failed validation. `stage` is `"schema"`, `"ids"`, or `"commit"`.
+    Hif {
+        /// Which validation stage rejected the document.
+        stage: &'static str,
+        /// What was wrong.
+        message: String,
+    },
+    /// An engine-level failure underneath the API (a GraphBLAS status other than success).
+    /// Not caller-actionable; see the module doc comment for why this is a string.
+    Internal(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::StaleId(e) => write!(f, "stale id: {e}"),
+            Error::UnknownName(n) => write!(f, "unknown name: {n:?}"),
+            Error::NameAlreadyExists(n) => write!(f, "name already exists: {n:?}"),
+            Error::UnknownRole { hyper, role } => write!(f, "hyper-relation {hyper:?} has no role {role:?}"),
+            Error::InvalidRoles(m) => write!(f, "invalid role list: {m}"),
+            Error::UngatheredColumn(n) => write!(f, "column {n:?} was not gathered before project"),
+            Error::CardinalityGuardExceeded { estimate, budget } => {
+                write!(f, "co-membership matrix form refused: estimate {estimate} exceeds budget {budget}")
+            }
+            Error::WriterBusy => write!(f, "another write transaction is open on this database"),
+            Error::TransactionFinished => write!(f, "write transaction already committed or aborted"),
+            Error::WrongRelationKind { name, expected } => {
+                write!(f, "relation {name:?} is not a {expected} relation")
+            }
+            Error::Io(e) => write!(f, "I/O error: {e}"),
+            Error::Checkpoint(m) => write!(f, "checkpoint error: {m}"),
+            Error::Hif { stage, message } => write!(f, "HIF import rejected at stage {stage:?}: {message}"),
+            Error::Internal(m) => write!(f, "internal engine error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            Error::StaleId(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// Convenience alias for a `Result` with [`Error`] as the error type.
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<StaleId> for Error {
+    fn from(e: StaleId) -> Self {
+        Error::StaleId(e)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
+}
+
+impl From<RelationError> for Error {
+    fn from(e: RelationError) -> Self {
+        match e {
+            RelationError::StaleVertex(s) => Error::StaleId(s),
+            RelationError::GraphBlas(g) => Error::Internal(g.to_string()),
+        }
+    }
+}
+
+impl From<HyperRelationError> for Error {
+    fn from(e: HyperRelationError) -> Self {
+        match e {
+            HyperRelationError::StaleVertex(s) | HyperRelationError::StaleEdge(s) => Error::StaleId(s),
+            // The core error does not know which hyper-relation it came from; callers that do
+            // use `Error::role_of` to fill `hyper` in before this conversion runs.
+            HyperRelationError::UnknownRole(role) => Error::UnknownRole { hyper: String::new(), role },
+            HyperRelationError::DuplicateRole(r) => Error::InvalidRoles(format!("duplicate role {r:?}")),
+            HyperRelationError::NoRoles => Error::InvalidRoles("a hyper-relation needs at least one role".into()),
+            HyperRelationError::GraphBlas(g) => Error::Internal(g.to_string()),
+        }
+    }
+}
+
+impl From<TraversalError> for Error {
+    fn from(e: TraversalError) -> Self {
+        match e {
+            TraversalError::Relation(r) => r.into(),
+            TraversalError::GraphBlas(g) => Error::Internal(g.to_string()),
+        }
+    }
+}
+
+impl From<SnapshotError> for Error {
+    fn from(e: SnapshotError) -> Self {
+        match e {
+            SnapshotError::Relation(r) => r.into(),
+            SnapshotError::HyperRelation(h) => h.into(),
+            SnapshotError::NameAlreadyExists(n) => Error::NameAlreadyExists(n),
+            SnapshotError::UnknownName(n) => Error::UnknownName(n),
+        }
+    }
+}
+
+impl From<QueryError> for Error {
+    fn from(e: QueryError) -> Self {
+        match e {
+            QueryError::UnknownRelation(n) | QueryError::UnknownHyperRelation(n) | QueryError::UnknownColumn(n) => {
+                Error::UnknownName(n)
+            }
+            QueryError::UnknownRole { hyper, role } => Error::UnknownRole { hyper, role },
+            QueryError::UngatheredColumn(n) => Error::UngatheredColumn(n),
+            QueryError::StaleId(s) => Error::StaleId(s),
+            QueryError::Relation(r) => r.into(),
+            QueryError::HyperRelation(h) => h.into(),
+            QueryError::Traversal(t) => t.into(),
+            QueryError::GraphBlas(g) => Error::Internal(g.to_string()),
+            QueryError::CardinalityGuardExceeded { estimate, budget } => {
+                Error::CardinalityGuardExceeded { estimate, budget }
+            }
+        }
+    }
+}
+
+impl From<CheckpointError> for Error {
+    fn from(e: CheckpointError) -> Self {
+        match e {
+            CheckpointError::Io(io) => Error::Io(io),
+            CheckpointError::Relation(r) => r.into(),
+            CheckpointError::HyperRelation(h) => h.into(),
+            CheckpointError::Snapshot(s) => s.into(),
+            other => Error::Checkpoint(other.to_string()),
+        }
+    }
+}
+
+impl Error {
+    /// Attach the hyper-relation name to a core `UnknownRole` that lost it in conversion.
+    pub(crate) fn with_hyper(self, hyper: &str) -> Self {
+        match self {
+            Error::UnknownRole { role, .. } => Error::UnknownRole { hyper: hyper.to_string(), role },
+            other => other,
+        }
+    }
+}

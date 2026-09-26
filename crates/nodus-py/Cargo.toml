@@ -1,9 +1,25 @@
 [package]
 name = "nodus-py"
+description = "PyO3 bindings for the nodus hypergraph engine (Python module `nodus`)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lib]
+name = "nodus"
+# `cdylib` is the Python extension module; `rlib` keeps `cargo test --workspace` and
+# `cargo clippy --all-targets` able to compile the crate as an ordinary library too.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# T-094: the binding depends on the facade only -- no `graphblas`, no `nodus-core`.
+nodus = { path = "../nodus" }
+# PyO3 (MIT OR Apache-2.0). `abi3-py39`: one wheel per platform for CPython >= 3.9; the
+# venv used for verification is 3.12.
+pyo3 = { version = "0.25", features = ["abi3-py39", "extension-module"] }
+# rust-numpy (BSD-2-Clause): NumPy C-API bindings for the zero-copy CSR export.
+numpy = "0.25"
 
 [lints]
 workspace = true
