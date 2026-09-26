@@ -23,6 +23,13 @@
 //! - [`join`] (D-28): [`join::hash_join`], a real hash join between two
 //!   [`query::Query<query::RowSet>`] results on a shared key column -- inner join only, see
 //!   the module doc comment for exactly what's skipped.
+//! - [`live_view`] (T-072): [`live_view::LiveView`], an owned, dense-re-indexed BOOL copy of
+//!   one relation's live structure that holds **no** `Arc<Snapshot>`/level after it is built
+//!   (06 §5: analytics never pin an epoch).
+//! - [`analytics`] (T-070): native GraphBLAS BFS, connected components, PageRank, triangle
+//!   count and degree statistics on a view; weighted SSSP deferred (no weight matrices).
+//! - [`hyper_analytics`] (T-071): hyperdegree, s-connected components (guarded `H·Hᵀ` /
+//!   `Hᵀ·H`) and a 2-section clustering coefficient on a hyper view.
 //!
 //! **Scope, explicitly (D-27)**: no aggregation beyond `.count()`, no path enumeration, no
 //! text language -- same D-27 boundary as `docs/design/04-query-and-operators.md` §1.
@@ -40,15 +47,24 @@
 //! equi-join over two already-computed row sets -- it holds no state across calls and has nothing
 //! resembling a threshold or a delta.
 
+pub mod analytics;
 pub mod comembership;
 pub mod error;
+pub mod hyper_analytics;
 pub mod hyperedge;
 pub mod ir;
 pub mod join;
+pub mod live_view;
 pub mod plan;
 pub mod query;
 
+pub use analytics::{
+    bfs, connected_components, degree_stats, pagerank, triangle_count, BfsResult, DegreeStats, DegreeSummary,
+    PageRankOptions, PageRankResult,
+};
 pub use error::{QueryError, Result};
+pub use hyper_analytics::{hyper_clustering, hyperdegree, s_components, HyperClustering, HyperDegrees, Side};
+pub use live_view::{LiveView, SlotMap, ViewKind};
 pub use hyperedge::HyperEdgeQuery;
 pub use ir::{ComembershipForm, PlanOp, Predicate, RoleOp};
 pub use join::{hash_join, JoinResult, JoinedRow};

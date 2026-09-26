@@ -58,6 +58,13 @@ pub enum QueryError {
         /// The budget it was checked against.
         budget: u64,
     },
+    /// An analytics kernel ([`crate::analytics`]) was given a slot (e.g. a BFS source) that
+    /// is not in the [`crate::live_view::LiveView`] it runs on -- not live at the snapshot
+    /// the view was induced from.
+    SlotNotInView(u64),
+    /// A vertex-graph kernel ([`crate::analytics`]) was run on a non-square (hyper-relation
+    /// incidence) view; use [`crate::hyper_analytics`] for those.
+    ViewNotSquare,
 }
 
 impl fmt::Display for QueryError {
@@ -76,6 +83,8 @@ impl fmt::Display for QueryError {
             QueryError::CardinalityGuardExceeded { estimate, budget } => {
                 write!(f, "co-membership matrix form refused: estimate {estimate} exceeds budget {budget}")
             }
+            QueryError::SlotNotInView(slot) => write!(f, "slot {slot} is not in the live view"),
+            QueryError::ViewNotSquare => write!(f, "kernel needs a square (vertex x vertex) view"),
         }
     }
 }

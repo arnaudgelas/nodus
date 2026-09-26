@@ -743,6 +743,20 @@ impl GraphBlasType for EdgeIdRaw {
         vals.truncate(n as usize);
         (info, idx, vals.into_iter().map(EdgeIdRaw).collect())
     }
+
+    unsafe fn scalar_set_element(scalar: ffi::GrB_Scalar, value: Self) -> ffi::GrB_Info {
+        // SAFETY: forwarded to the caller's contract on `scalar`. (Added when T-070 gave the
+        // trait scalar accessors; no `Scalar<EdgeIdRaw>` is created anywhere.)
+        unsafe { ffi::GrB_Scalar_setElement_UINT64(scalar, value.0) }
+    }
+
+    unsafe fn scalar_extract_element(scalar: ffi::GrB_Scalar) -> (ffi::GrB_Info, Self) {
+        let mut out: u64 = 0;
+        // SAFETY: forwarded to the caller's contract on `scalar`; `out` is a valid
+        // out-pointer.
+        let info = unsafe { ffi::GrB_Scalar_extractElement_UINT64(&mut out, scalar) };
+        (info, EdgeIdRaw(out))
+    }
 }
 
 /// An identified relation's **side tables**: every parallel edge between every pair, in both
