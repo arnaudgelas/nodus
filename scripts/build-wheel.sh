@@ -39,8 +39,10 @@ export GRAPHBLAS_OPENMP="${GRAPHBLAS_OPENMP:-on}"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 PYTHON="${PYTHON:-python3}"
 
-echo "==> building wheel (GRAPHBLAS_OPENMP=${GRAPHBLAS_OPENMP}) into ${OUTDIR}"
 mkdir -p "${OUTDIR}"
+# maturin runs from crates/nodus-py, so -o must be absolute.
+OUTDIR="$(cd "${OUTDIR}" && pwd)"
+echo "==> building wheel (GRAPHBLAS_OPENMP=${GRAPHBLAS_OPENMP}) into ${OUTDIR}"
 rm -f "${OUTDIR}"/nodus-*.whl
 
 # `--auditwheel=repair` is maturin's own name for the repair step on every
@@ -49,7 +51,10 @@ rm -f "${OUTDIR}"/nodus-*.whl
 ( cd "${REPO_ROOT}/crates/nodus-py" \
   && maturin build --release --auditwheel=repair --interpreter "${PYTHON}" -o "${OUTDIR}" )
 
-WHEEL="$(ls -1 "${OUTDIR}"/nodus-*.whl | head -1)"
+WHEEL="$(ls -1 "${OUTDIR}"/nodus-*.whl 2>/dev/null | head -1 || true)"
+if [ -z "${WHEEL}" ]; then
+  echo "no wheel produced in ${OUTDIR}" >&2; exit 1
+fi
 echo "==> built ${WHEEL}"
 
 # ---------------------------------------------------------------------------

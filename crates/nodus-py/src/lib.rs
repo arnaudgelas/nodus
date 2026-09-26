@@ -55,23 +55,51 @@ create_exception!(
 // wheel build, D-03) is undefined behaviour in any case: only async-signal-safe
 // calls are legal between `fork()` and `exec()`, and `malloc` is not one.
 //
-// nodus therefore **refuses** to be used in a forked child rather than crashing
-// in it. The mechanism is the pid recorded when the extension module was
-// imported: any engine entry point called from a different pid raises
-// `ForkUnsafeError` with the actionable fix (use the `spawn` start method).
+// nodus therefore **refuses** to be used in a forked child rather than risking
+// it. The mechanism is `ENGINE_PID`: the pid in which a `Database` was first
+// constructed. Any engine entry point called from a different pid raises
+// `ForkUnsafeError` with the actionable fix (the `spawn` start method).
+//
+// Two deliberate narrowings, both so the guard refuses only what is actually
+// dubious:
+//
+// - It keys on *opening the engine*, not on importing the module. A parent that
+//   merely `import nodus` and then forks workers (the gunicorn/uvicorn
+//   `preload_app` shape) has initialised no GraphBLAS arena and started no
+//   OpenMP thread, so its children may open databases of their own -- each one
+//   then records its own pid and is unencumbered thereafter.
+// - `NODUS_ALLOW_FORK=1` disables it entirely. This is an escape hatch, not a
+//   supported mode: see docs/design/07 §3 for what was and was not measured.
+//   Honest note: on macOS arm64 (libomp 23.1.2, GraphBLAS 10.5.1) this lane
+//   could *not* provoke a failure -- every fork scenario tried, including
+//   forking with OpenMP worker threads still spinning and then doing heavy
+//   engine work in the child, completed cleanly. The guard rests on the
+//   library's own documented position, not on a crash observed here, and Linux
+//   (`libgomp`, `fork` as the default start method) was not tested at all.
 // ---------------------------------------------------------------------------
 
-/// The pid that imported this extension module.
-static IMPORT_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The pid in which the engine was first entered (a `Database` constructed), or
+/// 0 if it has not been. It is this pid, not the importing pid, that the guard
+/// compares against: a process that only *imported* `nodus` has initialised no
+/// GraphBLAS arena and started no OpenMP thread, so its forked children are
+/// free to open databases of their own -- and a child that legitimately does so
+/// records its own pid here rather than tripping on its parent's.
+static ENGINE_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Record that this process has entered the engine (first writer wins).
+#[inline]
+fn mark_engine_touched() {
+    ENGINE_PID.store(std::process::id(), std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Refuse to enter the engine from a process that inherited it across `fork()`.
 #[inline]
 fn fork_guard() -> PyResult<()> {
-    let owner = IMPORT_PID.load(std::sync::atomic::Ordering::Relaxed);
+    let owner = ENGINE_PID.load(std::sync::atomic::Ordering::Relaxed);
     let current = std::process::id();
-    if owner != 0 && owner != current {
+    if owner != 0 && owner != current && env_allow_fork().is_none() {
         return Err(ForkUnsafeError::new_err(format!(
-            "nodus was imported in process {owner} and is being used in process {current}, \
+            "the nodus engine was opened in process {owner} and is being used in process {current}, \
              which inherited it across fork(). The embedded SuiteSparse:GraphBLAS library is \
              not fork-safe: its own at-fork child handler disables allocation, so engine calls \
              in a forked child fail or hang. Fix: use the 'spawn' start method \
@@ -79,10 +107,18 @@ fn fork_guard() -> PyResult<()> {
              multiprocessing.get_context('spawn'), or \
              concurrent.futures.ProcessPoolExecutor(mp_context=...)), and open the database in \
              each worker rather than inheriting it. On macOS 'spawn' is already the default; \
-             on Linux it is not."
+             on Linux it is not. Set NODUS_ALLOW_FORK=1 to disable this check (unsupported)."
         )));
     }
     Ok(())
+}
+
+/// `Some(())` when `NODUS_ALLOW_FORK` is set to something truthy.
+fn env_allow_fork() -> Option<()> {
+    match std::env::var("NODUS_ALLOW_FORK").ok()?.trim() {
+        "1" | "on" | "true" | "yes" => Some(()),
+        _ => None,
+    }
 }
 
 fn to_py_err(e: Error) -> PyErr {
@@ -234,6 +270,7 @@ impl PyDatabase {
     #[new]
     fn new() -> PyResult<Self> {
         fork_guard()?;
+        mark_engine_touched();
         Ok(PyDatabase { inner: nodus::Database::open_in_memory() })
     }
 
@@ -241,6 +278,7 @@ impl PyDatabase {
     #[staticmethod]
     fn load(path: &str) -> PyResult<Self> {
         fork_guard()?;
+        mark_engine_touched();
         Ok(PyDatabase { inner: nodus::Database::load(path).py()? })
     }
 
@@ -954,9 +992,6 @@ fn import_hif<'py>(py: Python<'py>, db: &PyDatabase, path: &str, hyper_relation:
 #[pymodule(name = "nodus")]
 fn nodus_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
-    // S-01: remember which process imported the engine, so `fork_guard` can refuse
-    // every engine entry point reached from a `fork()`ed child.
-    IMPORT_PID.store(std::process::id(), std::sync::atomic::Ordering::Relaxed);
     m.add_class::<PyDatabase>()?;
     m.add_class::<PyWriteTxn>()?;
     m.add_class::<PySnapshot>()?;

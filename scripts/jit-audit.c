@@ -50,32 +50,32 @@ static uint64_t rng(void) {
 // A random n-by-n matrix with about `deg` entries per row, of type `ty`.
 static GrB_Matrix random_matrix(GrB_Index n, GrB_Index deg, GrB_Type ty) {
   GrB_Index nnz = n * deg;
-  GrB_Index *I = malloc(nnz * sizeof(GrB_Index));
-  GrB_Index *J = malloc(nnz * sizeof(GrB_Index));
+  GrB_Index *Ix = malloc(nnz * sizeof(GrB_Index));
+  GrB_Index *Jx = malloc(nnz * sizeof(GrB_Index));
   GrB_Matrix A = NULL;
   OK(GrB_Matrix_new(&A, ty, n, n));
   for (GrB_Index k = 0; k < nnz; k++) {
-    I[k] = (rng() % n);
-    J[k] = (rng() % n);
+    Ix[k] = (rng() % n);
+    Jx[k] = (rng() % n);
   }
   if (ty == GrB_BOOL) {
     bool *X = malloc(nnz * sizeof(bool));
     for (GrB_Index k = 0; k < nnz; k++) X[k] = true;
-    OK(GrB_Matrix_build_BOOL(A, I, J, X, nnz, GrB_LOR));
+    OK(GrB_Matrix_build_BOOL(A, Ix, Jx, X, nnz, GrB_LOR));
     free(X);
   } else if (ty == GrB_INT64) {
     int64_t *X = malloc(nnz * sizeof(int64_t));
     for (GrB_Index k = 0; k < nnz; k++) X[k] = (int64_t)(rng() % 100) + 1;
-    OK(GrB_Matrix_build_INT64(A, I, J, X, nnz, GrB_PLUS_INT64));
+    OK(GrB_Matrix_build_INT64(A, Ix, Jx, X, nnz, GrB_PLUS_INT64));
     free(X);
   } else {
     double *X = malloc(nnz * sizeof(double));
     for (GrB_Index k = 0; k < nnz; k++) X[k] = (double)(rng() % 1000) / 1000.0;
-    OK(GrB_Matrix_build_FP64(A, I, J, X, nnz, GrB_PLUS_FP64));
+    OK(GrB_Matrix_build_FP64(A, Ix, Jx, X, nnz, GrB_PLUS_FP64));
     free(X);
   }
-  free(I);
-  free(J);
+  free(Ix);
+  free(Jx);
   OK(GrB_Matrix_wait(A, GrB_MATERIALIZE));
   return A;
 }
