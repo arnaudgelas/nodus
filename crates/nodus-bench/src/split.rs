@@ -21,6 +21,11 @@
 //! subtraction of two measured times, not a model — its cost is that the topology half is
 //! counted in both, so the split is reported as (topology, total) and the gather share is
 //! `1 - topology/total`.
+//!
+//! **Both loops are warmed before either is timed.** Without that the loop that runs first
+//! pays every cache miss and the split inverts: an early version measured a 1-hop topology
+//! read at 387 ns and the full call that contains it at 184 ns, purely from ordering. The
+//! warm-up pass below is not a nicety.
 
 use crate::build::{Kind, REL};
 use nodus_core::{level, Column, Snapshot, Value, VertexId};
@@ -78,6 +83,12 @@ pub fn one_hop(snap: &Snapshot, calls: u32) -> Split {
     let levels = rel.levels();
     let ps = probes(verts.gens().len() as u64, calls);
 
+    // Warm both halves before timing either (see the module doc).
+    for &p in &ps {
+        std::hint::black_box(level::levels_row(levels, p));
+        std::hint::black_box(rel.neighbours_out(verts, verts.id_from_index(p)).expect("neighbours_out"));
+    }
+
     let mut topo = Duration::ZERO;
     let mut size = 0usize;
     for &p in &ps {
@@ -116,8 +127,11 @@ pub fn reverse_neighbours(snap: &Snapshot, calls: u32) -> Split {
     let levels = rel.levels();
     let ps = probes(verts.gens().len() as u64, calls);
 
-    // Warm the D-08 cache.
-    let _ = level::levels_col(levels, ps[0], snap.guard()).expect("transpose build");
+    // Warm the D-08 cache and both halves (see the module doc).
+    for &p in &ps {
+        std::hint::black_box(level::levels_col(levels, p, snap.guard()).expect("levels_col"));
+        std::hint::black_box(rel.neighbours_in(verts, verts.id_from_index(p)).expect("neighbours_in"));
+    }
 
     let mut topo = Duration::ZERO;
     let mut size = 0usize;
@@ -158,6 +172,15 @@ pub fn bfs(snap: &Snapshot, calls: u32, hops: usize) -> Split {
     let levels = rel.levels();
     let n = verts.gens().len() as u64;
     let ps = probes(n, calls);
+
+    // Warm both halves (see the module doc).
+    for &p in &ps {
+        std::hint::black_box(level::levels_row(levels, p));
+        std::hint::black_box(
+            nodus_core::k_hop(rel, verts, &[verts.id_from_index(p)], hops, nodus_core::Direction::Forward)
+                .expect("k_hop"),
+        );
+    }
 
     let mut topo = Duration::ZERO;
     let mut size = 0usize;
@@ -216,8 +239,12 @@ pub fn comembership(snap: &Snapshot, kind: Kind, calls: u32) -> Split {
     let levels = rel.role_levels(role).expect("role");
     let ps = probes(verts.gens().len() as u64, calls);
 
-    // Warm the D-08 cache so the column reads are steady-state.
-    let _ = level::levels_col(levels, 0, snap.guard());
+    // Warm the D-08 cache and the rows actually probed, so the timing is steady-state.
+    for &p in &ps {
+        for e in level::levels_row(levels, p) {
+            std::hint::black_box(level::levels_col(levels, e, snap.guard()).expect("levels_col"));
+        }
+    }
 
     let mut topo = Duration::ZERO;
     let mut total = Duration::ZERO;
@@ -253,6 +280,12 @@ pub fn property_gather(snap: &Snapshot, column: &Column, calls: u32) -> Split {
     let verts = snap.vertex_allocator();
     let levels = rel.levels();
     let ps = probes(verts.gens().len() as u64, calls);
+
+    for &p in &ps {
+        for w in level::levels_row(levels, p) {
+            std::hint::black_box(column.get(verts.resolve(verts.id_from_index(w)).expect("live slot")));
+        }
+    }
 
     let mut topo = Duration::ZERO;
     let mut total = Duration::ZERO;

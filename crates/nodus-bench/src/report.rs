@@ -57,7 +57,7 @@ pub fn memory_json(r: &Record) -> String {
             ",\"vertices\":{vertices},\"binary_edges\":{binary_edges},\"stored_entries\":{stored}",
             ",\"gb_level_bytes\":{gbl},\"gb_transpose_bytes\":{gbt}",
             ",\"rust_heap_bytes\":{rust},\"slot_gen_bytes\":{slots}",
-            ",\"column_bytes\":{col},\"column_slots\":{colslots}",
+            ",\"column_bytes\":{col},\"column_slots\":{colslots},\"column_type\":\"{coltype}\"",
             ",\"input_bytes\":{input},\"peak_rss_bytes\":{rss},\"peak_live_bytes\":{plive}",
             ",\"build_allocs\":{allocs},\"build_ms\":{build_ms},\"input_ms\":{input_ms}",
             ",\"total_bytes\":{total},\"bytes_per_vertex\":{bpv},\"bytes_per_edge\":{bpe}",
@@ -81,6 +81,7 @@ pub fn memory_json(r: &Record) -> String {
         slots = r.slot_gen_bytes,
         col = r.column_bytes,
         colslots = r.column_slots,
+        coltype = r.config.column_type.name(),
         input = r.input_bytes,
         rss = r.peak_rss_bytes,
         plive = r.peak_live_bytes,
@@ -191,6 +192,7 @@ mod tests {
             commits: 1,
             transpose: true,
             with_column: false,
+            column_type: crate::memory::ColumnType::I64,
         })
     }
 

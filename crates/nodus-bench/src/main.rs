@@ -14,7 +14,7 @@
 
 use nodus_bench::build::Kind;
 use nodus_bench::gen::{self, Family, SizeDist};
-use nodus_bench::memory::{self, Config, Source};
+use nodus_bench::memory::{self, ColumnType, Config, Source};
 use nodus_bench::report;
 use nodus_bench::{load, split};
 use nodus_core::{Column, CompactionPolicy, Database, Value};
@@ -46,7 +46,8 @@ memory OPTIONS:
     --policy P              every | tiered:FANOUT:MINLEVELS (default every)
     --commits N             topology commits = level count under a non-merging policy (default 1)
     --transpose             force the D-08 per-level transpose cache
-    --column                also write one I64 property per vertex and measure the column
+    --column                also write one property per vertex and measure the column
+    --column-type T         i64 | bool (default i64; bool is what a label costs)
     --path FILE             measure a local dataset instead of a generated graph
     --format F              mm | snap (default: sniffed)
 
@@ -68,6 +69,7 @@ struct Args {
     commits: usize,
     transpose: bool,
     column: bool,
+    column_type: ColumnType,
     path: Option<String>,
     format: Option<load::Format>,
     calls: u32,
@@ -101,6 +103,7 @@ fn parse_args() -> Result<Args, String> {
         commits: 1,
         transpose: false,
         column: false,
+        column_type: ColumnType::I64,
         path: None,
         format: None,
         calls: 200,
@@ -137,6 +140,10 @@ fn parse_args() -> Result<Args, String> {
                 let v = next(&mut it, "--policy")?;
                 a.policy = parse_policy(&v).ok_or(format!("unparsable policy {v}"))?;
             }
+            "--column-type" => {
+                let v = next(&mut it, "--column-type")?;
+                a.column_type = ColumnType::parse(&v).ok_or(format!("unknown column type {v}"))?;
+            }
             "--path" => a.path = Some(next(&mut it, "--path")?),
             "--format" => {
                 let v = next(&mut it, "--format")?;
@@ -172,6 +179,7 @@ impl Args {
             commits: self.commits,
             transpose: self.transpose,
             with_column: self.column,
+            column_type: self.column_type,
         }
     }
 }
@@ -280,6 +288,7 @@ fn cmd_quick(json: bool) {
                 commits: 1,
                 transpose,
                 with_column: true,
+                column_type: ColumnType::I64,
             }));
         }
     }
@@ -295,6 +304,7 @@ fn cmd_quick(json: bool) {
             commits,
             transpose: false,
             with_column: false,
+            column_type: ColumnType::I64,
         }));
     }
     if json {

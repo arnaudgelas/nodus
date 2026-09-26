@@ -73,6 +73,34 @@ impl Source {
     }
 }
 
+/// Which value type the measured property column holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnType {
+    /// 8-byte integers: the general property case.
+    I64,
+    /// Booleans: what a label costs, since v0 stores labels as `Bool` columns.
+    Bool,
+}
+
+impl ColumnType {
+    /// Parse a CLI spelling.
+    pub fn parse(s: &str) -> Option<ColumnType> {
+        match s {
+            "i64" => Some(ColumnType::I64),
+            "bool" => Some(ColumnType::Bool),
+            _ => None,
+        }
+    }
+
+    /// The JSON spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            ColumnType::I64 => "i64",
+            ColumnType::Bool => "bool",
+        }
+    }
+}
+
 /// The configuration of one memory run.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -93,8 +121,13 @@ pub struct Config {
     pub commits: usize,
     /// Force the D-08 per-level transpose cache to be populated.
     pub transpose: bool,
-    /// Also write one `I64` property per vertex and measure the column.
+    /// Also write one property per vertex and measure the column.
     pub with_column: bool,
+    /// Which value type that column holds. `Bool` is how the facade stores **labels**
+    /// (`@label:<name>` columns, `V0-SCAFFOLD-STATUS.md` §31), so it is the measurement that
+    /// answers "what does a label vector cost" — D-09's `GrB_Vector<BOOL>` per label is not
+    /// what v0 actually built.
+    pub column_type: ColumnType,
 }
 
 impl Config {
@@ -268,7 +301,13 @@ pub fn run(config: Config) -> Record {
         db.commit(|s| {
             let mut col = Column::new();
             for i in 0..n_vertices {
-                col.set_at_index(i, Value::I64(i as i64));
+                col.set_at_index(
+                    i,
+                    match config.column_type {
+                        ColumnType::I64 => Value::I64(i as i64),
+                        ColumnType::Bool => Value::Bool(i % 2 == 0),
+                    },
+                );
             }
             s.insert_column("p", col)
         })
@@ -326,6 +365,7 @@ mod tests {
             commits: 1,
             transpose,
             with_column: true,
+            column_type: ColumnType::I64,
         }
     }
 
