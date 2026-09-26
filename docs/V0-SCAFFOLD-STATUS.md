@@ -4454,3 +4454,251 @@ was needed: `v0-engine` was still at `94f167d` when `6463ccc` was committed.
 3. **`neighbours_out/in` order changed** from unspecified (`HashMap`) to ascending slot index.
    No caller or test depended on the old order; if any API doc promises "unspecified", the
    stronger guarantee is free but should not be promised without deciding to.
+
+## 28. D-08 per-level lazy cached transpose: `neighbours_in` / hyper `members` are row reads of the transposed level, not a per-vertex `mxv` — `nodus-core`
+
+****, as §24–§27 and `docs/design/06-concurrency-v1.md` §2 state. Commit
+`1757e5f` (rebased onto §27's `57900a6`; the two tasks ran concurrently — this one touched
+only `level.rs`, the column-read call sites in `relation.rs`/`hyper_relation.rs`, and
+`snapshot.rs` tests; `SideTables`, `WorkingIdentifiedRelation`, and `edges_*` were left to §27,
+and the rebase was conflict-free). This closes §26's second "what remains" bullet:
+**`neighbours_in` was ~0.6 ms per call at *one* level** because the column-direction read
+was a one-hot `mxv` per level per call (T-024's column strategy, `levels_col`), a cost that
+dwarfed the level machinery. Design source: `docs/design/03-topology-storage.md` §5 (D-08 —
+transposes lazy, cached per state, invalidated by writes) and `decision-log.md` D-08 (S-03:
+a cached transpose is 55–135× faster on reverse traversal than descriptor-transposed reads;
+lazy ties eager at steady state and defers the rebuild to the first reverse read).
+
+### What's built
+
+- **`Level<V>` carries `transpose: OnceLock<Arc<Level<V>>>`** (plus a `Mutex<()>` that
+  serialises the *build* and a per-level `AtomicU32` build counter, 0 or 1). The transpose is
+  itself a `Level<V>`: `adds` **and `tombstones` both transposed**, same epoch, `ncols × nrows`
+  — so the column direction gets exactly the same newest-wins treatment as the row direction.
+  `Level::transposed(&self, guard)` builds it on first call and returns `&Arc<Level<V>>` by a
+  lock-free `OnceLock::get` thereafter. **Why levels make D-08 clean:** a level is immutable,
+  so its transpose is built at most once and *never invalidated*; "invalidated by writes"
+  becomes "a new level has an empty cache" — `from_arenas`/`from_published` start with
+  `OnceLock::new()`, a merged level starts empty (asserted in a test), and an old level's
+  transpose drops with the old level.
+- **`levels_col` is now `levels_row` over the transposed levels**: the same one-row Rust
+  merge-join (`merge_row`, the one copy of the newest-wins rule), newest first, tombstones
+  shadowing older adds, read straight off the transposed arenas; after the one-time build
+  per level a column read makes **no GraphBLAS call and takes no lock**. `neighbours_in`
+  (`PublishedStructuralRelation`, and the working form's `col` used by `neighbours_in` /
+  `on_vertex_deleted` / hyper `delete_hyperedge` inside a mutation closure) and hyper
+  `members` all go through it. The pre-D-08 path is kept as **`levels_col_mxv`** — the
+  opt-out fallback and the differential oracle in tests. Identified `neighbours_in` reads
+  the side tables (§27), not a matrix, and is unchanged.
+- **Opt-out:** `level::set_transpose_cache_enabled(false)` (process-wide `AtomicBool`,
+  default on) routes `levels_col` to `levels_col_mxv` and builds nothing. A per-`Database`
+  flag would have had to be threaded through every published/working relation constructor
+  (including `WorkingIdentifiedRelation::publish`, §27's lane), so the global is what
+  "trivial" allowed; noted as a decision item below.
+
+### The read-side reasoning (also in `Level`'s doc comment)
+
+The transpose is **a derived, read-only view of an immutable level, built lazily on the
+first column read. It is not on the commit path.** Nothing in `WorkingLevels::publish`,
+any relation kind's `publish`, `WorkingSnapshot::publish_with_stats`, or `Database::commit`
+reads or builds it (grep below); commits only ever create levels whose cache is empty; there
+is **no eager transpose anywhere**. Guardrail 3 forbids matrix-matrix addition/subtraction
+applied to an existing matrix on the *write* path. What happens here is (i) on the *read*
+path, (ii) a *transpose* — a permutation of one object's entries into a *new* object — not an
+addition or subtraction, (iii) performed as a Rust array pass, not a GraphBLAS operation,
+with the only GraphBLAS call being the O(1) read-only container load every published matrix
+already goes through, and (iv) applied to nothing that exists: the input level is read
+through `&self` and is not modified, resized, or cleared. Guardrails 1, 2, 4, 5 are not
+touched (no pending-changes structure, no count-of-changes trigger — the build trigger is
+"first column read of this level" —, nothing cleared, nothing resized). Memory is the only
+cost (below).
+
+### What the concurrent-first-read test found
+
+**A deadlock, before it shipped** — the `OnceLock` + T-034-guard interaction the task said
+to expect. `levels_col` used to take `guard.read()` for its whole `mxv` loop. The transpose
+build must take `guard.write()` for its container load (a real GraphBLAS call; §20 showed
+those must not overlap any other thread's GraphBLAS call on this OpenMP-less build).
+`std::sync::RwLock` is not upgradable, so a reader entering the column read under `read()`
+and then building deadlocks on its own `write()`; and with two concurrent first readers
+each holding `read()`, one blocks in `write()` waiting for the other's `read()` to drop
+while the other blocks on the build mutex waiting for the first — a cycle. **Confirmed
+empirically**: with the new test in place, re-adding one line (`let _g = guard.read()` at the
+top of `levels_col`, i.e. the old discipline) made
+`concurrent_first_column_reads_build_each_transpose_once_with_correct_results` hang
+indefinitely (killed after 20 s; it takes 0.02 s otherwise). The shipped design therefore
+holds **no guard on the column-read path outside the build itself**: `Level::transposed`
+documents "the caller must not hold `guard`", and readers of an already-built transpose
+take no lock at all. The build mutex (not `OnceLock::get_or_init`'s closure) is what
+serialises concurrent first readers, so a failed build (`Err`) is retried by the next caller
+rather than poisoning the cache. With that in place, 8 column readers + 2 `has_edge` readers
+(holding `guard.read()`) + 1 writer (10 commits taking `guard.write()`, each also reading a
+column inside its closure), all released by one `Barrier` on a shared `Arc<Snapshot>` with
+several tombstone-carrying levels under both `SizeTiered` policies: every result equals the
+reference, and **every level built exactly once** (`43` distinct levels / `43` builds and
+`19` / `19`, by `Arc` identity across the reader snapshot and all 10 pinned writer
+snapshots; per-level build counter ≤ 1). Stable over 10 consecutive serial runs and 5
+parallel `cargo test` runs.
+
+### Measured (release, this machine; `timing_d08_transpose_column_reads_before_after_and_build_cost`)
+
+"Before" = `levels_col_mxv` (the pre-D-08 path, same levels), "after" = `neighbours_in` /
+`members` through the transpose; avg of 200 calls; 5 levels = the big level + four size-1
+levels under `SizeTiered{fanout 1, min_levels 8}`.
+
+| 10⁵ edges / 10⁴ vertices | 1 level | 5 levels |
+|---|---|---|
+| `neighbours_in` before (mxv) | 582 µs | 640 µs |
+| `neighbours_in` after (transpose) | **115 ns** (×5059) | **447 ns** (×1432) |
+| hyper `members` (buyer role, 50 k nnz) before | 346 µs | 397 µs |
+| hyper `members` after | **107 ns** (×3235) | **337 ns** (×1178) |
+| one-time build, big level: `transpose_csr` (Rust) / first `neighbours_in` (sort+memcpy+guarded load) | 433 µs / 420 µs | four size-1 levels at dim 16384: 203 µs total |
+| memory: levels / transposes | 931 081 B / 931 081 B (+100 %) | 1 455 437 B / 1 455 437 B (+100 %) |
+
+| 10⁶ edges / 10⁵ vertices (`NODUS_TIMING_LARGE=1`) | 1 level | 5 levels |
+|---|---|---|
+| `neighbours_in` before (mxv) | 5.71 ms | 6.06 ms |
+| `neighbours_in` after (transpose) | **271 ns** (×21 053) | **1.04 µs** (×5856) |
+| hyper `members` (500 k nnz) before / after | 3.32 ms / **215 ns** | 3.63 ms / **564 ns** |
+| one-time build, big level: `transpose_csr` / first `neighbours_in` | 4.57 ms / 4.20 ms | four size-1 levels at dim 131072: 1.60 ms |
+| memory: levels / transposes | 9 048 585 B / 9 048 585 B (+100 %) | 13 242 957 B / 13 242 957 B (+100 %) |
+
+`timing_size_tiered_commit_latency_and_read_amplification_at_scale` (§26's table) now reads
+`neighbours_in 1 level=68ns 5 levels=1.31µs` (was 584 µs → 654 µs); commit latencies there
+are unchanged (32/20/18/18 µs no-merge adds, 356 µs partial merge, 937 µs full merge) —
+**the commit path did not get slower, because it does not build transposes.** So:
+`neighbours_in` is now the same order as `neighbours_out` (54 ns / 245 ns at 1 / 5 levels),
+the one-time build is ~the cost of one `mxv` call at 10⁵ and less than one at 10⁶ (i.e. it
+pays for itself on the *first* column read), and read amplification in the column
+direction is now linear in the level count like the row direction.
+
+**Memory cost, stated plainly:** a populated transpose **doubles a level's footprint**
+exactly (the table shows +100 %: same `Ai` length, `Ap` of `ncols + 1` vs `nrows + 1` — equal
+for square levels — and the same for tombstones). Under tiering every small level pays a
+`(dim + 1) × 8`-byte `Ap` for its transpose too (as it already does for its adds — §24's
+"O(changes + dim)" note applies twice now). The cache is per level and dies with the level;
+the opt-out above trades it back for the `mxv` latency. Not built: a size cap, an LRU, or a
+policy that only transposes levels above some nnz — a transpose of a tiny level is cheap to
+build and cheap to hold, so nothing here needed it.
+
+### Tests (all in `nodus-core`; suite 100 → 109: +6 `level.rs`, +3 `snapshot.rs`)
+
+`level.rs`: `transpose_csr_transposes_adds_and_tombstones_of_a_rectangular_level` (3×5, hand-
+computed `Ap/Ai`), `transpose_csr_handles_a_hypersparse_published_level` (a real
+`GxB_HYPERSPARSE` arena with `Ah`, 4096-dim, adopted via `from_published`),
+`transpose_csr_carries_per_entry_values_for_a_valued_level` (`EdgeIdRaw`), **(a)**
+`first_column_read_builds_the_transpose_once_and_later_reads_reuse_it` (row reads build
+nothing; `Arc::ptr_eq` across reads; no transpose-of-transpose; `strong_count` exact),
+`levels_col_via_transpose_matches_levels_col_via_mxv_across_60_seeds` (1–5 real published
+levels, ~50 % deletes, every column, both paths vs a `BTreeMap` oracle),
+`transpose_cache_opt_out_builds_nothing_and_still_answers`. `snapshot.rs`: **(c)**
+`column_reads_over_transposed_levels_apply_newest_wins_under_tiering` (three un-merged
+levels: add / tombstone / re-add of the same column; the shadowed add is asserted *present
+in the oldest level's transposed arena* and *absent from `neighbours_in`*; hyper `members`
+likewise; `mxv` path agrees column by column for both kinds; a vertex-delete cascade reads
+through the working form's shared base transposes; a full compaction agrees and its merged
+level starts with an empty cache; the pinned old snapshot keeps its transposes by `Arc`
+identity), **(b)** `concurrent_first_column_reads_build_each_transpose_once_with_correct_
+results` (above), **(d)** `timing_d08_transpose_column_reads_before_after_and_build_cost`
+(above; asserts the transposed read is not slower than `mxv` and that both paths return the
+same counts). **All pre-existing read-path oracles pass unchanged** — the 60-seed suites for
+all three kinds under `EveryCommit` and both `SizeTiered` policies compare `neighbours_in` /
+`members` against the reference after every commit, and they now exercise the transpose
+path on every column read.
+
+### Verification actually run (at `1757e5f`, after the rebase)
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.27s
+
+$ cargo test --workspace -- --test-threads=1
+test result: ok. 39 passed;  0 failed   (graphblas)
+test result: ok. 1 passed;   0 failed   (graphblas matrix_ffi_roundtrip)
+test result: ok. 1 passed;   0 failed   (graphblas-sys bindings_up_to_date)
+test result: ok. 8 passed;   0 failed   (nodus-algo lib)
+test result: ok. 13 passed;  0 failed   (nodus-algo golden_queries)
+test result: ok. 109 passed; 0 failed   (nodus-core -- 100 at 57900a6 + 9 here)
+test result: ok. 41 passed;  0 failed   (nodus-store)
+(nodus, nodus-py: 0 tests, as before)
+
+$ cargo clippy -p nodus-core -p graphblas --all-targets
+   1 warning: `graphblas-sys` (build script) generated 4 warnings
+   1 warning: `graphblas-sys` (lib) generated 1 warning
+   1 warning: `graphblas` (lib test) generated 4 warnings (4 duplicates)
+   1 warning: `graphblas` (lib) generated 4 warnings
+   1 warning: `graphblas` (test "matrix_ffi_roundtrip") generated 1 warning
+   6 warning: unsafe block missing a safety comment
+   4 warning: writing `&PathBuf` instead of `&Path` involves a new object where a slice will do
+```
+Identical to the baseline taken at `94f167d` before any change (same seven lines); **zero
+warnings from `nodus-core`** (two `unused_mut` in the new timing test were fixed before commit).
+
+```
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+```
+No new dependencies (`OnceLock`, `Mutex`, atomics are `std`).
+
+### Guardrail greps (verbatim, over this task's commit)
+
+```
+$ git diff 57900a6..HEAD -- crates | grep '^+' | grep -vE '^\+\s*(///|//!|//)' | grep -nE 'eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|\.clear\('
+exit=1
+```
+**No matches** over the added code lines (comments excluded).
+
+```
+$ git diff 57900a6..HEAD -- crates/nodus-core | grep '^+' | grep -vE '^\+\s*(///|//!|//)' | grep -nE 'resize\(|dup_to_owned|\.dup\(|ffi::|GrB_|GxB_|container::publish|ops::transpose'
+190:+        let published = graphblas::container::publish(&ctx, m).unwrap();
+```
+**One match, in a test fixture** (`transpose_csr_handles_a_hypersparse_published_level`
+builds a hypersparse matrix to adopt). No `ops::transpose` / `GrB_transpose` anywhere: the
+engine code this task adds reaches GraphBLAS only through `Level::from_arenas` (the O(1)
+load), like every level.
+
+**No transpose is built from `Database::commit` / any `publish`:**
+```
+$ head -639 crates/nodus-core/src/snapshot.rs | grep -n 'transpos'        # engine code, before `mod tests`
+exit=1
+$ sed -n '1387,1480p' crates/nodus-core/src/level.rs | grep -nE 'transpos|levels_col'   # WorkingLevels::publish body
+exit=1
+$ grep -nE 'transposed\(|levels_col\(' crates/nodus-core/src/{relation,hyper_relation}.rs crates/nodus-core/src/level.rs | grep -vE ':\s*(///|//!|//)'   # non-test callers
+crates/nodus-core/src/relation.rs:425:            Direction::In => levels_col(&self.levels, v_idx, &self.guard)?,
+crates/nodus-core/src/hyper_relation.rs:648:        let idx = levels_col(levels, e_idx, &self.guard)?;
+crates/nodus-core/src/level.rs:357:    pub fn transposed(&self, guard: &RwLock<()>) -> Result<&Arc<Level<V>>> {
+crates/nodus-core/src/level.rs:976:pub fn levels_col(levels: &[Arc<Level<bool>>], c: u64, guard: &RwLock<()>) -> Result<Vec<u64>> {
+crates/nodus-core/src/level.rs:983:            transposed.push(level.transposed(guard)?);
+crates/nodus-core/src/level.rs:1488:        let mut rows: BTreeSet<u64> = levels_col(&self.base, c, guard)?.into_iter().collect();
+```
+(test-module lines omitted). The three engine callers are `PublishedStructuralRelation::
+neighbours` (`Direction::In`), `PublishedHyperRelation::members`, and `WorkingLevels::col`
+(the working form's column read inside a mutation closure — a read of the *base* levels'
+transposes, shared by `Arc` with the snapshot the closure started from; `publish` itself,
+lines 1387–1480, never calls it).
+
+### Caller-visible changes
+
+Additive only: `Level::{transposed, transpose_csr, transpose_built, transpose_if_built,
+transpose_build_count, arena_bytes, transpose_bytes}`, `level::{transpose_csr,
+levels_col_mxv, set_transpose_cache_enabled, transpose_cache_enabled}`. `levels_col`'s
+signature is unchanged (still takes the guard — for the build). No public API removed; no
+on-disk format change (`nodus-store` untouched, 41 tests unchanged).
+
+### Decision-worthy items flagged (not edited into `docs/PLAN.md` or `docs/design/0X-*.md`)
+
+1. **D-08's "invalidated by writes" is now "per immutable level, never invalidated".** 03 §5
+   might say so in one line; the S-03 numbers (55–135× on reverse traversal) are reproduced
+   and exceeded here because the per-level read is a Rust arena walk, not a GraphBLAS `mxv`
+   against a cached `Aᵀ`.
+2. **The opt-out is process-wide, not per `Database`.** A per-database flag needs the working
+   forms to carry it (touching §27's `WorkingIdentifiedRelation`); if wanted, it is a small
+   follow-up now that both tasks have landed.
+3. **Hypersparse transposes are not produced.** `transpose_csr` emits a sparse `Ap` of
+   `ncols + 1` even for a size-1 level (the same O(dim) `Ap` §24 noted for incoming levels).
+   Under deep tiering at 10⁷ vertices that is 80 MB per small level *and* per transpose; a
+   hypersparse `Ah` output (which `from_csr` does not yet accept) would fix both at once.
+4. **`traversal.rs`'s `expand_in`** still unions per-vertex `neighbours_in` calls (§15); each is
+   now ~100 ns, so the "N single-vertex calls" concern there is largely moot for the `In`
+   direction, but a batched frontier read over the transposed levels is the natural next
+   step if profiling ever shows it.
