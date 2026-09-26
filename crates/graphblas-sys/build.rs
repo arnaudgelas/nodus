@@ -220,6 +220,11 @@ fn generate_bindings(header_dir: &PathBuf, manifest_dir: &PathBuf, out_dir: &Pat
         .allowlist_function("GxB_unload_Vector_into_Container")
         .allowlist_function("GrB_Global_set_Scalar")
         .allowlist_function("GrB_Global_get_Scalar")
+        // D-15'/D-16' (Stage 1 levels): `GrB_Global_get_VOID` is how a caller obtains
+        // the malloc function of GraphBLAS's default arena (`GxB_ARENA_MALLOC + 0`), so a
+        // CSR merged in Rust can be placed in memory GraphBLAS itself would have
+        // allocated and reclaimed through the same path as every unloaded array.
+        .allowlist_function("GrB_Global_get_VOID")
         .allowlist_var("GrB_BOOL")
         .allowlist_var("GrB_INT8")
         .allowlist_var("GrB_INT16")

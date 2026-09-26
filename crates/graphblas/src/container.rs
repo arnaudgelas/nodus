@@ -480,6 +480,174 @@ impl<T: GraphBlasType> CsrArena<T> {
     }
 }
 
+/// The `malloc` function of GraphBLAS's default arena (arena 0), fetched once per
+/// process via `GrB_Global_get_VOID(GrB_GLOBAL, ..., GxB_ARENA_MALLOC + 0)` and cached.
+///
+/// D-15'/D-16' (Stage 1): a level merged in Rust must end up in a [`CsrArena`], and every
+/// array a `CsrArena` holds is freed through GraphBLAS (`RawArray::reclaim` hands the
+/// pointer back via `GxB_Vector_load(GrB_DEFAULT)` + `GrB_Vector_free`). That is only sound
+/// if the memory came from the *same allocator GraphBLAS frees with* -- so rather than
+/// allocating with Rust's global allocator and hoping it coincides with libc `malloc`, the
+/// merged arrays are allocated with the very function GraphBLAS reports as its own. Cached
+/// in a `OnceLock` so the allocate+memcpy phase of building an arena makes **no GraphBLAS
+/// call at all** after the first use in a process (the function pointer itself is plain
+/// libc `malloc` under `GrB_init`, see `lib.rs`).
+fn graphblas_malloc_fn() -> Result<unsafe extern "C" fn(usize) -> *mut c_void> {
+    type MallocFn = unsafe extern "C" fn(usize) -> *mut c_void;
+    static MALLOC: std::sync::OnceLock<std::result::Result<usize, ffi::GrB_Info>> =
+        std::sync::OnceLock::new();
+    let stored = MALLOC.get_or_init(|| {
+        crate::ensure_init();
+        let mut f: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `GrB_GLOBAL` is a process-lifetime built-in handle; `f` is a valid
+        // out-pointer for a `void *` (the documented shape of this getter for the
+        // `GxB_ARENA_*` options: `void **` cast to `void *`).
+        let info = unsafe {
+            ffi::GrB_Global_get_VOID(
+                ffi::GrB_GLOBAL,
+                (&mut f) as *mut *mut c_void as *mut c_void,
+                ffi::GxB_Option_Field::GxB_ARENA_MALLOC as std::os::raw::c_int,
+            )
+        };
+        if info != ffi::GrB_Info::GrB_SUCCESS {
+            return Err(info);
+        }
+        if f.is_null() {
+            return Err(ffi::GrB_Info::GrB_NULL_POINTER);
+        }
+        Ok(f as usize)
+    });
+    match stored {
+        // SAFETY: `addr` was read from GraphBLAS as the address of its arena-0 malloc,
+        // a `void *(*)(size_t)`; transmuting it back to that exact signature is the
+        // documented way to use it.
+        Ok(addr) => Ok(unsafe { std::mem::transmute::<usize, MallocFn>(*addr) }),
+        Err(info) => Err(crate::GraphBlasError(*info)),
+    }
+}
+
+impl<E: Copy> RawArray<E> {
+    /// Copy `data` into a fresh array allocated by GraphBLAS's own arena-0 `malloc`
+    /// ([`graphblas_malloc_fn`]) and tag it as holding `elem_type` elements, so the result
+    /// is indistinguishable -- for `load_readonly`, `reload_owned`, and `reclaim` alike --
+    /// from an array `GxB_Vector_unload` handed us. One `memcpy`, no GraphBLAS call
+    /// (the malloc function pointer is cached). An empty `data` still allocates one
+    /// element's worth so the pointer is never null (`GxB_Vector_load` is handed a real,
+    /// if unused, buffer).
+    fn from_slice_in_graphblas_memory(elem_type: ffi::GrB_Type, data: &[E]) -> Result<Self> {
+        let malloc = graphblas_malloc_fn()?;
+        let n = data.len();
+        let memsize = (n.max(1) * std::mem::size_of::<E>()) as u64;
+        // SAFETY: `malloc` is GraphBLAS's arena-0 allocator (a plain `malloc`-shaped
+        // function); asking it for `memsize` bytes is its contract.
+        let ptr = unsafe { malloc(memsize as usize) };
+        if ptr.is_null() {
+            return Err(crate::GraphBlasError(ffi::GrB_Info::GrB_OUT_OF_MEMORY));
+        }
+        if n > 0 {
+            // SAFETY: `ptr` is valid for `memsize >= n * size_of::<E>()` bytes, freshly
+            // allocated and not aliased; `data` is a valid slice of `n` `E`s; `E: Copy`
+            // so a bytewise copy is a correct copy.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut E, n) };
+        }
+        Ok(RawArray {
+            ptr,
+            n: n as u64,
+            memsize,
+            elem_type,
+            _marker: PhantomData,
+        })
+    }
+}
+
+impl<T: GraphBlasType> CsrArena<T> {
+    /// Build a **sparse, row-major, non-jumbled** CSR arena directly from Rust arrays --
+    /// the D-15'/D-16' (Stage 1) path by which a level merged in Rust becomes a
+    /// [`PublishedMatrix`] via [`PublishedMatrix::from_arena`], with no owned
+    /// `GrB_Matrix` ever existing in between.
+    ///
+    /// Contract (checked, `GrB_INVALID_VALUE` on violation): `ap.len() == nrows + 1`,
+    /// `ap` non-decreasing with `ap[nrows] == ai.len()`, every `ai[k] < ncols`, and the
+    /// column indices within each row **strictly increasing** (this arena is loaded as
+    /// `jumbled = false`, and GraphBLAS trusts that flag -- a caller producing rows by
+    /// merge-join already has them sorted; the debug build re-checks anyway). `ax` is
+    /// either exactly one element (`iso = true`: every stored entry has that value, which
+    /// is how GraphBLAS itself stores a `bool` adjacency matrix) or one element per entry
+    /// (`iso = false`).
+    ///
+    /// Cost: one `memcpy` per array into memory allocated by GraphBLAS's own arena-0
+    /// `malloc` (see [`graphblas_malloc_fn`]) -- O(`ap.len() + ai.len() + ax.len()`) and
+    /// **no GraphBLAS call**, so a caller can do this outside any exclusion it holds for
+    /// the actual container load. Index arrays are stored 64-bit; the container load
+    /// (`GB_load_from_container`) accepts either width per array and records what it was
+    /// given, so this is valid at any dimension.
+    pub fn from_csr(
+        nrows: u64,
+        ncols: u64,
+        ap: &[u64],
+        ai: &[u64],
+        ax: &[T],
+        iso: bool,
+    ) -> Result<Self> {
+        let invalid = || crate::GraphBlasError(ffi::GrB_Info::GrB_INVALID_VALUE);
+        if ap.len() as u64 != nrows + 1 {
+            return Err(invalid());
+        }
+        if ap[0] != 0 || ap[nrows as usize] != ai.len() as u64 {
+            return Err(invalid());
+        }
+        if ap.windows(2).any(|w| w[0] > w[1]) {
+            return Err(invalid());
+        }
+        if iso {
+            if ax.len() != 1 {
+                return Err(invalid());
+            }
+        } else if ax.len() != ai.len() {
+            return Err(invalid());
+        }
+        if ai.iter().any(|&c| c >= ncols) {
+            return Err(invalid());
+        }
+        debug_assert!(
+            ap.windows(2)
+                .all(|w| ai[w[0] as usize..w[1] as usize].windows(2).all(|c| c[0] < c[1])),
+            "CsrArena::from_csr: column indices must be strictly increasing within a row"
+        );
+        // SAFETY (type constants): built-in `GrB_Type` handles, valid after init (which
+        // `graphblas_malloc_fn` -> `ensure_initialized` guarantees before any is read).
+        let (u64_ty, t_ty) = {
+            let _ = graphblas_malloc_fn()?;
+            unsafe { (ffi::GrB_UINT64, T::grb_type()) }
+        };
+        let ap = IndexArray::U64(RawArray::from_slice_in_graphblas_memory(u64_ty, ap)?);
+        let ai = IndexArray::U64(RawArray::from_slice_in_graphblas_memory(u64_ty, ai)?);
+        let ax = RawArray::from_slice_in_graphblas_memory(t_ty, ax)?;
+        Ok(CsrArena {
+            ap,
+            ah: None,
+            ai,
+            ax,
+            nrows,
+            ncols,
+            format: ffi::GxB_SPARSE as i32,
+            iso,
+            jumbled: false,
+        })
+    }
+
+    /// Whether every stored entry shares one value (`Ax` then has length 1). Added for
+    /// D-15'/D-16': a merge over arenas needs to know whether to read `Ax[k]` or `Ax[0]`.
+    pub fn is_iso(&self) -> bool {
+        self.iso
+    }
+
+    /// Number of stored entries (`Ai`'s length).
+    pub fn nvals(&self) -> u64 {
+        self.ai.n()
+    }
+}
+
 impl<T: GraphBlasType> Drop for CsrArena<T> {
     fn drop(&mut self) {
         // An arena is only ever dropped after its `PublishedMatrix`'s
@@ -750,6 +918,81 @@ impl<T: GraphBlasType> PublishedMatrix<T> {
         Ok(unsafe { Matrix::from_raw(handle) })
     }
 
+
+    /// Assemble a **read-only** `GrB_Matrix` over an already-Rust-owned [`CsrArena`] --
+    /// the O(1) "container load" half of D-33''/T-019'' publication, split out of
+    /// [`publish`] so a caller that already holds a finished arena (one produced by
+    /// [`CsrArena::from_csr`] from a CSR merged in Rust, D-15'/D-16' Stage 1) can run
+    /// *only* this step under whatever exclusion it needs. This method performs exactly:
+    /// four `GxB_Vector_load(GxB_IS_READONLY)` calls (borrowing, not copying, the arena's
+    /// arrays), one `GxB_load_Matrix_from_Container`, one `GrB_Matrix_wait`, and the three
+    /// `GrB_Matrix_get_INT32` invariant checks -- none of which reads or writes the array
+    /// *contents*, so its cost does not depend on `nnz`. No arithmetic, no copy, no resize.
+    pub fn from_arena(arena: CsrArena<T>) -> Result<Self> {
+        disable_hyper_hash_globally()?;
+        // Rebuild a fresh read-only matrix from the arena, exactly as `docs/
+        // design/03-topology-storage.md` §1 step 1-2 describes.
+        // SAFETY: `arena`'s arrays are valid for their declared lengths and
+        // remain valid (and unmutated) for as long as the resulting vectors
+        // and matrix are used -- guaranteed by `arena` outliving `matrix` in
+        // `PublishedMatrix`'s field order.
+        let vp = arena.ap.load_readonly()?;
+        let vh = match &arena.ah {
+            Some(ah) => Some(ah.load_readonly()?),
+            None => None,
+        };
+        let vi = arena.ai.load_readonly()?;
+        let vx = arena.ax.load_readonly()?;
+
+        let mut container: ffi::GxB_Container = std::ptr::null_mut();
+        // SAFETY: `container` is a valid out-pointer.
+        let info = unsafe { ffi::GxB_Container_new(&mut container) };
+        check(info)?;
+        // SAFETY: `container` was just created; `vp`/`vh`/`vi`/`vx` are valid.
+        unsafe {
+            (*container).nrows = arena.nrows;
+            (*container).ncols = arena.ncols;
+            (*container).nvals = arena.ai.n();
+            (*container).format = arena.format;
+            (*container).p = vp;
+            (*container).h = vh.unwrap_or(std::ptr::null_mut());
+            (*container).i = vi;
+            (*container).x = vx;
+            (*container).iso = arena.iso;
+            (*container).jumbled = arena.jumbled;
+        }
+
+        let mut matrix: ffi::GrB_Matrix = std::ptr::null_mut();
+        // SAFETY: `matrix` is a valid out-pointer; `T::grb_type()` is valid.
+        let info = unsafe { ffi::GrB_Matrix_new(&mut matrix, T::grb_type(), 0, 0) };
+        check(info)?;
+        // SAFETY: `matrix` is freshly created; `container` is fully populated
+        // with read-only components above.
+        let info =
+            unsafe { ffi::GxB_load_Matrix_from_Container(matrix, container, std::ptr::null_mut()) };
+        check(info)?;
+        // SAFETY: `container` is valid and no longer needed.
+        unsafe {
+            ffi::GxB_Container_free(&mut container);
+        }
+
+        // `GxB_load_Matrix_from_Container` can leave a freshly assembled
+        // hypersparse matrix with pending work (`GxB_WILL_WAIT == true`) --
+        // found empirically while building this: the read-only guarantee
+        // itself is already established (T015-P confirmed `wait` on a
+        // read-only object is a harmless no-op), but the "no pending work"
+        // half of §8's invariant needs this explicit `wait` first, since load
+        // doesn't materialize on its own. See `docs/V0-SCAFFOLD-STATUS.md` §7.
+        // SAFETY: `matrix` is a valid, freshly loaded `GrB_Matrix`.
+        let info =
+            unsafe { ffi::GrB_Matrix_wait(matrix, ffi::GrB_WaitMode::GrB_MATERIALIZE as i32) };
+        check(info)?;
+
+        let published = PublishedMatrix { matrix, arena };
+        published.assert_invariants()?;
+        Ok(published)
+    }
+
     /// Reverse D-33''/T-019'': hand the arena's arrays back to a fresh,
     /// **owned, mutable** `GrB_Matrix` -- O(1), the same pointer move as
     /// publication, just in the other direction. Consumes `self`; the
@@ -863,7 +1106,7 @@ impl<T: GraphBlasType> Drop for PublishedMatrix<T> {
 /// T015P-REPORT.md, the real mechanism is `GrB_Global_set_Scalar` with an
 /// `INT64` scalar (the plain `GrB_get`/`GrB_set` macros have no direct
 /// `int64` case for this global option).
-fn disable_hyper_hash_globally(_ctx: &Context) -> Result<()> {
+fn disable_hyper_hash_globally() -> Result<()> {
     static ONCE: std::sync::Once = std::sync::Once::new();
     static RESULT: std::sync::atomic::AtomicI32 =
         std::sync::atomic::AtomicI32::new(ffi::GrB_Info::GrB_SUCCESS as i32);
@@ -916,8 +1159,8 @@ fn disable_hyper_hash_globally(_ctx: &Context) -> Result<()> {
 ///
 /// Also implements D-32'' (disable `GxB_HYPER_HASH` globally, once) and
 /// asserts the §8 publication invariants before returning.
-pub fn publish<T: GraphBlasType>(ctx: &Context, mut m: Matrix<T>) -> Result<PublishedMatrix<T>> {
-    disable_hyper_hash_globally(ctx)?;
+pub fn publish<T: GraphBlasType>(_ctx: &Context, mut m: Matrix<T>) -> Result<PublishedMatrix<T>> {
+    disable_hyper_hash_globally()?;
 
     // Pin the format so it can never silently flip to bitmap/full (D-33''
     // §1 step 3) -- must happen before `wait` so the materialized form is
@@ -1009,67 +1252,7 @@ pub fn publish<T: GraphBlasType>(ctx: &Context, mut m: Matrix<T>) -> Result<Publ
         jumbled,
     };
 
-    // Rebuild a fresh read-only matrix from the arena, exactly as `docs/
-    // design/03-topology-storage.md` §1 step 1-2 describes.
-    // SAFETY: `arena`'s arrays are valid for their declared lengths and
-    // remain valid (and unmutated) for as long as the resulting vectors
-    // and matrix are used -- guaranteed by `arena` outliving `matrix` in
-    // `PublishedMatrix`'s field order.
-    let vp = arena.ap.load_readonly()?;
-    let vh = match &arena.ah {
-        Some(ah) => Some(ah.load_readonly()?),
-        None => None,
-    };
-    let vi = arena.ai.load_readonly()?;
-    let vx = arena.ax.load_readonly()?;
-
-    let mut container: ffi::GxB_Container = std::ptr::null_mut();
-    // SAFETY: `container` is a valid out-pointer.
-    let info = unsafe { ffi::GxB_Container_new(&mut container) };
-    check(info)?;
-    // SAFETY: `container` was just created; `vp`/`vh`/`vi`/`vx` are valid.
-    unsafe {
-        (*container).nrows = arena.nrows;
-        (*container).ncols = arena.ncols;
-        (*container).nvals = arena.ai.n();
-        (*container).format = arena.format;
-        (*container).p = vp;
-        (*container).h = vh.unwrap_or(std::ptr::null_mut());
-        (*container).i = vi;
-        (*container).x = vx;
-        (*container).iso = arena.iso;
-        (*container).jumbled = arena.jumbled;
-    }
-
-    let mut matrix: ffi::GrB_Matrix = std::ptr::null_mut();
-    // SAFETY: `matrix` is a valid out-pointer; `T::grb_type()` is valid.
-    let info = unsafe { ffi::GrB_Matrix_new(&mut matrix, T::grb_type(), 0, 0) };
-    check(info)?;
-    // SAFETY: `matrix` is freshly created; `container` is fully populated
-    // with read-only components above.
-    let info =
-        unsafe { ffi::GxB_load_Matrix_from_Container(matrix, container, std::ptr::null_mut()) };
-    check(info)?;
-    // SAFETY: `container` is valid and no longer needed.
-    unsafe {
-        ffi::GxB_Container_free(&mut container);
-    }
-
-    // `GxB_load_Matrix_from_Container` can leave a freshly assembled
-    // hypersparse matrix with pending work (`GxB_WILL_WAIT == true`) --
-    // found empirically while building this: the read-only guarantee
-    // itself is already established (T015-P confirmed `wait` on a
-    // read-only object is a harmless no-op), but the "no pending work"
-    // half of §8's invariant needs this explicit `wait` first, since load
-    // doesn't materialize on its own. See `docs/V0-SCAFFOLD-STATUS.md` §7.
-    // SAFETY: `matrix` is a valid, freshly loaded `GrB_Matrix`.
-    let info =
-        unsafe { ffi::GrB_Matrix_wait(matrix, ffi::GrB_WaitMode::GrB_MATERIALIZE as i32) };
-    check(info)?;
-
-    let published = PublishedMatrix { matrix, arena };
-    published.assert_invariants()?;
-    Ok(published)
+    PublishedMatrix::from_arena(arena)
 }
 
 #[cfg(test)]
@@ -1625,5 +1808,95 @@ mod tests {
                 (huge - 1, 5, false),
             ],
         );
+    }
+
+    // ---- D-15'/D-16' Stage 1: Rust-built CSR -> arena -> read-only matrix ----
+
+    /// The same 5x5 pattern as `small_bool_matrix`, but assembled *from Rust arrays* via
+    /// `CsrArena::from_csr` + `PublishedMatrix::from_arena` -- no owned `GrB_Matrix`, no
+    /// `setElement`, no `wait`/unload ever involved -- and read back through the real
+    /// GraphBLAS `extractElement`/`vxm` paths plus the pure-Rust arena view.
+    #[test]
+    fn from_csr_then_from_arena_matches_set_element_built_matrix() {
+        let ctx = Context::new();
+        // rows: 0 -> {1,4}; 1 -> {}; 2 -> {0,3}; 3 -> {}; 4 -> {4}
+        let ap = [0u64, 2, 2, 4, 4, 5];
+        let ai = [1u64, 4, 0, 3, 4];
+        let arena = CsrArena::<bool>::from_csr(5, 5, &ap, &ai, &[true], true).unwrap();
+        assert!(arena.is_iso());
+        assert_eq!(arena.nvals(), 5);
+        let published = PublishedMatrix::from_arena(arena).unwrap();
+        published.assert_invariants().unwrap();
+        assert_eq!(published.arena().format(), ffi::GxB_SPARSE as i32);
+
+        // Reference: the setElement-built matrix, published the classic way.
+        let reference = publish(&ctx, small_bool_matrix(&ctx)).unwrap();
+        for r in 0..5 {
+            for c in 0..5 {
+                assert_eq!(
+                    published.extract_element(r, c).unwrap(),
+                    reference.extract_element(r, c).unwrap(),
+                    "({r},{c})"
+                );
+            }
+            assert_eq!(published.arena().rows(r as usize), reference.arena().rows(r as usize));
+        }
+
+        // vxm over the Rust-built matrix behaves like over the reference one.
+        let mut u = Vector::<bool>::new(&ctx, 5).unwrap();
+        u.set_element(2, true).unwrap();
+        u.wait().unwrap();
+        let mut w = Vector::<bool>::new(&ctx, 5).unwrap();
+        ops::vxm_published(&mut w, None, None, ops::Semiring::lor_land_bool(&ctx), &u, &published, None).unwrap();
+        w.wait().unwrap();
+        let (idx, _) = w.extract_tuples().unwrap();
+        assert_eq!(idx, vec![0, 3]);
+    }
+
+    /// A completely empty level (nnz = 0) is a legal arena and a legal published matrix.
+    #[test]
+    fn from_csr_empty_matrix_is_valid() {
+        let _ctx = Context::new();
+        let ap = [0u64; 17];
+        let arena = CsrArena::<bool>::from_csr(16, 16, &ap, &[], &[true], true).unwrap();
+        let published = PublishedMatrix::from_arena(arena).unwrap();
+        published.assert_invariants().unwrap();
+        assert_eq!(published.extract_element(3, 3).unwrap(), None);
+        assert_eq!(published.arena().rows(7), Vec::<u64>::new());
+    }
+
+    /// The arrays `from_csr` allocates come from GraphBLAS's own arena-0 malloc, so the
+    /// ownership-transferring `unpublish` path (which hands them to GraphBLAS to free) must
+    /// work on them exactly as on unloaded arrays. Run under a leak/UB-sensitive allocator
+    /// this is the test that would catch a mismatched allocator.
+    #[test]
+    fn from_csr_arrays_survive_unpublish_ownership_transfer() {
+        let _ctx = Context::new();
+        let ap = [0u64, 2, 2, 4, 4, 5];
+        let ai = [1u64, 4, 0, 3, 4];
+        let arena = CsrArena::<bool>::from_csr(5, 5, &ap, &ai, &[true], true).unwrap();
+        let published = PublishedMatrix::from_arena(arena).unwrap();
+        let mut owned = published.unpublish().unwrap();
+        owned.wait().unwrap();
+        let (r, c, _) = owned.extract_tuples().unwrap();
+        let mut got: Vec<(u64, u64)> = r.into_iter().zip(c).collect();
+        got.sort();
+        assert_eq!(got, vec![(0, 1), (0, 4), (2, 0), (2, 3), (4, 4)]);
+        // `owned` is dropped here: GraphBLAS frees the arrays `from_csr` allocated.
+    }
+
+    #[test]
+    fn from_csr_rejects_inconsistent_input() {
+        let _ctx = Context::new();
+        // ap length wrong
+        assert!(CsrArena::<bool>::from_csr(4, 4, &[0, 1], &[0], &[true], true).is_err());
+        // ap[n] != ai.len()
+        assert!(CsrArena::<bool>::from_csr(2, 2, &[0, 1, 1], &[0, 1], &[true], true).is_err());
+        // column out of range
+        assert!(CsrArena::<bool>::from_csr(2, 2, &[0, 1, 1], &[5], &[true], true).is_err());
+        // iso with wrong ax length
+        assert!(CsrArena::<bool>::from_csr(2, 2, &[0, 1, 1], &[0], &[true, true], true).is_err());
+        // non-iso with wrong ax length
+        assert!(CsrArena::<bool>::from_csr(2, 2, &[0, 1, 1], &[0], &[], false).is_err());
     }
 }

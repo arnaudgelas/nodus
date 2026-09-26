@@ -100,8 +100,8 @@ use crate::columns::Column;
 use crate::hyper_relation::{HyperRelation, HyperRelationError, PublishedHyperRelation};
 use crate::id::{EdgeSlotAllocator, VertexSlotAllocator};
 use crate::relation::{
-    IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation, RelationError,
-    StructuralRelation,
+    CommitStats, IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation,
+    RelationError, StructuralRelation, WorkingStructuralRelation,
 };
 
 /// Errors that can arise while building, mutating, or publishing a snapshot.
@@ -169,6 +169,9 @@ pub struct Snapshot {
     identified: HashMap<String, PublishedIdentifiedRelation>,
     hyper: HashMap<String, PublishedHyperRelation>,
     columns: HashMap<String, Column>,
+    /// Number of commits that produced this snapshot (0 for [`Snapshot::empty`]). Stamped on
+    /// every level a commit creates (`Level::epoch`, D-15').
+    epoch: u64,
     /// **The single, database-wide `Arc<RwLock<()>>` every relation in this `Snapshot`
     /// shares** -- see [`crate::relation::PublishedStructuralRelation`]'s doc comment for the
     /// full, empirically-found reason this exists: this vendored, OpenMP-less GraphBLAS
@@ -192,6 +195,7 @@ impl fmt::Debug for Snapshot {
             .field("identified_relations", &self.identified.len())
             .field("hyper_relations", &self.hyper.len())
             .field("columns", &self.columns.len())
+            .field("epoch", &self.epoch)
             .finish()
     }
 }
@@ -207,22 +211,31 @@ impl Snapshot {
             identified: HashMap::new(),
             hyper: HashMap::new(),
             columns: HashMap::new(),
+            epoch: 0,
             guard: std::sync::Arc::new(std::sync::RwLock::new(())),
         }
     }
 
+    /// The commit epoch of this snapshot (number of commits so far).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// Builds a [`WorkingSnapshot`] a [`Database::commit`] mutation closure can actually
-    /// mutate: every published relation is turned back into its owned, mutable form via
-    /// `to_mutable()` (real `GrB_Matrix_dup` under the hood, **not** the destructive
-    /// `PublishedMatrix::unpublish`) — see the module doc comment's "Published (read-only)
-    /// relation forms" section for why non-destructive duplication is the right direction
-    /// here: `self` may still be reachable through a concurrently-held `Arc<Snapshot>`. Each
-    /// `to_mutable()` call takes `self.guard`'s exclusive lock internally (see each relation
-    /// type's own doc comment) -- this method does not need to lock anything itself.
+    /// mutate.
+    ///
+    /// - **Structural relations (D-15'/D-16' Stage 1):** `to_working()` -- O(#levels) `Arc`
+    ///   clones of the published levels, **no GraphBLAS call, no copy**. The working form
+    ///   reads those levels in place and records this commit's changes separately (see
+    ///   [`WorkingStructuralRelation`]).
+    /// - **Identified and hyper relations (not yet on levels):** still T-034's
+    ///   `to_mutable()` -- real `GrB_Matrix_dup` (O(nnz)) under `self.guard`'s exclusive
+    ///   lock, **not** the destructive `PublishedMatrix::unpublish`, because `self` may still
+    ///   be reachable through a concurrently-held `Arc<Snapshot>`.
     pub fn to_working(&self, ctx: &Context) -> Result<WorkingSnapshot> {
         let mut structural = HashMap::with_capacity(self.structural.len());
         for (name, rel) in &self.structural {
-            structural.insert(name.clone(), rel.to_mutable(ctx)?);
+            structural.insert(name.clone(), rel.to_working());
         }
         let mut identified = HashMap::with_capacity(self.identified.len());
         for (name, rel) in &self.identified {
@@ -239,6 +252,7 @@ impl Snapshot {
             identified,
             hyper,
             columns: self.columns.clone(),
+            epoch: self.epoch,
             guard: std::sync::Arc::clone(&self.guard),
         })
     }
@@ -300,19 +314,25 @@ impl Snapshot {
 }
 
 /// The **mutable** working copy a [`Database::commit`] mutation closure actually operates on
-/// (T-034). This is the type the old, pre-T-034 `Snapshot` used to be: every relation here is
-/// the ordinary mutable [`StructuralRelation`]/[`IdentifiedRelation`]/[`HyperRelation`] (their
-/// existing APIs, completely unchanged by this task). A `WorkingSnapshot` is never shared
+/// (T-034). Identified/hyper relations here are the ordinary mutable [`IdentifiedRelation`]/
+/// [`HyperRelation`] (their existing APIs unchanged); structural relations are the D-15'/
+/// D-16' [`WorkingStructuralRelation`] (same method names as [`StructuralRelation`], so a
+/// closure calling `structural_mut(..).add_edge(..)` is unchanged, but backed by the
+/// published levels plus this commit's write-set rather than a duplicated matrix). A `WorkingSnapshot` is never shared
 /// across threads (it lives entirely inside one [`Database::commit`] call, on the thread that
 /// called it) and has no `Sync` requirement — its whole purpose is to be a private,
 /// exclusively-owned place to run real mutations before republishing.
 pub struct WorkingSnapshot {
     vertex_allocator: VertexSlotAllocator,
     edge_allocator: EdgeSlotAllocator,
-    structural: HashMap<String, StructuralRelation>,
+    /// D-15'/D-16' Stage 1: the writer's level-based working form, not an owned matrix.
+    structural: HashMap<String, WorkingStructuralRelation>,
     identified: HashMap<String, IdentifiedRelation>,
     hyper: HashMap<String, HyperRelation>,
     columns: HashMap<String, Column>,
+    /// Epoch of the snapshot this was built from; the commit publishing this produces
+    /// epoch `+ 1`.
+    epoch: u64,
     /// The same database-wide `Arc<RwLock<()>>` the [`Snapshot`] this was built from carries
     /// (or a fresh one, for [`Self::empty`]) -- threaded into every relation [`Self::publish`]
     /// produces. See [`Snapshot`]'s own `guard` field doc comment.
@@ -330,6 +350,7 @@ impl WorkingSnapshot {
             identified: HashMap::new(),
             hyper: HashMap::new(),
             columns: HashMap::new(),
+            epoch: 0,
             guard: std::sync::Arc::new(std::sync::RwLock::new(())),
         }
     }
@@ -341,10 +362,23 @@ impl WorkingSnapshot {
     /// underlying lock, not a fresh one -- so it contends correctly against any reader still
     /// holding the *previous* generation of this `Snapshot`. See [`Snapshot`]'s `guard` field
     /// doc comment for why this must be a single shared lock, not one per relation.
+    ///
+    /// **D-15'/D-16' Stage 1:** structural relations go through
+    /// [`WorkingStructuralRelation::publish`] -- Rust merge outside the guard, O(1) container
+    /// load inside it, untouched relations reuse their level `Arc` -- and report where their
+    /// time went in `stats`. Identified/hyper relations still take T-034's O(nnz)
+    /// `container::publish` route under the exclusive guard.
     pub fn publish(self, ctx: &Context) -> Result<Snapshot> {
+        let mut stats = CommitStats::default();
+        self.publish_with_stats(ctx, &mut stats)
+    }
+
+    /// [`Self::publish`], accumulating [`CommitStats`].
+    pub fn publish_with_stats(self, ctx: &Context, stats: &mut CommitStats) -> Result<Snapshot> {
+        let epoch = self.epoch + 1;
         let mut structural = HashMap::with_capacity(self.structural.len());
         for (name, rel) in self.structural {
-            structural.insert(name, rel.publish(ctx, std::sync::Arc::clone(&self.guard))?);
+            structural.insert(name, rel.publish(epoch, stats)?);
         }
         let mut identified = HashMap::with_capacity(self.identified.len());
         for (name, rel) in self.identified {
@@ -361,6 +395,7 @@ impl WorkingSnapshot {
             identified,
             hyper,
             columns: self.columns,
+            epoch,
             guard: self.guard,
         })
     }
@@ -385,23 +420,28 @@ impl WorkingSnapshot {
         &mut self.edge_allocator
     }
 
-    /// Looks up a structural relation by name.
-    pub fn structural(&self, name: &str) -> Option<&StructuralRelation> {
+    /// Looks up a structural relation by name (its D-15' working form).
+    pub fn structural(&self, name: &str) -> Option<&WorkingStructuralRelation> {
         self.structural.get(name)
     }
 
-    /// A mutable handle to a structural relation by name.
-    pub fn structural_mut(&mut self, name: &str) -> Option<&mut StructuralRelation> {
+    /// A mutable handle to a structural relation by name (its D-15' working form -- same
+    /// `add_edge`/`remove_edge`/... method names as [`StructuralRelation`]).
+    pub fn structural_mut(&mut self, name: &str) -> Option<&mut WorkingStructuralRelation> {
         self.structural.get_mut(name)
     }
 
-    /// Declares a new, named structural relation, starting empty. Fails if `name` is
-    /// already declared (as any of structural/identified/hyper -- one flat namespace, since
-    /// there's no catalog yet to enforce this more richly).
+    /// Declares a new, named structural relation. Fails if `name` is already declared (as
+    /// any of structural/identified/hyper -- one flat namespace, since there's no catalog yet
+    /// to enforce this more richly). The given [`StructuralRelation`] (typically a fresh
+    /// `StructuralRelation::new`, or a checkpoint's `from_entries`) is adopted as this
+    /// commit's write-set for the new relation ([`WorkingStructuralRelation::from_relation`],
+    /// O(its nnz)); the commit then publishes it as the relation's first level.
     pub fn insert_structural(&mut self, name: impl Into<String>, rel: StructuralRelation) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
-        self.structural.insert(name, rel);
+        let working = WorkingStructuralRelation::from_relation(&rel, std::sync::Arc::clone(&self.guard))?;
+        self.structural.insert(name, working);
         Ok(())
     }
 
@@ -551,14 +591,24 @@ impl Database {
     where
         F: FnOnce(&mut WorkingSnapshot) -> Result<()>,
     {
+        self.commit_with_stats(mutate).map(|_| ())
+    }
+
+    /// [`Self::commit`], returning [`CommitStats`] (where the commit's time went, in
+    /// particular how much of it held the database-wide exclusive guard). Informational.
+    pub fn commit_with_stats<F>(&self, mutate: F) -> Result<CommitStats>
+    where
+        F: FnOnce(&mut WorkingSnapshot) -> Result<()>,
+    {
+        let mut stats = CommitStats::default();
         let current = self.read();
         let mut working = current.to_working(&self.ctx)?;
         drop(current);
         mutate(&mut working)?;
-        let published = working.publish(&self.ctx)?;
+        let published = working.publish_with_stats(&self.ctx, &mut stats)?;
         let mut guard = self.current.lock().expect("snapshot lock poisoned");
         *guard = Arc::new(published);
-        Ok(())
+        Ok(stats)
     }
 }
 

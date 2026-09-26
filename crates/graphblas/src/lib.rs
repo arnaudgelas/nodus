@@ -50,7 +50,7 @@ static INIT: Once = Once::new();
 /// GraphBLAS down mid-process (there is exactly one engine per process), so
 /// this deliberately never calls `GrB_finalize` -- see
 /// `docs/V0-SCAFFOLD-STATUS.md` for why that's the right call at this stage.
-fn ensure_init() {
+pub(crate) fn ensure_init() {
     INIT.call_once(|| {
         // SAFETY: guarded by `Once`, so this runs exactly once, before any
         // other GraphBLAS call in this process (all of which go through

@@ -1406,6 +1406,13 @@ unsafe extern "C" {
     ) -> GrB_Info;
 }
 unsafe extern "C" {
+    pub fn GrB_Global_get_VOID(
+        object: GrB_Global,
+        arg1: *mut ::std::os::raw::c_void,
+        arg2: ::std::os::raw::c_int,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
     pub fn GrB_Vector_set_Scalar(
         object: GrB_Vector,
         arg1: GrB_Scalar,

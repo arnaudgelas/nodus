@@ -7,6 +7,14 @@
 //!
 //! - [`StructuralRelation`]: `A_R : BOOL`, no edge identity, multi-edges collapse to one
 //!   entry (existence only).
+//!
+//! **D-15'/D-16' Stage 1:** the *published* form of
+//! a structural relation ([`PublishedStructuralRelation`]) is an ordered list of immutable
+//! [`crate::level::Level`]s, and the *writer's* form ([`WorkingStructuralRelation`]) records
+//! a commit's net write-set and, at publish, merges it with the base level(s) by a Rust
+//! merge-join into one new level. [`StructuralRelation`] itself (the standalone owned-matrix
+//! form below) is unchanged and still what callers construct and insert; `IdentifiedRelation`
+//! and `HyperRelation` have **not** been moved onto levels yet (still T-034's dup+republish).
 //! - [`IdentifiedRelation`]: `A_R : UINT64` caching a representative `EdgeId` per `(s,t)`,
 //!   backed by side tables (plain `HashMap`s -- D-05's "no hash maps" rule is specifically
 //!   about the slot/generation identity path in `id.rs`, not arbitrary auxiliary indexes
@@ -58,14 +66,16 @@
 //!   trip would (the matrix is read-modify-write plumbing for D-06's "structural semirings
 //!   only" rule, not this relation kind's primary lookup path).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::sync::Arc;
 
 use graphblas::container::{self, PublishedMatrix};
 use graphblas::{ops, Context, GraphBlasError, GraphBlasType, Matrix, Vector};
 use graphblas_sys as ffi;
 
 use crate::id::{EdgeId, EdgeSlotAllocator, Slot, StaleId, VertexId, VertexSlotAllocator};
+use crate::level::{merge_levels, Level, LevelCsr, LevelInput};
 
 /// Errors from relation operations.
 #[derive(Debug)]
@@ -287,119 +297,88 @@ impl StructuralRelation {
     }
 }
 
-/// T-034 (`docs/V0-SCAFFOLD-STATUS.md` §20, D-33'' extended to `Snapshot`): the read-only,
-/// **genuinely `Sync`** counterpart of [`StructuralRelation`], backed by a
-/// `graphblas::container::PublishedMatrix<bool>` instead of a plain, unpublished
-/// `Matrix<bool>`. Exposes exactly the read methods [`Snapshot`](crate::snapshot::Snapshot)
-/// needs (`has_edge`/`neighbours_out`/`neighbours_in`/`degree_out`/`degree_in`/`capacity`) --
-/// no mutation API at all, since `PublishedMatrix` itself has none. See the module doc
-/// comment's new "Published (read-only) relation forms" section for the full publish ->
-/// mutate -> republish lifecycle this participates in.
+/// T-034 (`docs/V0-SCAFFOLD-STATUS.md` §20) made this the read-only, genuinely-`Sync`
+/// counterpart of [`StructuralRelation`] that a [`Snapshot`](crate::snapshot::Snapshot)
+/// stores; **D-15'/D-16' Stage 1 (§24) re-based it on an ordered list of immutable
+/// [`Level`]s**, newest first, instead of a single `PublishedMatrix<bool>` field.
 ///
-/// **`Sync`, `guard`, and a real bug found while verifying this task's own concurrency
-/// claims** -- read this before assuming "PublishedMatrix is Sync" is the whole story.
-/// `PublishedMatrix<bool>` (genuinely `Sync`, `graphblas::container`'s own audited `unsafe
-/// impl`), `u64`, and `Arc<RwLock<()>>` are all `Sync`, so `PublishedStructuralRelation` is
-/// `Sync` via ordinary auto-trait derivation regardless of the `guard` field below -- no
-/// `unsafe impl` anywhere in this module. But `Sync`-the-trait only promises threads *may*
-/// share `&self`; it does not promise every interleaving of *this specific vendored,
-/// OpenMP-less GraphBLAS build*'s calls is safe. Concretely: T-015-P proved N reader threads
-/// concurrently calling `extractElement`/`mxv`/`vxm`/etc. on a shared `PublishedMatrix` is
-/// safe (`container.rs`'s own `unsafe impl Sync`), and `PublishedMatrix::dup_to_owned`
-/// (`GrB_Matrix_dup`, added this task) was reasoned to be "the same shape of read-only
-/// traversal" and therefore covered by the same argument -- **but that reasoning was wrong in
-/// practice, and the fix took two rounds to actually close, both stated honestly below.**
+/// **Stage 1 policy = compact after every commit**, so after every commit the list holds
+/// *exactly one* level and that level has no tombstones -- semantically today's D-14 single
+/// matrix. It is nonetheless a `Vec<Arc<Level>>`, not a field, so that Stage 2 (size-tiered
+/// compaction + the newest-wins read loop) is a policy change in
+/// [`WorkingStructuralRelation::publish`] and a read-path change here, not a refactor of
+/// every holder. **The read path below reads the single compacted level only** (asserted in
+/// debug builds); the newest-wins multi-level read is Stage 2 and deliberately not built.
 ///
-/// **Round 1 (insufficient on its own): a per-relation-*instance* `RwLock<()>`.** Running
-/// this task's own concurrency test (many reader threads calling
-/// `has_edge`/`degree_out`/`neighbours_out` on a live `Arc<Snapshot>` while a writer thread's
-/// `Database::commit` concurrently calls `dup_to_owned` on that *same* published matrix)
-/// reproduced real `SIGTRAP`/`SIGSEGV` crashes, reliably. A first fix -- a plain
-/// `RwLock<()>` created fresh inside each `PublishedStructuralRelation` instance, read-locked
-/// by every accessor and write-locked around `to_mutable`'s `dup_to_owned` call -- **still
-/// crashed**, just as reliably. The reason: `Database::commit`'s next step after `to_mutable`
-/// (`WorkingSnapshot::publish` -> `StructuralRelation::publish` -> `container::publish`, which
-/// itself calls `wait`/`GxB_unload_Matrix_into_Container`/`GxB_load_Matrix_from_Container`/
-/// `GrB_Matrix_wait` again) runs against a **brand-new** `Matrix`/`PublishedMatrix` object --
-/// a fresh `RwLock::new(())` created for that new instance is a *different lock* from the one
-/// live readers of the *old* instance are holding, so it serializes nothing against them. This
-/// showed the hazard is not "concurrent calls touching one specific `GrB_Matrix` object" (a
-/// narrower claim than what's actually true) but a broader one, **scoped precisely, not to
-/// "any two GraphBLAS calls whatsoever":** this vendored, OpenMP-less GraphBLAS build is not
-/// safe for a thread running the container **publish/unpublish/dup lifecycle**
-/// (`GrB_Matrix_wait(MATERIALIZE)`, `GrB_Matrix_dup`, `GxB_unload_Matrix_into_Container`,
-/// `GxB_load_Matrix_from_Container`) at the same wall-clock instant as another thread's
-/// GraphBLAS work, **even when that other thread's object is unrelated** to the one being
-/// published/duplicated.
+/// `Arc<Level>` is what makes a commit O(changes) for readers: a reader's `Arc<Snapshot>`
+/// keeps exactly the levels it was handed alive; a later commit publishes a *new* level and
+/// never touches this one; the old level is freed when its last `Arc` drops -- nothing is
+/// ever cleared, emptied, or reused (guardrail 4).
 ///
-/// **This is narrower than an earlier draft of this comment claimed, and the difference is
-/// verified, not asserted:** an independent check (outside this crate's own test suite,
-/// run directly against this vendored build) had 8 threads perform 3,000 rounds each of
-/// plain `Matrix::set_element`/`wait`/`extract_element` on freshly-created, wholly
-/// independent matrices — never touching `dup`, `wait(MATERIALIZE)`, or the container
-/// load/unload path — with **zero crashes across 24,000 concurrent operations**. So the
-/// hazard is not "any two GraphBLAS calls of any kind race, even on unrelated objects" —
-/// ordinary reads/writes on independent objects were not observed to race. It is
-/// specifically the container publish/unpublish/dup lifecycle that is unsafe to run
-/// concurrently with *other* GraphBLAS work, related or not — which is still enough to
-/// require exactly the fix below, since `to_mutable`'s `dup_to_owned` and `publish`'s
-/// `container::publish` both sit on that lifecycle.
-///
-/// **Round 2 (what's actually shipped): one `Arc<RwLock<()>>`, shared across every generation
-/// of a relation, not recreated per instance.** `guard` is created once
-/// ([`Snapshot::empty`]) and threaded forward, by `Arc::clone` (never `RwLock::new` again),
-/// through every `to_working`/`publish` cycle a relation with this name ever goes through --
-/// see [`StructuralRelation::publish`]'s signature. Every read method (`has_edge`/
-/// `neighbours`) takes a **shared** `read()` guard for its *entire* GraphBLAS-touching
-/// sequence (not just the call against `self.matrix` -- `Vector::new`/`set_element`/`wait` on
-/// private vectors turned out to need covering too, see [`Self::neighbours`]'s comment), and
-/// both [`Self::to_mutable`]'s `dup_to_owned` call *and* [`StructuralRelation::publish`]'s
-/// `container::publish` call take an **exclusive** `write()` guard on the *same* `Arc`. This
-/// closes the hole Round 1 missed: a reader holding the old instance's guard and a writer
-/// building/publishing the *new* instance are now contending for the identical lock, because
-/// it is the identical `Arc`, not a lookalike. `RwLock<()>` guards no observable data (it is a
-/// pure FFI-thread-safety coordination primitive, not interior mutability of anything a
-/// caller can read through it), so this does not change the `Sync`-for-free status above --
-/// it exists solely to prevent this vendored build's real, empirically-confirmed
-/// publish/unpublish/dup-lifecycle hazard (see the scoped explanation above -- not "any two
-/// GraphBLAS calls whatsoever"), matching `docs/design/06-concurrency-v1.md` §1's own
-/// anticipated fallback ("a per-relation reader mutex") in spirit, if broader in the specific
-/// calls it must cover than that fallback's original framing assumed.
+/// **`Sync`, `guard`, and the T-034 hazard** (unchanged by the level structure -- read
+/// before assuming "PublishedMatrix is Sync" is the whole story). `PublishedMatrix<bool>`
+/// (`graphblas::container`'s audited `unsafe impl`), `Arc<Level>`, `u64`, and
+/// `Arc<RwLock<()>>` are all `Sync`, so this type is `Sync` via ordinary auto-trait
+/// derivation -- no `unsafe impl` anywhere in this module. But this vendored, OpenMP-less
+/// GraphBLAS build is not safe for a thread running the container publish/unpublish/dup
+/// **lifecycle** (`GrB_Matrix_wait(MATERIALIZE)`, `GrB_Matrix_dup`,
+/// `GxB_unload_Matrix_into_Container`, `GxB_load_Matrix_from_Container`) at the same instant
+/// as another thread's GraphBLAS work, even on unrelated objects (found empirically in T-034,
+/// scope corrected by an independent check -- ordinary reads/writes on independent objects
+/// were *not* observed to race). So `guard` is **one database-wide `Arc<RwLock<()>>`**,
+/// created once (`Snapshot::empty`) and threaded forward by `Arc::clone`, never recreated:
+/// every read method here takes it `read()` for its whole GraphBLAS-touching sequence, and
+/// the write path takes it `write()` around **only** the O(1) container load
+/// (`Level::from_arenas`) -- the merge and the array copies run outside it. That is the
+/// entire point of Stage 1: readers are blocked for the O(1) load, not for the O(nnz) work.
 pub struct PublishedStructuralRelation {
-    matrix: PublishedMatrix<bool>,
+    /// Newest first. Stage 1 invariant after every commit: `levels.len() == 1` and
+    /// `levels[0].tombstones().is_none()`.
+    levels: Vec<Arc<Level>>,
     capacity: u64,
     guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
 impl PublishedStructuralRelation {
-    /// The matrix's dimension at the time it was published.
+    /// The dimension every level is valid against (the largest level's `dim`).
     pub fn capacity(&self) -> u64 {
         self.capacity
     }
 
-    /// The published matrix backing this relation. Added for D-24 (checkpoint save,
-    /// `nodus-store`'s `checkpoint` module): the checkpoint writer streams a relation's
-    /// on-disk CSR image directly from `PublishedMatrix::arena()`'s `Ap`/`Ah`/`Ai`/`Ax`
-    /// arrays (per `docs/design/05-persistence.md` §1), which requires reaching this field
-    /// from outside `relation.rs`.
-    pub fn matrix(&self) -> &PublishedMatrix<bool> {
-        &self.matrix
+    /// The level list, newest first.
+    pub fn levels(&self) -> &[Arc<Level>] {
+        &self.levels
     }
 
-    /// Whether edge `s -> t` exists. Identical logic to
-    /// [`StructuralRelation::has_edge`], reading through `PublishedMatrix::extract_element`
-    /// instead of `Matrix::extract_element` -- covered by `PublishedMatrix`'s own `Sync`
-    /// audit (`extractElement` is literally in T-015-P's tested op list) *and* by this type's
-    /// own `guard` (see the struct doc comment) against the concurrent-`dup_to_owned` hazard
-    /// this task found empirically.
+    /// The single compacted level Stage 1's read path reads. Debug-asserts the Stage 1
+    /// invariant; a Stage 2 read path replaces every call site of this with a newest-wins
+    /// loop over [`Self::levels`].
+    fn compacted(&self) -> &Level {
+        debug_assert_eq!(self.levels.len(), 1, "Stage 1: exactly one level after every commit");
+        debug_assert!(self.levels[0].tombstones().is_none(), "Stage 1: the compacted level has no tombstones");
+        &self.levels[0]
+    }
+
+    /// The published matrix backing this relation: the compacted level's adds. Added for
+    /// D-24 (checkpoint save, `nodus-store`'s `checkpoint` module), which streams a
+    /// relation's on-disk CSR image directly from `PublishedMatrix::arena()`; kept with the
+    /// same shape under levels because, at Stage 1, "the matrix" is exactly one level's adds
+    /// -- so the on-disk format is unchanged.
+    pub fn matrix(&self) -> &PublishedMatrix<bool> {
+        self.compacted().adds()
+    }
+
+    /// Whether edge `s -> t` exists. Reads through `PublishedMatrix::extract_element`
+    /// (T-015-P's tested `extractElement`) under the shared `guard`.
     pub fn has_edge(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
-        if s_idx >= self.capacity || t_idx >= self.capacity {
+        let level = self.compacted();
+        if s_idx >= level.dim() || t_idx >= level.dim() {
             return Ok(false);
         }
         let _read_guard = self.guard.read().expect("relation guard poisoned");
-        Ok(self.matrix.extract_element(s_idx, t_idx)?.is_some())
+        Ok(level.adds().extract_element(s_idx, t_idx)?.is_some())
     }
 
     /// Vertices reachable from `v` by one outgoing edge.
@@ -424,59 +403,73 @@ impl PublishedStructuralRelation {
 
     fn neighbours(&self, verts: &VertexSlotAllocator, v: VertexId, dir: Direction) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
-        if v_idx >= self.capacity {
+        let level = self.compacted();
+        let dim = level.dim();
+        if v_idx >= dim {
             return Ok(Vec::new());
         }
-        // Held for the *entire* GraphBLAS-touching sequence below, not just the
-        // `vxm`/`mxv` call against `self.matrix` -- see the struct doc comment's account of
-        // this task's empirically-found hazard. `Vector::new`/`set_element`/`wait` on the
-        // private `u`/`w` vectors still execute inside this vendored, OpenMP-less engine, and
-        // this task found that engine is not safe for arbitrary concurrent calls from
-        // independent threads even when only one side touches the contested object directly.
+        // Held for the *entire* GraphBLAS-touching sequence, including the private
+        // `Vector::new`/`set_element`/`wait` calls -- see the struct doc comment.
         let _read_guard = self.guard.read().expect("relation guard poisoned");
-        let ctx = Context::new();
-        let mut u = Vector::<bool>::new(&ctx, self.capacity)?;
-        u.set_element(v_idx, true)?;
-        u.wait()?;
-        let mut w = Vector::<bool>::new(&ctx, self.capacity)?;
-        let semiring = ops::Semiring::lor_land_bool(&ctx);
-        match dir {
-            // w' = u' * A: row v of A.
-            Direction::Out => ops::vxm_published(&mut w, None, None, semiring, &u, &self.matrix, None)?,
-            // w = A * u: column v of A.
-            Direction::In => ops::mxv_published(&mut w, None, None, semiring, &self.matrix, &u, None)?,
+        let idx = level_column_or_row(level.adds(), dim, v_idx, dir)?;
+        Ok(idx.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
+    }
+
+    /// Rebuild the writer's working form for the next commit: **O(#levels) `Arc` clones, no
+    /// GraphBLAS call, no copy** (this is what replaced T-034's O(nnz) `dup_to_owned`). The
+    /// working copy reads the levels it started from in place and records this commit's
+    /// changes separately; see [`WorkingStructuralRelation`].
+    pub fn to_working(&self) -> WorkingStructuralRelation {
+        WorkingStructuralRelation {
+            base: self.levels.clone(),
+            writes: BTreeMap::new(),
+            writes_by_col: BTreeSet::new(),
+            capacity: self.capacity,
+            guard: Arc::clone(&self.guard),
         }
-        w.wait()?;
-        let (idx, _) = w.extract_tuples()?;
-        Ok(idx
-            .into_iter()
-            .map(|i| verts.id(Slot::from_index(i)))
-            .collect())
     }
 }
 
+/// Row `v` (`Out`) or column `v` (`In`) of a published BOOL matrix, as slot indices, via
+/// `vxm`/`mxv` with a one-hot vector over the `LOR_LAND_BOOL` semiring -- T-021's existing
+/// read primitive, factored so both the published and the working form use one copy.
+/// The caller holds the database-wide guard.
+fn level_column_or_row(matrix: &PublishedMatrix<bool>, dim: u64, v_idx: u64, dir: Direction) -> Result<Vec<u64>> {
+    let ctx = Context::new();
+    let mut u = Vector::<bool>::new(&ctx, dim)?;
+    u.set_element(v_idx, true)?;
+    u.wait()?;
+    let mut w = Vector::<bool>::new(&ctx, dim)?;
+    let semiring = ops::Semiring::lor_land_bool(&ctx);
+    match dir {
+        // w' = u' * A: row v of A.
+        Direction::Out => ops::vxm_published(&mut w, None, None, semiring, &u, matrix, None)?,
+        // w = A * u: column v of A.
+        Direction::In => ops::mxv_published(&mut w, None, None, semiring, matrix, &u, None)?,
+    }
+    w.wait()?;
+    let (idx, _) = w.extract_tuples()?;
+    Ok(idx)
+}
+
 impl StructuralRelation {
-    /// Publishes this relation's matrix (D-33''/T-019'' publication -- `wait` +
-    /// unload-into-container + read-only reload) and returns the read-only, genuinely-`Sync`
-    /// [`PublishedStructuralRelation`] a [`Snapshot`](crate::snapshot::Snapshot) actually
-    /// stores. Consumes `self`: once published, the matrix backing it is read-only, so there
-    /// is nothing left to mutate through the original owned handle.
-    ///
-    /// `guard` is **the same `Arc<RwLock<()>>` this relation used in its previous
-    /// generation** (threaded forward by [`WorkingSnapshot::publish`], ultimately from
-    /// [`Snapshot::empty`]), not a freshly created lock -- see the struct doc comment's
-    /// "Round 2" account of why a fresh lock per instance does not close the real hazard this
-    /// exists for. The whole `container::publish` call (itself several real GraphBLAS calls:
-    /// `wait`, unload/load, another `wait`) runs under `guard`'s **exclusive** lock, so it
-    /// cannot execute at the same instant as any reader's `has_edge`/`neighbours` call on the
-    /// *previous* generation of this same relation.
-    pub fn publish(self, ctx: &Context, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Result<PublishedStructuralRelation> {
+    /// Publishes this owned relation's matrix (D-33''/T-019'': `wait` + unload-into-container
+    /// + read-only reload, O(nnz), under `guard`'s exclusive lock) and wraps it as the single
+    /// level of a [`PublishedStructuralRelation`] at `epoch`. This is the *owned-matrix*
+    /// route into the level structure; a commit's normal route is
+    /// [`WorkingStructuralRelation::publish`], which never has an owned matrix.
+    pub fn publish(
+        self,
+        ctx: &Context,
+        guard: std::sync::Arc<std::sync::RwLock<()>>,
+        epoch: u64,
+    ) -> Result<PublishedStructuralRelation> {
         let matrix = {
             let _write_guard = guard.write().expect("relation guard poisoned");
             container::publish(ctx, self.matrix)?
         };
         Ok(PublishedStructuralRelation {
-            matrix,
+            levels: vec![Arc::new(Level::from_published(matrix, epoch, self.capacity))],
             capacity: self.capacity,
             guard,
         })
@@ -507,30 +500,356 @@ impl StructuralRelation {
         rel.matrix.wait()?;
         Ok(rel)
     }
+
+    /// Every stored `(s_idx, t_idx)` entry, via `extractTuples` (O(nnz)). Used by
+    /// [`WorkingStructuralRelation::from_relation`] to adopt a standalone-built relation
+    /// (a fresh `StructuralRelation::new`, or a checkpoint's `from_entries`) as one commit's
+    /// write-set.
+    pub fn entries(&self) -> Result<Vec<(u64, u64)>> {
+        let (rows, cols, _) = self.matrix.extract_tuples()?;
+        Ok(rows.into_iter().zip(cols).collect())
+    }
 }
 
-impl PublishedStructuralRelation {
-    /// Reverse of [`StructuralRelation::publish`], but **non-destructively**: duplicates the
-    /// published matrix into a fresh, independently-owned, mutable [`Matrix<bool>`]
-    /// (`PublishedMatrix::dup_to_owned`, real `GrB_Matrix_dup`) rather than unloading `self`
-    /// in place, so `self` (and every other `Arc` holder sharing the same published matrix,
-    /// e.g. concurrent readers of the snapshot this came from) is left completely untouched.
-    /// This is the "clone of the current published state" step of `Database::commit`'s
-    /// unload -> owned reload -> mutate -> republish write lifecycle
-    /// (`docs/design/03-topology-storage.md` §2).
+/// **The writer's working form of a structural relation (D-15'/D-16' Stage 1)** -- what a
+/// [`Database::commit`](crate::snapshot::Database::commit) mutation closure gets from
+/// `WorkingSnapshot::structural_mut`. Same mutation/read API as [`StructuralRelation`]
+/// (`add_edge`/`remove_edge`/`has_edge`/`neighbours_*`/`degree_*`/`on_vertex_deleted`/
+/// `capacity`), so existing callers compile unchanged; different representation:
+///
+/// - `base`: the published, immutable levels the commit started from (`Arc`-shared with
+///   every reader of the snapshot it was built from; read in place, never copied, never
+///   modified).
+/// - `writes`: **this transaction's net write-set**, a `BTreeMap<(row, col), bool>` --
+///   `true` = "this commit adds the edge", `false` = "this commit deletes it". Kept *net*:
+///   an add of a pair the base already holds is a no-op (and cancels a pending delete), a
+///   delete of a pair the base lacks just cancels a pending add. So an entry `true` always
+///   means "absent in base, present after", and `false` "present in base, absent after" --
+///   the adds and tombstones of the level this produces are disjoint and every tombstone
+///   shadows a real edge.
+///
+/// **Why record ops instead of diffing (the choice the task asked to document).** The two
+/// candidates were (a) let the closure mutate a dup'd matrix and diff it against the base
+/// afterwards, or (b) record what the closure does. (a) costs O(nnz) *twice* (the dup and the
+/// diff) and is exactly the O(state) commit Stage 1 exists to remove; (b) is O(changes) by
+/// construction: every `add_edge`/`remove_edge` is one `BTreeMap` insert/remove, and
+/// `publish` walks the map once, already sorted by `(row, col)`, straight into a CSR. The
+/// reads the closure may perform (`has_edge` for `add_edge`'s dedup, `neighbours_*`) are
+/// answered from `writes` first, then from `base` -- row reads by pure-Rust arena lookups
+/// (D-33''), column reads by `mxv` on the base level under the shared guard.
+///
+/// **What this is not (guardrail 1).** `writes` is a transaction's
+/// uncommitted write-set -- the batch every write-ahead-logged database has between "the
+/// closure ran" and "the commit published" -- not a matrix, not same-dimension with anything,
+/// not accumulated across commits, and never synchronized into a base: it is consumed
+/// *once*, by [`Self::publish`], to build a new peer level, and dropped with the working copy.
+pub struct WorkingStructuralRelation {
+    base: Vec<Arc<Level>>,
+    writes: BTreeMap<(u64, u64), bool>,
+    /// `(col, row)` of every key in `writes`, so column reads (`neighbours_in`,
+    /// `on_vertex_deleted`'s column half) are O(log n + answer) rather than a scan.
+    writes_by_col: BTreeSet<(u64, u64)>,
+    capacity: u64,
+    guard: std::sync::Arc<std::sync::RwLock<()>>,
+}
+
+impl WorkingStructuralRelation {
+    /// A working relation with no base at all, at `capacity` -- the state of a relation
+    /// declared inside the current commit.
+    pub fn new_empty(capacity: u64, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Self {
+        WorkingStructuralRelation {
+            base: Vec::new(),
+            writes: BTreeMap::new(),
+            writes_by_col: BTreeSet::new(),
+            capacity,
+            guard,
+        }
+    }
+
+    /// Adopt a standalone-built [`StructuralRelation`] (a fresh `new`, or a checkpoint's
+    /// `from_entries`) as a working relation with no base: every entry it holds becomes an
+    /// add in this commit's write-set. O(nnz of `rel`) -- the content was just built, so
+    /// this is proportional to the work that created it, not to any pre-existing state.
+    /// Takes the shared guard around the one `extractTuples` call.
+    pub fn from_relation(rel: &StructuralRelation, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Result<Self> {
+        let entries = {
+            let _read_guard = guard.read().expect("relation guard poisoned");
+            rel.entries()?
+        };
+        let mut w = Self::new_empty(rel.capacity(), guard);
+        for (r, c) in entries {
+            w.writes.insert((r, c), true);
+            w.writes_by_col.insert((c, r));
+        }
+        Ok(w)
+    }
+
+    /// The dimension the level this commit produces will have.
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    /// Number of net changes recorded so far (adds + deletes). Informational.
+    pub fn pending_writes(&self) -> usize {
+        self.writes.len()
+    }
+
+    /// D-10' doubling -- but here it is **only a number**: no matrix is resized (guardrail
+    /// 5). The level this commit emits is created at the new capacity; the base levels stay
+    /// at theirs and remain valid because every index they hold is below it.
+    fn ensure_capacity(&mut self, needed: u64) {
+        if needed > self.capacity {
+            self.capacity = grown_capacity(self.capacity, needed);
+        }
+    }
+
+    fn base_has(&self, r: u64, c: u64) -> bool {
+        crate::level::levels_contain(&self.base, r, c)
+    }
+
+    fn current_has(&self, r: u64, c: u64) -> bool {
+        match self.writes.get(&(r, c)) {
+            Some(&is_add) => is_add,
+            None => self.base_has(r, c),
+        }
+    }
+
+    fn record_add(&mut self, r: u64, c: u64) {
+        if self.base_has(r, c) {
+            // Cancels a pending delete, if any; base already has it.
+            if self.writes.remove(&(r, c)).is_some() {
+                self.writes_by_col.remove(&(c, r));
+            }
+        } else {
+            self.writes.insert((r, c), true);
+            self.writes_by_col.insert((c, r));
+        }
+    }
+
+    fn record_delete(&mut self, r: u64, c: u64) {
+        if self.base_has(r, c) {
+            self.writes.insert((r, c), false);
+            self.writes_by_col.insert((c, r));
+        } else if self.writes.remove(&(r, c)).is_some() {
+            // Cancels a pending add; base never had it.
+            self.writes_by_col.remove(&(c, r));
+        }
+    }
+
+    /// Adds edge `s -> t`. Returns `true` if this was a new entry, `false` if `s -> t`
+    /// already existed (D-06: `Structural` multi-edges collapse).
+    pub fn add_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        if self.current_has(s_idx, t_idx) {
+            return Ok(false);
+        }
+        self.ensure_capacity(s_idx.max(t_idx) + 1);
+        self.record_add(s_idx, t_idx);
+        Ok(true)
+    }
+
+    /// Removes edge `s -> t` if present. Returns `true` if it was actually removed.
+    /// O(log changes) -- a `BTreeMap` entry, resolved against the base at merge time; no
+    /// rebuild, no `removeElement`.
+    pub fn remove_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        if !self.current_has(s_idx, t_idx) {
+            return Ok(false);
+        }
+        self.record_delete(s_idx, t_idx);
+        Ok(true)
+    }
+
+    /// Whether edge `s -> t` exists as of this point in the commit. Pure Rust (write-set,
+    /// then binary search in the base level's arena row) -- no GraphBLAS call.
+    pub fn has_edge(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        Ok(self.current_has(s_idx, t_idx))
+    }
+
+    /// Vertices reachable from `v` by one outgoing edge, as of this point in the commit.
+    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self.row_indices(v_idx)?.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
+    }
+
+    /// Vertices with an outgoing edge to `v`, as of this point in the commit.
+    pub fn neighbours_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+        let v_idx = resolve_vertex(verts, v)?.index();
+        Ok(self.col_indices(v_idx)?.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
+    }
+
+    /// Out-degree of `v`.
+    pub fn degree_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
+        Ok(self.neighbours_out(verts, v)?.len() as u64)
+    }
+
+    /// In-degree of `v`.
+    pub fn degree_in(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<u64> {
+        Ok(self.neighbours_in(verts, v)?.len() as u64)
+    }
+
+    /// Row `r` as it stands now: base row (pure-Rust arena read, newest-wins over levels)
+    /// with this commit's write-set applied. Sorted.
+    fn row_indices(&self, r: u64) -> Result<Vec<u64>> {
+        let mut cols: BTreeSet<u64> = crate::level::levels_row(&self.base, r).into_iter().collect();
+        for (&(_, c), &is_add) in self.writes.range((r, 0)..=(r, u64::MAX)) {
+            if is_add {
+                cols.insert(c);
+            } else {
+                cols.remove(&c);
+            }
+        }
+        Ok(cols.into_iter().collect())
+    }
+
+    /// Column `c` as it stands now: base column via `mxv` on each base level's matrices
+    /// (newest wins; under the shared guard), with this commit's write-set applied. Sorted.
+    fn col_indices(&self, c: u64) -> Result<Vec<u64>> {
+        let mut rows: BTreeSet<u64> = BTreeSet::new();
+        if !self.base.is_empty() {
+            let _read_guard = self.guard.read().expect("relation guard poisoned");
+            // Newest wins across levels: a row decided by a newer level (as add or tombstone)
+            // is not revisited by an older one.
+            let mut decided: BTreeSet<u64> = BTreeSet::new();
+            for level in &self.base {
+                if c >= level.dim() {
+                    continue;
+                }
+                let adds = level_column_or_row(level.adds(), level.dim(), c, Direction::In)?;
+                let tombs = match level.tombstones() {
+                    Some(t) => level_column_or_row(t, level.dim(), c, Direction::In)?,
+                    None => Vec::new(),
+                };
+                for r in tombs {
+                    decided.insert(r);
+                }
+                for r in adds {
+                    if decided.insert(r) {
+                        rows.insert(r);
+                    }
+                }
+            }
+        }
+        for &(_, r) in self.writes_by_col.range((c, 0)..=(c, u64::MAX)) {
+            match self.writes.get(&(r, c)) {
+                Some(true) => {
+                    rows.insert(r);
+                }
+                Some(false) => {
+                    rows.remove(&r);
+                }
+                None => unreachable!("writes_by_col out of sync with writes"),
+            }
+        }
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Vertex-delete cascade (T-021 item #5): records a delete for every edge whose row or
+    /// column is `slot`, so the level this commit produces carries no edge to/from a freed
+    /// slot. O(degree · log changes) plus one column read.
+    pub fn on_vertex_deleted(&mut self, slot: Slot) -> Result<()> {
+        let idx = slot.index();
+        for c in self.row_indices(idx)? {
+            self.record_delete(idx, c);
+        }
+        for r in self.col_indices(idx)? {
+            self.record_delete(r, idx);
+        }
+        Ok(())
+    }
+
+    /// **The Stage 1 commit path for one relation** -- policy: compact after every commit.
     ///
-    /// Takes `self.guard`'s **exclusive** lock around the `dup_to_owned` call -- see the
-    /// struct doc comment for the real, empirically-found hazard this closes. Blocks until
-    /// every reader currently inside `has_edge`/`neighbours` on this relation (or the writer's
-    /// own upcoming [`StructuralRelation::publish`] on the relation this produces) has
-    /// finished, and blocks new ones from starting until this call is done.
-    pub fn to_mutable(&self, ctx: &Context) -> Result<StructuralRelation> {
-        let _write_guard = self.guard.write().expect("relation guard poisoned");
-        Ok(StructuralRelation {
-            matrix: self.matrix.dup_to_owned(ctx)?,
+    /// 1. If nothing changed and the base is already a single level at the current
+    ///    capacity, return it **as is**: O(1), the base `Arc<Level>` is shared with the new
+    ///    snapshot (the design's "old levels are `Arc`-shared; O(#levels) pointer copies").
+    ///    A commit that touches one relation costs the others nothing.
+    /// 2. Otherwise build this commit's level as a Rust CSR from the write-set
+    ///    ([`LevelCsr::from_sorted_writes`], O(changes + dim)), then **merge** it with the
+    ///    base level(s) via [`merge_levels`] -- a k-way Rust merge-join over the base's owned
+    ///    `Ap/Ai` arrays (`PublishedMatrix::arena()`, D-33'', read directly, no FFI) and the
+    ///    new CSR, newest first, tombstones deleting matching entries -- into a *new* CSR at
+    ///    the current capacity (O(nnz + changes + dim)); copy it into GraphBLAS-allocated
+    ///    arenas ([`Level::arenas_from_csr`], O(nnz), a `memcpy`). **All of this runs outside
+    ///    the guard.**
+    /// 3. Take the database-wide **exclusive** guard for **only** [`Level::from_arenas`] --
+    ///    the O(1) container load (`PublishedMatrix::from_arena`), the sole GraphBLAS work on
+    ///    this path. `stats.guarded` accumulates exactly the time spent holding it.
+    /// 4. Return a relation whose level list is `[merged]`. The base levels are not freed or
+    ///    cleared here: they are dropped when the last `Arc` referencing them (a reader's old
+    ///    `Arc<Snapshot>`, or the previous current snapshot) goes away.
+    ///
+    /// Not in this method, by design: `eWiseAdd`/`eWiseMult`/`mxm`/any accumulate on an
+    /// existing matrix; any resize; any clear; any count-of-changes threshold. Stage 2 would
+    /// replace step 2's "merge with every base level" with "push `[new] ++ base` and merge
+    /// only when the tiering policy says so" -- same [`merge_levels`], `older_levels_remain =
+    /// true` for a partial merge -- and keep steps 3-4.
+    pub fn publish(self, epoch: u64, stats: &mut CommitStats) -> Result<PublishedStructuralRelation> {
+        if self.writes.is_empty() && self.base.len() == 1 && self.base[0].dim() == self.capacity {
+            stats.relations_reused += 1;
+            return Ok(PublishedStructuralRelation {
+                levels: self.base,
+                capacity: self.capacity,
+                guard: self.guard,
+            });
+        }
+
+        // --- outside the guard: O(changes) CSR build, O(nnz) merge, O(nnz) memcpy ---
+        let t0 = std::time::Instant::now();
+        let incoming = LevelCsr::from_sorted_writes(self.capacity, epoch, self.writes.iter());
+        let mut inputs: Vec<LevelInput<'_>> = Vec::with_capacity(self.base.len() + 1);
+        inputs.push(LevelInput::from_csr(&incoming));
+        inputs.extend(self.base.iter().map(|l| LevelInput::from_level(l)));
+        let merged = merge_levels(&inputs, self.capacity, epoch, false);
+        debug_assert_eq!(merged.tomb_nnz(), 0, "full compaction leaves no tombstones");
+        stats.merged_nnz += merged.adds_nnz() as u64;
+        stats.changes += incoming.adds_nnz() as u64 + incoming.tomb_nnz() as u64;
+        let arenas = Level::arenas_from_csr(&merged)?;
+        drop(inputs);
+        stats.unguarded += t0.elapsed();
+
+        // --- inside the guard: the O(1) container load, nothing else ---
+        let level = {
+            let t1 = std::time::Instant::now();
+            let _write_guard = self.guard.write().expect("relation guard poisoned");
+            let level = Level::from_arenas(arenas)?;
+            stats.guarded += t1.elapsed();
+            level
+        };
+        stats.relations_merged += 1;
+
+        Ok(PublishedStructuralRelation {
+            levels: vec![Arc::new(level)],
             capacity: self.capacity,
+            guard: self.guard,
         })
     }
+}
+
+/// Where a commit's time went, per `Database::commit` (informational; §24's timing test
+/// reports these). `guarded` is time spent holding the database-wide exclusive guard --
+/// i.e. time during which every reader's GraphBLAS-backed accessor is blocked -- and at
+/// Stage 1 covers only O(1) container loads. `unguarded` is the Rust-side CSR build +
+/// merge + copy for structural relations. Neither includes the caller's mutation closure.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CommitStats {
+    /// Wall time holding the exclusive guard (structural relations only; the not-yet-
+    /// leveled identified/hyper kinds still hold it for their whole dup/publish).
+    pub guarded: std::time::Duration,
+    /// Wall time in the Rust-side build/merge/copy, outside the guard.
+    pub unguarded: std::time::Duration,
+    /// Structural relations republished by merge this commit.
+    pub relations_merged: u32,
+    /// Structural relations whose single base level was reused untouched (no changes).
+    pub relations_reused: u32,
+    /// Total entries in the merged level(s) produced this commit.
+    pub merged_nnz: u64,
+    /// Total net adds + deletes this commit recorded across structural relations.
+    pub changes: u64,
 }
 
 // ---------------------------------------------------------------------------------------
