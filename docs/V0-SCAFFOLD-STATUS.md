@@ -3237,3 +3237,157 @@ and `nodus-core`, adding no new licence/supply-chain surface.
   that doesn't require materialising the tuples just to decide whether to proceed. Not
   attempted here — this pass's job was a correct, honestly-scoped v0 operator, not a
   performance-tuned one (no benchmark numbers are claimed anywhere in this section).
+
+## 23. Two executors, one plan (D-28) — `nodus-algo`
+
+**Scope note.** This is v1 design work (D-28, `docs/design/04-query-and-operators.md` §10,
+`docs/design/decision-log.md`'s D-28 row) built on top of §22's D-27 query builder, per this
+session's owner-directed instructions. §22's honesty caveat applies again here: nothing below
+should be read as "the plan always scheduled this now" — it is recorded exactly as done.
+
+`Query::collect`/`plan::Plan` are pure, read-only transformations over data already produced by
+§22's existing, mutation-free query builder.
+
+### What's built
+
+**1. A real, inspectable plan representation — `crates/nodus-algo/src/plan.rs` (new).**
+`Plan`/`PlanStep`/`Executor`/`StepKind`/`BridgeKind`: `Plan::build(&[PlanOp]) -> Plan` is a
+straight-line (no reordering) translation of a `Query`'s existing `PlanOp` history into D-28's
+two-executor view — every step is tagged `Executor::Algebraic` (GraphBLAS-shaped, set-valued:
+label scan, expand, reach, hyper-expand, co-membership, mask filter, intersect/union) or
+`Executor::Relational` (Rust row-valued: gather's `Bind` bridge aside, project, limit, count,
+the new join), or one of the two explicit `BridgeKind`s. `Plan::pretty_print()` renders an
+indented, human-readable view (including nested operands — see below) for a caller to inspect
+before running anything; `Plan::steps()` gives programmatic access. `Intersect`/`Union`/`Join`
+steps carry their operand's own plan as a `nested: Option<Box<Plan>>`, so the whole tree is
+inspectable, not just the top-level chain.
+
+**Honest gap, flagged in the module doc comment itself, not hidden:** several
+`Executor::Algebraic`-classified steps (label scan, mask filter, intersect, union) compile
+down to a plain Rust `HashSet` operation in today's actual `nodus-algo` implementation (§22),
+not a literal GraphBLAS `eWiseMult`/`vxm` call — that was §22's own documented v0 design
+choice, unchanged by this task. The classification here follows D-28's bound/unbound *shape*
+axis (a vertex-indexed set vs. a row batch), which is what the design doc's own table (§1)
+groups these operators under, not "which crate's function pointer runs it this quarter." This
+is exactly the kind of gap `plan.rs`'s doc comment states explicitly rather than letting a
+reader assume "algebraic" always means "real matrix algebra runs here today."
+
+**2. `Collect`/`Bind` bridges, explicit.**
+- **`Bind`** (set → rows): unchanged behaviour — still happens at `Query::gather`, exactly as
+  §22 built it. This pass adds no new code path for it; `plan::Plan::build` labels the
+  resulting `PlanOp::Gather` step `BridgeKind::Bind` so it's visible on inspection instead of
+  being an opaque type-state change a plan reader can't see.
+- **`Collect`** (rows → set), genuinely new: `Query<RowSet>::collect(self) -> Query<'s,
+  VertexSet>` (`crates/nodus-algo/src/query.rs`) takes an already-gathered/filtered/projected
+  row set's surviving `vertex` field and turns it back into a `HashSet<VertexId>` frontier,
+  recording a new `PlanOp::Collect` step. Infallible (every row's `vertex` is already resolved
+  against the same snapshot). Tested end-to-end in
+  `crates/nodus-algo/tests/golden_queries.rs::collect_bridges_a_row_set_back_to_a_vertex_set_for_further_algebraic_steps`:
+  label-scan → gather → `.collect()` → `.expand("knows", Forward)`, checked against a direct
+  `traversal::expand_frontier` oracle that never touches the row-valued side, plus an assertion
+  that the plan's last three steps are exactly `Bind, Collect, Algebraic` in order.
+
+**3. Hash joins — genuinely new, `crates/nodus-algo/src/join.rs` (new).**
+`hash_join(&Query<RowSet>, &Query<RowSet>, left_key: &str, right_key: &str) -> Result<JoinResult>`:
+a real hash join (build a `HashMap<JoinKey, Vec<&Row>>` from the right side once, probe once
+from the left — `O(|left| + |right|)`, not a nested loop) between two independently-produced
+row sets on a shared key column (column names may differ on each side). **Inner join only** —
+a row with a `Null` key, or no match on the other side, is dropped; documented explicitly in
+`join.rs`'s module doc comment as the one thing skipped (left/right/full-outer), along with why
+(the oracle-differential test is cleanest to state for inner join, and it's what the design
+doc's own examples need). `Value::F64` keys compare by exact bit pattern (`to_bits()`, since
+`f64` has no native `Eq`/`Hash`) — consistent with every other `Value` equality use in this
+crate. `Query<RowSet>::columns()` (new, small accessor) lets `hash_join` validate a requested
+key column was actually gathered, returning `QueryError::UngatheredColumn` (not a panic) if
+not — the same check `.project()` already made. A joined result's plan is the left side's plan
+plus a `PlanOp::Join { left_key, right_key, right_plan }` step, so `plan::Plan::build` renders
+the right operand as a nested sub-plan too.
+
+**Real test, oracle-checked (task's own requirement):**
+`join::tests::hash_join_matches_a_plain_hashmap_oracle_join` builds two independent sub-queries
+(a `person_id` row set gathered from 4 vertices, a `customer_id` row set gathered from 5
+vertices referencing person ids `10, 10, 11, 99, <null>` — covering a duplicate key on the
+right, a miss, and a null key in one fixture) over one shared snapshot, joins them, and checks
+the result against a **plain Rust `HashMap`-based join written independently in the test
+itself** (not calling `hash_join`'s own code) — exact match, plus the expected joined pairs
+spelled out by hand (`(person[0], order[0])`, `(person[0], order[1])`, `(person[1], order[2])`,
+3 rows total; person `12`/`13` and the miss/null orders correctly produce nothing).
+`hash_join_on_ungathered_column_is_a_query_error_not_a_panic` and
+`joined_plan_carries_the_join_op_and_the_right_operand_as_a_nested_plan` cover the error path
+and plan inspection respectively.
+
+### What's deferred, and why (honest, not silent)
+
+- **Filter-before-expand (design doc §2) is not mechanically enforced** — deferred
+  deliberately, per this task's own suggested scope-down, and for a real reason beyond "ran out
+  of time": the design states the rule at the level of a single set-valued *variable* (don't
+  expand a frontier before applying a filter available on it), but this crate's plan is one
+  linear chain over **one accumulating vertex set** with no per-variable binding scope. A
+  `FilterMask` appearing textually after an `Expand` in the op sequence is not necessarily a
+  missed pushdown opportunity — it may be (and often is) a filter on the *destination* set,
+  which is a semantically different query from filtering the *source* set first (property
+  columns are indexed by vertex regardless of when they're read, so pushing a filter across an
+  expand can silently change which vertices are returned, not just how fast they're computed).
+  Automatically reordering here without knowing which set a filter is "really" about would be
+  unsound, not merely un-optimized. A real check needs multi-variable binding scope (which
+  variable a filter's column reads target) plus a cost model to know when pushdown is legal
+  *and* beneficial — neither exists yet. `plan::PlanError` is left as a real but currently
+  uninhabited extension point for exactly this, documented inline in `plan.rs`'s module doc
+  comment rather than silently omitted. Treated as a best-practice builder-ordering convention
+  for now, stated plainly, not enforced.
+- **Left/right/full-outer join forms** are not implemented — inner join only, stated above and
+  in `join.rs`'s own doc comment. An outer form is a small, additive follow-up (pad the
+  unmatched side with an all-`None`-valued row) once there's a concrete caller need; not
+  attempted here because the oracle-differential test this task asked for is cleanest to state
+  exactly for inner join.
+- **No cost-based side selection for the hash join's build side** — always builds from the
+  right operand, never dynamically picks the smaller side. A real cost-based optimizer's job,
+  out of scope for the same "straight-line plan, no reordering" reason `plan::Plan` itself
+  states.
+- **No new statistics/cardinality infrastructure** (degree distributions, label
+  cardinalities) — §10's own text lists this as a separate WS6 item; nothing here adds it.
+
+### Verification, exact commands and results
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.69s
+```
+
+```
+$ cargo test --workspace -- --test-threads=1
+```
+Every pre-existing suite still passes unchanged: `graphblas` 35 passed, `graphblas-sys` 1
+passed, `nodus` 1 passed, `nodus-core` 58 passed, `nodus-store` 40 passed. `nodus-algo`: **21
+passed, 0 failed** (the original 12 golden queries + 1 new golden `Collect`-bridge test in
+`tests/golden_queries.rs`, plus 8 new unit tests in `src/plan.rs`/`src/join.rs`).
+
+```
+$ cargo clippy -p nodus-algo -p nodus-core --all-targets
+```
+Zero new warnings from either crate (one `clippy::single_match` finding was hit and fixed in
+`join.rs`'s own test fixture during development, before this run). The only warnings from the
+combined output are the pre-existing `graphblas`/`graphblas-sys` baseline (`&PathBuf` vs
+`&Path` in `build.rs`, undocumented-unsafe-block lints in generated bindings/macro expansion)
+— identical to every prior section's baseline, none new, none in `nodus-algo`/`nodus-core`.
+
+```
+$ cargo deny check
+...
+advisories ok, bans ok, licenses ok, sources ok
+```
+Same pre-existing informational `shlex`-duplicate-version notice as every other section — no
+new dependencies (`plan.rs`/`join.rs` use only `std` plus this crate's existing `nodus-core`
+dependency).
+
+### Decision-worthy items flagged for whoever reconciles this with `docs/PLAN.md`/design docs
+
+1. The `Executor::Algebraic` classification in `plan.rs` follows the design doc's *logical*
+   bound/unbound grouping, not today's actual GraphBLAS-call-or-not implementation reality for
+   label scan/mask filter/intersect/union (see "Honest gap" above) — worth a real decision on
+   whether/when those v0 operators should be rewritten onto literal `eWiseMult`/masked-`vxm`
+   calls now that a v1 plan layer exists to expose the distinction.
+2. Filter-before-expand enforcement needs multi-variable binding scope this codebase doesn't
+   have yet — a real design question (not attempted here) for whoever takes D-28 further:
+   does v1's planner introduce named bound variables (closer to a real GQL-style multi-pattern
+   query) or keep the single-accumulator shape this pass extends?
