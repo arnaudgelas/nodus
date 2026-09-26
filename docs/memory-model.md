@@ -34,6 +34,12 @@ vendored `libgraphblas`; the bare binary needs `DYLD_FALLBACK_LIBRARY_PATH` poin
 produced it. Generators are pure functions of `(family, parameters, seed)`, so a
 `(kind, edges, seed, policy, commits)` tuple names exactly one measurement.
 
+**The raw records behind every table here are in
+[`docs/measurements/t085/`](measurements/t085/README.md)** — the newline-delimited JSON
+`nodus-bench` emitted, one object per run, each carrying its own machine and build
+description. Nothing in this document was typed by hand from a terminal; every figure can be
+checked against those files.
+
 ## 2. Method
 
 The engine's memory lives in **two heaps**, and that is what makes a component breakdown
