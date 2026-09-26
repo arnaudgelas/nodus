@@ -37,8 +37,31 @@
 //! crate `links = "graphblas"`). An rpath to the OpenMP runtime's directory
 //! is added so tests find `libomp.dylib` without `DYLD_LIBRARY_PATH`.
 
+//! # Sanitizers (`GRAPHBLAS_SANITIZE`, §32)
+//!
+//! `GRAPHBLAS_SANITIZE=thread|address` builds the *vendored C* with the matching
+//! `-fsanitize=` flag (and `-fno-omit-frame-pointer`, `-g`), so that a Rust-side
+//! `-Zsanitizer=thread`/`address` run actually instruments GraphBLAS's own code
+//! rather than treating the dylib as an opaque, uninstrumented blob. Anything
+//! else (including unset) leaves the C build exactly as before. The value is
+//! also hashed into nothing -- use a separate `CARGO_TARGET_DIR` per sanitizer,
+//! because cargo does not know the C build changed shape.
+
 use std::env;
 use std::path::{Path, PathBuf};
+
+/// Resolve `GRAPHBLAS_SANITIZE` into the `-fsanitize=` argument for the C build.
+fn resolve_sanitizer() -> Option<String> {
+    println!("cargo:rerun-if-env-changed=GRAPHBLAS_SANITIZE");
+    match env::var("GRAPHBLAS_SANITIZE").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "none" => None,
+        "thread" | "tsan" => Some("thread".to_string()),
+        "address" | "asan" => Some("address".to_string()),
+        other => panic!(
+            "GRAPHBLAS_SANITIZE={other:?} is not understood; use `thread`, `address`, or leave it unset"
+        ),
+    }
+}
 
 /// Resolved OpenMP decision for the vendored build.
 #[derive(Debug)]
@@ -254,6 +277,20 @@ fn link_vendored(manifest_dir: &PathBuf, _out_dir: &PathBuf) -> PathBuf {
         }
     } else {
         cfg.define("GRAPHBLAS_USE_OPENMP", "OFF");
+    }
+
+    // Sanitizers: instrument the vendored C itself, or a Rust-side -Zsanitizer
+    // run only sees uninstrumented calls into libgraphblas.
+    if let Some(san) = resolve_sanitizer() {
+        let flags = format!("-fsanitize={san} -fno-omit-frame-pointer -g");
+        println!(
+            "cargo:warning=graphblas-sys: vendored GraphBLAS built with -fsanitize={san}"
+        );
+        cfg.define("CMAKE_C_FLAGS", &flags)
+            .define("CMAKE_CXX_FLAGS", &flags)
+            .define("CMAKE_EXE_LINKER_FLAGS", &flags)
+            .define("CMAKE_SHARED_LINKER_FLAGS", &flags)
+            .define("CMAKE_MODULE_LINKER_FLAGS", &flags);
     }
 
     let dst = cfg.build();
