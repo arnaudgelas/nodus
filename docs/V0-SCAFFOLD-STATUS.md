@@ -4702,3 +4702,269 @@ on-disk format change (`nodus-store` untouched, 41 tests unchanged).
    now ~100 ns, so the "N single-vertex calls" concern there is largely moot for the `In`
    direction, but a batched frontier read over the transposed levels is the natural next
    step if profiling ever shows it.
+
+## 30. Analytics on live-induced views (T-070/T-071/T-072) — `nodus-algo`
+
+****, as §24–§28 state, for the level machinery this *reads*; nothing
+here is on the commit path. Commits `b23d158` (graphblas surface), `d58ca96` (view +
+kernels), `62b01d4`/`62ff7be` (tests), `6f7c622` (04 §8), plus this section's commit. Design
+source: `docs/design/04-query-and-operators.md` §8 and `06-concurrency-v1.md` §3/§5 ("open
+snapshot → extract live view → **drop the snapshot** → run on the private copy → remap").
+A previous attempt at this lane stalled and lost its work; this one committed after every
+compiling milestone (five commits before the docs).
+
+### The one thing to know first: LAGraph is not vendored
+
+`vendor/` holds SuiteSparse:GraphBLAS 10.5.1 only. 04 §8's "LAGraph algorithms … ε-equal to
+LAGraph and within 2× of LAGraph" cannot be met literally. What was built instead: **native
+GraphBLAS implementations of the LAGraph formulations** (each kernel's doc comment names
+the LAGraph routine it mirrors), checked ε-equal against **naive Rust oracles** over random
+databases. The "within 2× of LAGraph" target is **unmeasured** — there is no LAGraph here to
+be within 2× of; absolute timings are below.
+
+### T-072 — `LiveView` (`crates/nodus-algo/src/live_view.rs`)
+
+- **What it is.** An owned `Matrix<bool>` over **dense re-indexed live slots**, plus two
+  `Vec<u64>` slot maps per axis (`slot_of_dense`, `dense_of_slot` with a `u64::MAX`
+  sentinel; `SlotMap`). Live = "allocated and not on the vertex allocator's free list" at
+  the snapshot (`VertexSlotAllocator::{slot_count, free_list}`). Binary relations
+  (`LiveView::structural` / `identified` / `relation`) give an `n × n` view; an identified
+  relation's view is its **structural pattern** (parallel edges collapsed — the levels store
+  representative edge ids, not weights). Hyper-relations (`LiveView::hyper(snap, name,
+  &roles)`) give an `n × m` incidence over the **union** of the listed roles; columns are the
+  hyperedge slots with at least one live member in those roles (the edge allocator is shared
+  across relation kinds by D-12, so inducing columns from it would make the view mostly
+  empty). A hyperedge with no member in the listed roles has no column — stated in the doc
+  comment.
+- **How it is built.** (1) `level::levels_entries` — the same Rust newest-wins merge-join
+  the checkpoint writer and `role_matrix_owned` use (D-16'); no FFI, no guard. (2) Re-index;
+  entries touching a non-live slot are dropped (already gone after a cascade; the filter
+  makes the invariant hold by construction). (3) One `Matrix::new` + `GrB_Matrix_build` +
+  `wait`, **under the database-wide guard's shared `read()`**, held for the build only.
+- **How it acquires the guard.** `Snapshot::guard(&self) -> &Arc<RwLock<()>>` — a new,
+  additive accessor in `crates/nodus-core/src/snapshot.rs` (+12 lines), the only way to
+  reach the T-034 lock from outside `nodus-core`. The view clones the `Arc`. That `Arc` is
+  created once per `Database` (`Snapshot::empty`) and threaded forward unchanged, so holding
+  it pins **no level and no epoch**.
+- **No pinning, enforced by type.** Constructors take `&Snapshot` (a view *cannot* clone the
+  caller's `Arc<Snapshot>`); the struct's fields are `Context` (ZST), `Arc<RwLock<()>>`,
+  `Matrix<bool>`, two `SlotMap`s, `nnz`, name, kind, epoch — no reference, no `Arc<Level>`,
+  no `PublishedMatrix`. `LiveView: 'static + Send` is asserted at compile time in
+  `live_view_holds_no_arc_snapshot_and_is_static_send`, which also asserts
+  `Arc::strong_count(&snap)` is 2 (db + test) before *and* after building the view, drops the
+  snapshot, commits, and runs kernels on the view afterwards.
+- **Why it keeps the guard at all — the read-side rule on this build, stated plainly.** §20's
+  finding is that a commit's container publish/dup lifecycle must not overlap *any* other
+  thread's GraphBLAS work on this OpenMP-less build. A kernel's `mxm`/`vxm` on a *private*
+  matrix is such work. So every kernel runs its GraphBLAS calls through
+  `LiveView::with_guard` — the **shared** lock, taken for one bounded stretch (one BFS hop,
+  one CC/PageRank iteration, one `mxm`) and released. Query readers are never blocked
+  (shared/shared); a concurrent commit's O(1) load waits for at most one stretch. The
+  snapshot is not pinned, but the writer's publish step is briefly and repeatedly excluded.
+  This is the honest position until an OpenMP build with per-`GxB_Context` budgets (D-18)
+  lets `with_guard` become a no-op — it is the one place to change. **Found wrong in
+  existing code while doing this:** `comembership::comembership_matrix_set` (§22) runs its
+  `transpose`/`mxm`/`vxm` *unguarded* after `role_matrix_owned` returns — exactly the
+  overlap §20 describes. Not changed here (out of this lane); flagged.
+
+### T-070 — kernels (`crates/nodus-algo/src/analytics.rs`), all native GraphBLAS
+
+Results are `Vec<(slot, value)>`, ascending by slot, **remapped to original vertex slots**;
+`VertexId`s are one `verts.id_from_index(slot)` away. A hyper view is refused with
+`QueryError::ViewNotSquare`; a slot not in the view with `QueryError::SlotNotInView`.
+
+| Kernel | Formulation (LAGraph routine mirrored) | Oracle |
+|---|---|---|
+| `bfs(view, src)` → levels + parents | push `p<¬visited, replace> = q'A` with `GxB_MIN_SECONDI_INT64` (for `vxm`, SuiteSparse's `SECONDI` is the row index `k` of `A(k,j)`, i.e. the frontier vertex — confirmed by the parent oracle; `FIRSTI` would be the always-0 row of `u'`); `parent<p> = p`, `level<p> = k`, `visited<p> = true`, `q = pattern(p)` (`LG_BreadthFirstSearch_SSGrB`, push only) | queue BFS; parent = **smallest-slot** predecessor one level up (deterministic thanks to MIN) |
+| `connected_components(view)` | `S = A ∨ Aᵀ` (read-side `eWiseAdd` on the private copy), then `f = [0..n)`; repeat `w = S·f` (`MIN_SECOND_INT64`), `f = min(f, w)`, `f = f[f]` (`GrB_Vector_extract`, one pointer-jumping step) until `Σf` unchanged. Label = min dense index = **min slot** of the component. FastSV's core step, **not** full FastSV (no grandparent hooking/sampling; `LG_CC_FastSV6`) | union-find |
+| `pagerank(view, {damping, tolerance, max_iterations})` | `LAGr_PageRank` (dangling mass redistributed, not the GAP variant): `teleport = (1−d)/n + d·Σ_dangling r/n`; `r' = teleport·1 + (r ⊙ d/outdeg)'A` via `vxm` with `PLUS` accum, `PLUS_TIMES_FP64` over the BOOL matrix (typecast); `δ = ‖r'−r‖₁` via `MINUS`/`ABS`/reduce | dense power iteration with the identical stopping rule; **L1 < 1e-6 asserted and the iteration counts asserted equal** |
+| `triangle_count(view)` | undirected simple (`A ∨ Aᵀ`, diagonal dropped by `TRIL(−1)`); **`C<L> = L·L`**, `PLUS_PAIR_INT64`, structural mask, `Σ C` — the "Sandia LL" variant (`LAGr_TriangleCount_Sandia_LL`), chosen over `L·Uᵀ` for needing no transpose and one operand | `Σ_{u<v adjacent} |N(u)∩N(v) ∩ (v,∞)|` |
+| `degree_stats(view)` | `GrB_Matrix_reduce_Monoid(PLUS_INT64)` rows (out) and with `GrB_DESC_T0` (in); min/max/mean; **log₂ histogram** (`[0]` = degree 0, `[k]` = `[2^(k−1), 2^k)`) | counts |
+| **weighted SSSP** | **deferred, not built** — no weight matrix exists (D-06: value semirings need an explicit `W_{R,prop}`; the identified relation's UINT64 cells are edge ids). Recorded in 04 §8. | — |
+
+### T-071 — hypergraph kernels (`crates/nodus-algo/src/hyper_analytics.rs`)
+
+- `hyperdegree(view)`: row counts (vertex hyperdegree) and column counts (hyperedge size)
+  of `H`, both with summaries.
+- `s_components(view, s, Side::{Vertices, Hyperedges}, budget)`: `M = H·Hᵀ` (vertices) or
+  `Hᵀ·H` (hyperedges) as `PLUS_PAIR_INT64` counts — **behind the D-13'' cardinality guard**:
+  the estimate is `Σ_e |e|²` (from `H`'s column counts) or `Σ_v d(v)²` (row counts),
+  computed *before* the `mxm` from the view's own reductions (no `extract_tuples` — the §22
+  co-membership form's cheaper-estimate item is what this does), refused with
+  `CardinalityGuardExceeded { estimate, budget }` (default `DEFAULT_BUDGET = 10⁸`). Then
+  `select(VALUEGE, s)` and the same CC kernel (the product is symmetric; no `∨ Aᵀ` step).
+  The D-13'' frontier form was not needed: the guard *is* the design's answer, and the
+  frontier form would not yield the whole partition in one pass anyway.
+- `hyper_clustering(view, budget)`: **2-section (clique-expansion) clustering coefficient**,
+  formula in the doc comment: `N(v) = {u ≠ v : u, v share a hyperedge}`, `cc(v) = |{ {u,w} ⊆
+  N(v) : u ~ w }| / C(|N(v)|, 2)`, 0 if `|N(v)| < 2`. Computed as `G = pattern(offdiag(H·Hᵀ))`,
+  `C<G> = G·G` (`PLUS_PAIR`), `cc(v) = rowsum(C)(v) / (deg(v)(deg(v)−1))` (the two 2s
+  cancel). Guarded twice (`Σ|e|²` for `H·Hᵀ`, `Σ deg_G(v)²` for `G·G`). Stated in the doc
+  comment that this is *not* the Estrada–Rodríguez-Velázquez or Aksoy s-walk coefficient,
+  and that large hyperedges score ≈ 1 by construction.
+
+### Guardrails (06 §2) — read side only, and the grep
+
+Nothing here touches the write/commit path: `nodus-core` changed by **+26 lines** — the
+`Snapshot::guard()` accessor and the two `EdgeIdRaw` scalar trait methods that the widened
+`GraphBlasType` trait requires (never called; no `Scalar<EdgeIdRaw>` exists).
+
+```
+$ git diff 033bcc3 -- crates/nodus-core | grep '^+' | grep -v '^+++' | grep -v '^\+\s*//' | grep -nE 'eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|\.clear\('
+exit=1     (no matches)
+$ git diff 033bcc3 -- crates/nodus-core | grep '^+' | grep -v '^+++' | grep -v '^\+\s*//' | grep -nE 'resize\(|dup_to_owned|\.dup\(|ffi::|GrB_|GxB_|container::publish'
+2:+    unsafe fn scalar_set_element(scalar: ffi::GrB_Scalar, value: Self) -> ffi::GrB_Info {
+3:+        unsafe { ffi::GrB_Scalar_setElement_UINT64(scalar, value.0) }
+6:+    unsafe fn scalar_extract_element(scalar: ffi::GrB_Scalar) -> (ffi::GrB_Info, Self) {
+8:+        let info = unsafe { ffi::GrB_Scalar_extractElement_UINT64(&mut out, scalar) };
+```
+(`grep` on this machine is aliased to `ugrep`; the commands were run with `/usr/bin/grep`.)
+
+Over the **whole** diff (`-- crates`, code lines, comments excluded) the same grep hits, each
+explained: `GrB_Vector_eWiseAdd_BinaryOp`/`eWiseMult` — the new *vector* op wrappers in
+`graphblas/ops.rs` (read-side query operators, 06 §2 guardrail 3 says exactly that); `mxm` ×4
+— `analytics.rs`/`hyper_analytics.rs` on the view's private copies (triangle count,
+`H·Hᵀ`/`Hᵀ·H`, `G·G`); `delta`/`last_delta` — PageRank's L1 convergence change (a scalar,
+not a Δ matrix); `thresholded` — the `select(VALUEGE, s)` of the s-adjacency count (a value
+threshold on a read-side product, not a count-of-changes trigger). No `.clear(`, no
+`resize(`, no `Δ` anywhere in added code. None of the five guardrails is touched: no
+changes-only structure, no count-of-changes trigger, no matrix arithmetic on the write path,
+nothing cleared and reused, no resize.
+
+### `graphblas`/`graphblas-sys` surface added (T-013-style, all safe wrappers over existing FFI)
+
+- `graphblas-sys/build.rs` allow-list +8 vars, `bindings_generated.rs` regenerated
+  (`GRAPHBLAS_SYS_UPDATE_BINDINGS=1`, +24 lines; `bindings_up_to_date` passes): `GrB_ALL`,
+  `GrB_MIN_SECOND_SEMIRING_INT64`, `GxB_MIN_SECONDI_INT64`, `GxB_PLUS_PAIR_INT64`,
+  `GrB_MINUS_FP64`, `GrB_ABS_FP64`, `GrB_TRIL`, `GrB_VALUEGE_INT64`. No new functions (the
+  vector eWise/apply/assign/extract/select/reduce FFI entries were already allow-listed but
+  had no safe wrapper).
+- `graphblas/ops.rs` (+306): `mxv_mixed`/`vxm_mixed` (independent operand types — GraphBLAS
+  typecasts a BOOL pattern against INT64/FP64 vectors; the existing `mxv`/`vxm` force one
+  type), `vector_ewise_add_binaryop`, `vector_ewise_mult_binaryop`, `vector_apply`,
+  `vector_assign_scalar`/`vector_assign` (`GrB_ALL`), `vector_extract_indices`,
+  `vector_select`, `vector_reduce_to_scalar`, `matrix_reduce_to_vector`, and the constants
+  above. `lib.rs` (+72): `GraphBlasType::{scalar_set_element, scalar_extract_element}` in the
+  type macro, `Scalar::{set_element, extract_element}` (`GrB_NO_VALUE` → `None`).
+  `descriptor.rs` (+15): `Descriptor::set_replace`.
+- Every new `unsafe` block carries a SAFETY comment; the clippy baseline is unchanged
+  (below).
+
+### Tests (`crates/nodus-algo/tests/analytics.rs`, 16 tests, 965 lines)
+
+Random databases are built through real `Database::commit`s: `n` vertices, then `commits`
+commits of `ops` operations (adds incl. ~8 % self-loops, removes, identified parallel edges
+with per-id removal, and in 15 % of commits a **vertex deletion** = cascade
+`on_vertex_deleted` + `VertexSlotAllocator::free`), under both `EveryCommit` and
+**`SizeTiered { fanout: 3, min_levels: 3 }`**, for both `Structural` and `Identified`, at
+sizes `(n, commits, ops)` ∈ {(0,2,0), (1,3,4), (6,4,8), (25,6,30), (80,8,120)} — the empty
+relation, the single vertex (which sometimes gets deleted → empty view), disconnected
+components, self-loops, tombstoned edges across ≥ 2 levels (asserted ≥ 2 levels live under
+tiering for `n ≥ 25`). Each oracle suite runs ≥ 30 such databases (20 cases × 2–3 reps):
+
+- `live_view_pattern_matches_reference_across_seeds_and_policies` (60 views: live slots,
+  nnz, full pattern), `live_view_holds_no_arc_snapshot_and_is_static_send` (T-072's
+  enforcement), `live_view_errors_for_unknown_names_and_hyper_kernels_refuse_square_views`.
+- `oracle_bfs_levels_and_parents_across_seeds` (≤ 4 sources per db), `oracle_connected_
+  components_across_seeds`, `oracle_pagerank_within_1e6_l1_across_seeds` (L1 < 1e-6, equal
+  iteration counts, Σ = 1), `oracle_triangle_count_across_seeds` (≥ 10 graphs with
+  triangles), `oracle_degree_stats_across_seeds`, `hand_built_graph_self_loop_and_two_
+  components` (exact expected outputs incl. parents, histogram, PageRank ordering),
+  `empty_and_single_vertex_relations`.
+- T-071 on random hypergraphs (2 roles, create/remove members/delete hyperedges/delete
+  vertices over several commits, both policies, 40 databases): `oracle_hyperdegree_and_view_
+  pattern_across_seeds`, `oracle_s_components_both_sides_across_seeds` (s ∈ {1,2,3}, both
+  sides, vs a min-label relaxation oracle), `oracle_two_section_clustering_across_seeds`,
+  `hyper_guard_refuses_with_an_estimate_and_frontier_size_bounds_it` (estimate == Σ|e|²).
+- `kernels_run_concurrently_with_commits_and_still_match_the_snapshot_they_were_built_from`:
+  a writer thread does 40 commits × 20 adds while an analyst thread runs CC/PageRank/TC/BFS
+  6 rounds on a view whose `Arc<Snapshot>` was dropped — every result equals the oracle of
+  the snapshot the view came from; no crash (the `with_guard` discipline above).
+- `timing_analytics_at_scale` (below).
+
+### Timings (release, this machine, single run; `NODUS_TIMING_LARGE=1` for the second block)
+
+Random directed graphs, `edges` `add_edge` calls over `vertices` (a few collapse as
+duplicates), one bulk commit, view built from a fresh snapshot, then each kernel once.
+
+```
+$ NODUS_TIMING_LARGE=1 cargo test --release -p nodus-algo --test analytics -- --test-threads=1 --nocapture timing_analytics
+[timing] edges=100000 vertices=10000 nnz=99962 (profile: release)
+[timing] view build (merge + build + wait): 1.047042ms
+[timing] BFS from slot 0: 2.286834ms (reached 10000, max level 6)
+[timing] CC (incl. symmetrise): 3.064917ms (1 components)
+[timing] PageRank: 11.764042ms (17 iterations, last delta 4.365e-10)
+[timing] triangle count: 3.752583ms (1320 triangles)
+[timing] degree stats: 1.191042ms (out max 23, mean 9.996)
+[timing] edges=1000000 vertices=100000 nnz=999955 (profile: release)
+[timing] view build (merge + build + wait): 8.642333ms
+[timing] BFS from slot 0: 11.338583ms (reached 99991, max level 7)
+[timing] CC (incl. symmetrise): 24.050625ms (1 components)
+[timing] PageRank: 92.037084ms (17 iterations, last delta 4.346e-10)
+[timing] triangle count: 34.812667ms (1337 triangles)
+[timing] degree stats: 10.945833ms (out max 26, mean 10.000)
+```
+
+| release | view build | BFS | CC | PageRank (17 it., tol 1e-9) | TC | degrees |
+|---|---|---|---|---|---|---|
+| 10⁵ edges / 10⁴ vertices | 1.05 ms | 2.29 ms | 3.06 ms | 11.8 ms | 3.75 ms | 1.19 ms |
+| 10⁶ edges / 10⁵ vertices | 8.64 ms | 11.3 ms | 24.1 ms | 92.0 ms | 34.8 ms | 10.9 ms |
+
+Reading these honestly: every kernel scales ~linearly from 10⁵ to 10⁶ (×8–11), the view
+build is ~1 % of a PageRank, and the guard round-trips per iteration (17 for PageRank, 7
+hops for BFS, a handful for CC) are invisible at this granularity. These are single-threaded
+numbers on an OpenMP-less build with no push/pull switching; they are **not** compared to
+LAGraph (not vendored). The whole 16-test suite runs in 2.4 s (debug) with the 10⁵ timing
+included; the 10⁶ block is gated behind `NODUS_TIMING_LARGE=1` and the timing test alone
+takes 0.67 s in release with both blocks.
+
+### Verification actually run (at the final commit)
+
+```
+$ cargo test --workspace -- --test-threads=1
+test result: ok. 39 passed   (graphblas)             test result: ok. 1 passed (matrix_ffi_roundtrip)
+test result: ok. 1 passed    (graphblas-sys bindings_up_to_date -- regenerated snapshot matches)
+test result: ok. 8 passed    (nodus-algo lib)        test result: ok. 13 passed (nodus-algo golden_queries)
+test result: ok. 16 passed   (nodus-algo analytics -- new)
+test result: ok. 109 passed  (nodus-core, unchanged) test result: ok. 41 passed (nodus-store, unchanged)
+
+$ cargo clippy --workspace --all-targets
+   4 warning: writing `&PathBuf` instead of `&Path` ...      (graphblas-sys build.rs, baseline)
+   6 warning: unsafe block missing a safety comment          (1 generated bindings + 4 macro + 1 ffi test, baseline)
+```
+Identical to the baseline taken at `033bcc3` before any change (same seven summary lines);
+**zero warnings from `nodus-algo`/`nodus-core`** (one `clippy::map_entry` in the new test's
+oracle was fixed before the docs commit).
+
+```
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+```
+No new dependencies.
+
+### Caller-visible changes
+
+Additive only: `nodus_algo::{LiveView, SlotMap, ViewKind}`, `analytics::*`,
+`hyper_analytics::*` (re-exported at the crate root), `QueryError::{SlotNotInView,
+ViewNotSquare}`; `nodus_core::Snapshot::guard`; the `graphblas` items listed above.
+`GraphBlasType` gained two required methods — any out-of-tree implementor (there is one,
+`EdgeIdRaw`, updated) must add them. No on-disk format change; `nodus-store` untouched.
+
+### Deferred / decision-worthy (flagged, not edited into `docs/PLAN.md`)
+
+1. **Weighted SSSP** — needs a weight matrix materialised from a property column; not built.
+2. **"Within 2× of LAGraph"** — unmeasurable without LAGraph; either vendor LAGraph
+   (licence check first: BSD-2, fine) or drop the clause from 04 §8.
+3. **`with_guard` on kernels** excludes the writer's publish for one iteration at a time on
+   this build; the OpenMP question (§20's correction) is now also the analytics-throughput
+   question. `comembership_matrix_set`'s unguarded `mxm` (§22) should adopt the same
+   discipline.
+4. **CC is min-label + one pointer jump, not full FastSV**: O(log n)-ish rounds on the graphs
+   tested; a long path still costs O(diameter) rounds without hooking. Fine at 10⁶ random
+   edges (below); revisit if a real dataset has huge diameter.
+5. **The hyper view's column set** is induced from the incidence (hyperedges with a live
+   member in the listed roles), not from the shared edge allocator — a memberless hyperedge
+   is invisible to T-071. If a catalog ever records "hyperedges of type T" separately, the
+   view could switch to it.
+6. **Log₂ degree histogram** rather than a per-degree count — a per-degree vector is
+   O(max degree); if a caller wants exact counts the per-vertex degrees are returned too.
