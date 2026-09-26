@@ -1127,6 +1127,25 @@ impl PublishedIdentifiedRelation {
         Ok(crate::level::levels_value(&self.levels, s_idx, t_idx).map(|raw| EdgeId::from_raw(raw.0)))
     }
 
+    /// The same as [`Self::representative`], but read through GraphBLAS
+    /// (`PublishedMatrix::extract_element` on the compacted level's `UINT64` matrix, under the
+    /// shared `guard`) rather than the arena: exercises the container-loaded matrix itself.
+    /// Tests use it to confirm the published matrix agrees with the side tables; no query
+    /// path needs it.
+    pub fn matrix_representative(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Option<EdgeId>> {
+        let s_idx = resolve_vertex(verts, s)?.index();
+        let t_idx = resolve_vertex(verts, t)?.index();
+        let level = self.compacted();
+        if s_idx >= level.dim() || t_idx >= level.dim() {
+            return Ok(None);
+        }
+        let _read_guard = self.guard.read().expect("relation guard poisoned");
+        Ok(level
+            .adds()
+            .extract_element(s_idx, t_idx)?
+            .map(|raw| EdgeId::from_raw(raw.0)))
+    }
+
     /// All edges `s -> t` (empty if none).
     pub fn edges_between(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Vec<EdgeId>> {
         let s_idx = resolve_vertex(verts, s)?.index();
