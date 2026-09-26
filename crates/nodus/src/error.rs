@@ -82,6 +82,17 @@ pub enum Error {
         /// What was wrong.
         message: String,
     },
+    /// A vertex or hyperedge is not in the [`crate::analytics::LiveView`] a kernel was asked
+    /// to run on: it was not live at the snapshot the view was induced from (or, for a hyper
+    /// view, plays none of the listed roles). `slot` is the view slot when the engine caught
+    /// it, `None` when the facade did (an id with no slot in the view at all).
+    NotInView {
+        /// The view slot, when the engine reported one.
+        slot: Option<u64>,
+    },
+    /// A vertex-graph kernel (BFS/components/PageRank/triangles/degrees) was run on a
+    /// hyper-relation incidence view, or a hypergraph kernel on a binary-relation view.
+    ViewNotSquare,
     /// An engine-level failure underneath the API (a GraphBLAS status other than success).
     /// Not caller-actionable; see the module doc comment for why this is a string.
     Internal(String),
@@ -107,6 +118,11 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "I/O error: {e}"),
             Error::Checkpoint(m) => write!(f, "checkpoint error: {m}"),
             Error::Hif { stage, message } => write!(f, "HIF import rejected at stage {stage:?}: {message}"),
+            Error::NotInView { slot: Some(s) } => write!(f, "slot {s} is not in the live view"),
+            Error::NotInView { slot: None } => write!(f, "id is not in the live view"),
+            Error::ViewNotSquare => {
+                write!(f, "this kernel needs a square (vertex x vertex) view; use the hypergraph kernels for an incidence view")
+            }
             Error::Internal(m) => write!(f, "internal engine error: {m}"),
         }
     }
@@ -196,10 +212,10 @@ impl From<QueryError> for Error {
             QueryError::CardinalityGuardExceeded { estimate, budget } => {
                 Error::CardinalityGuardExceeded { estimate, budget }
             }
-            // T-070/T-072 analytics errors (§30). The facade does not surface `LiveView` or
-            // the kernels yet, so neither can reach a caller through it; when analytics are
-            // added to the facade these get their own variants rather than this catch-all.
-            QueryError::SlotNotInView(_) | QueryError::ViewNotSquare => Error::Internal(e.to_string()),
+            // T-070/T-072 analytics errors (§30/§34). Analytics are public through
+            // `crate::analytics`, so these are caller-actionable and get real variants.
+            QueryError::SlotNotInView(slot) => Error::NotInView { slot: Some(slot) },
+            QueryError::ViewNotSquare => Error::ViewNotSquare,
         }
     }
 }

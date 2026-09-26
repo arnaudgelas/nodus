@@ -74,12 +74,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod analytics;
 pub mod database;
 pub mod error;
 pub mod hif;
 pub mod query;
 pub mod snapshot;
 
+pub use analytics::{
+    Bfs, DegreeStats, DegreeSummary, HyperClustering, HyperDegrees, LiveView, PageRank, PageRankOptions,
+    SComponents, Side,
+};
 pub use database::{label_column, Database, RelationKind, WriteTxn, LABEL_COLUMN_PREFIX};
 pub use error::{Error, Result};
 pub use hif::{import_hif, import_hif_str, HifImport};

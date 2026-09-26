@@ -151,6 +151,18 @@ impl Snapshot {
         Ok(self.core.edge_allocator().resolve(e)?.index())
     }
 
+    /// The live hyperedge at slot `index`, if any. The inverse of
+    /// [`Snapshot::hyperedge_slot_of`]; `EdgeId`s are shared by identified edges and
+    /// hyperedges (D-12), so a returned id is only a hyperedge if the slot came from a
+    /// hyper-relation's incidence.
+    pub fn hyperedge_at_slot(&self, index: u64) -> Option<EdgeId> {
+        let alloc = self.core.edge_allocator();
+        if index as usize >= alloc.slot_count() || alloc.free_list().contains(&index) {
+            return None;
+        }
+        Some(alloc.id_from_index(index))
+    }
+
     // --- labels and properties ----------------------------------------------------------
 
     /// Whether `v` carries `label`.

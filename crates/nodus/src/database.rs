@@ -417,6 +417,58 @@ impl WriteTxn {
         })
     }
 
+    /// **T-025 bulk load.** Adds every `(src, dst)` pair to structural relation `relation` in
+    /// one pass: both endpoints of every pair are resolved, the batch is sorted and
+    /// deduplicated, the level's dimension is grown once, and the pairs go into this
+    /// transaction's write-set in ascending order. Returns how many pairs were not already
+    /// present.
+    ///
+    /// This is the path an importer should use. It is not a different storage path: the
+    /// write-set is the same one [`WriteTxn::add_edge`] fills, and the commit builds **one
+    /// new level** from it (06 section 2 -- nothing is accumulated into an existing matrix,
+    /// nothing is resized in place, nothing is cleared). What it saves is per-edge overhead:
+    /// one existence probe instead of two, one capacity check for the batch instead of one
+    /// per edge, and ascending insertion order into the write-set's `BTreeMap` instead of
+    /// whatever order the caller had. See `docs/V0-SCAFFOLD-STATUS.md` section 34 for the
+    /// measured speedup at 10^5 and 10^6 edges.
+    pub fn add_edges_batch(&mut self, relation: &str, edges: &[(VertexId, VertexId)]) -> Result<usize> {
+        self.expect_kind(relation, RelationKind::Structural)?;
+        let w = self.w()?;
+        let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(edges.len());
+        {
+            let verts = w.vertex_allocator();
+            for &(s, t) in edges {
+                pairs.push((verts.resolve(s)?.index(), verts.resolve(t)?.index()));
+            }
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        Ok(w.structural_mut(relation).expect("declared").add_edges_sorted_slots(&pairs))
+    }
+
+    /// **T-025 bulk load, hyperedges.** Creates one hyperedge per entry of `hyperedges`, each
+    /// entry being the same `(role, members)` list [`WriteTxn::add_hyperedge`] takes, with a
+    /// single allocator borrow for the whole batch. Returns the new ids in order.
+    /// Same guardrails as [`WriteTxn::add_edges_batch`].
+    pub fn add_hyperedges_batch(&mut self, hyper: &str, hyperedges: &[&[(&str, &[VertexId])]]) -> Result<Vec<EdgeId>> {
+        self.expect_kind(hyper, RelationKind::Hyper)?;
+        let w = self.w()?;
+        with_allocators(w, |w, verts, edges| {
+            let rel = w.hyper_mut(hyper).expect("declared");
+            let mut out = Vec::with_capacity(hyperedges.len());
+            for members in hyperedges {
+                let e = rel.create_hyperedge(edges).map_err(|e| Error::from(e).with_hyper(hyper))?;
+                for (role, vs) in members.iter() {
+                    for &v in vs.iter() {
+                        rel.add_member(verts, edges, e, role, v).map_err(|e| Error::from(e).with_hyper(hyper))?;
+                    }
+                }
+                out.push(e);
+            }
+            Ok(out)
+        })
+    }
+
     /// Removes the structural edge `s -> t` from `relation`. Returns `false` if absent.
     pub fn remove_edge(&mut self, relation: &str, s: VertexId, t: VertexId) -> Result<bool> {
         self.expect_kind(relation, RelationKind::Structural)?;

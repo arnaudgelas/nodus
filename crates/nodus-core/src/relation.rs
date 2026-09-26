@@ -554,6 +554,34 @@ impl WorkingStructuralRelation {
         Ok(true)
     }
 
+    /// **T-025 bulk load.** Records an entire, already **sorted and deduplicated** COO batch
+    /// of `(src slot, dst slot)` pairs in one pass: the capacity is grown once for the whole
+    /// batch and each pair costs one existence probe plus one `record_add`, instead of
+    /// `add_edge`'s per-edge id resolution, per-edge capacity check and second probe.
+    /// Returns how many pairs were not already present.
+    ///
+    /// The caller must have resolved the slots (`VertexSlotAllocator::resolve`) and sorted
+    /// and deduplicated the pairs; `debug_assert` checks the ordering.
+    ///
+    /// **06 §2 guardrails.** This writes only into *this commit's write-set*, exactly as
+    /// `add_edge` does; [`Self::publish`] then builds **one new peer level** from it. No
+    /// existing matrix is accumulated into, nothing is resized, nothing is cleared, and the
+    /// write-set is still consumed once and dropped with the working copy.
+    pub fn add_edges_sorted_slots(&mut self, pairs: &[(u64, u64)]) -> usize {
+        debug_assert!(pairs.windows(2).all(|w| w[0] < w[1]), "batch must be sorted and deduplicated");
+        let Some(&(last_s, _)) = pairs.last() else { return 0 };
+        let max_col = pairs.iter().map(|&(_, t)| t).max().unwrap_or(0);
+        self.ensure_capacity(last_s.max(max_col) + 1);
+        let mut added = 0;
+        for &(s, t) in pairs {
+            if !self.levels.contains(s, t) {
+                added += 1;
+            }
+            self.levels.record_add(s, t, true);
+        }
+        added
+    }
+
     /// Removes edge `s -> t` if present. Returns `true` if it was actually removed.
     /// O(log changes) -- a `BTreeMap` entry, resolved against the base at merge time; no
     /// rebuild, no `removeElement`.
