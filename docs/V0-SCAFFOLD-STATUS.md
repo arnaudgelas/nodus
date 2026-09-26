@@ -3391,3 +3391,330 @@ dependency).
    have yet — a real design question (not attempted here) for whoever takes D-28 further:
    does v1's planner introduce named bound variables (closer to a real GQL-style multi-pattern
    query) or keep the single-accumulator shape this pass extends?
+
+## 24. Immutable levels per relation, Stage 1 (D-15'/D-16') — `nodus-core`, `graphblas`
+
+**Design source:** `docs/design/06-concurrency-v1.md` §2 ("Immutable levels per relation (D-15',
+D-16')") and `docs/design/decision-log.md` rows D-14, D-15', D-16', D-17, D-34 — as they stand on
+`main`, not on this branch. This section records what was built for its **Stage 1** — the level-
+list snapshot with policy = *compact after every commit* — exactly as done. Stage 2 (size-tiering
++ the tombstone newest-wins read path) is **not built**, by instruction.
+
+### The five hard guardrails — how each one is met, and demonstrated
+
+The design doc lists five requirements ("an implementation that needs to break one must stop
+and raise it, not work around it"). None needed breaking. Where each lives in code:
+
+1. **No structure whose sole content is "pending changes to a base."** `Level`
+   (`crates/nodus-core/src/level.rs`) is complete, first-class data: `adds` + `tombstones`
+   (both `PublishedMatrix<bool>`), `epoch`, `dim`. A relation's state is `Vec<Arc<Level>>`,
+   newest first; a merge emits a *new peer level* that replaces its inputs. There is no base
+   field anywhere. The one thing that could be mistaken for a delta — `WorkingStructuralRelation
+   ::writes`, a `BTreeMap<(row, col), bool>` — is **a single transaction's uncommitted
+   write-set** (what every WAL database has between "closure ran" and "commit published"): not
+   a matrix, not same-dimension with anything, never accumulated across commits, never
+   synchronized into anything; consumed once by `publish` to build a peer level and dropped. in that type's doc comment.
+2. **No trigger expressed as a configurable count of pending changes.** There is no count and no
+   knob: `WorkingStructuralRelation::publish` merges on every commit, unconditionally. The only
+   policy variable a Stage 2 would introduce is *level count/size* (tiering), which is where
+   `merge_levels`' `older_levels_remain` parameter already points.
+3. **No matrix-matrix addition/subtraction on the write path.** Compaction is
+   `level::merge_levels`, a k-way Rust merge-join over sorted CSR rows read straight off
+   `PublishedMatrix::arena()`'s `Ap/Ah/Ai` (D-33'', no FFI). **Demonstrated, not asserted:**
+   `git diff 1b65d86 -- crates | grep '^+' | grep -vE '^\+\s*(///|//!|//)' | grep -nE
+   'eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|clear\('` over the *code* lines of this task's
+   whole diff returns **nothing** (exit 1). Including comment lines it returns exactly three
+   doc-comment lines, each saying these operations are absent. A second grep for
+   `resize\(|dup_to_owned|\.dup\(|ffi::|GrB_|GxB_` over the added `nodus-core` code lines also
+   returns nothing: the write path in `nodus-core` makes **no GraphBLAS call at all** except
+   through `Level::from_arenas` → `PublishedMatrix::from_arena` (the O(1) container load).
+4. **Nothing "cleared after sync."** Inputs to a merge are `Arc<Level>`s; the new snapshot
+   holds only the merged level; the old ones drop when their last `Arc` (an old reader's
+   `Arc<Snapshot>`, or the previous current snapshot) goes away. No `clear`, no reuse.
+5. **No "resize an existing matrix to add a node."** `WorkingStructuralRelation::ensure_capacity`
+   is *only a number* (`capacity` doubles per D-10'); the level this commit emits is created at
+   the new `dim`; base levels stay at theirs and remain valid because every index they hold is
+   below it (`level::tests::merge_grows_dimension_without_touching_inputs`).
+
+**Anything that made me want to break one?** Two moments, neither acted on: (a) the incoming
+per-commit level's `Ap` array is `dim + 1` words (a sparse CSR's row pointers are sized to the
+dimension, not the change count) — a hypersparse `Ah` form would make it strictly O(changes);
+it's a memset-speed pass and irrelevant while every commit merges anyway, so stated in
+`LevelCsr::from_sorted_writes`' doc rather than "fixed"; (b) it would have been *shorter* to
+build the incoming level as a `Matrix<bool>` via `set_element` and let GraphBLAS unload it —
+that is not a guardrail violation but it is an owned mutable matrix on the write path, which
+Stage 1's point is to not have; the Rust CSR + `CsrArena::from_csr` route was built instead.
+
+### What's built
+
+**`crates/graphblas`** (two additions, plus one allow-listed symbol):
+
+- `CsrArena::from_csr(nrows, ncols, ap, ai, ax, iso)` — a sparse, row-major, non-jumbled arena
+  from Rust slices. The arrays are copied (one `memcpy` each) into memory allocated by
+  **GraphBLAS's own arena-0 `malloc`**, obtained once per process via
+  `GrB_Global_get_VOID(GrB_GLOBAL, ..., GxB_ARENA_MALLOC)` and cached in a `OnceLock`
+  (`graphblas_malloc_fn`). This keeps `CsrArena`'s existing invariant — every array is freed
+  by handing it back through `GxB_Vector_load(GrB_DEFAULT)` + `GrB_Vector_free` — literally
+  true for merged arrays too, and means `unpublish`'s ownership transfer works on them
+  unchanged (`container::tests::from_csr_arrays_survive_unpublish_ownership_transfer`). After
+  the first call this phase makes **no GraphBLAS call**. Index arrays are stored 64-bit; the
+  container load accepts either width per array (`GB_load_from_container.c` reads
+  `p_is_32`/`i_is_32` from the vector types it is given), confirmed by the tests. Input is
+  validated (`GrB_INVALID_VALUE` on inconsistent `Ap`/`Ai`/`Ax`; debug-asserted sorted rows).
+- `PublishedMatrix::from_arena(arena)` — the tail of `publish` split out: four read-only
+  `GxB_Vector_load`s, one `GxB_load_Matrix_from_Container`, one `GrB_Matrix_wait`, the three
+  `GrB_Matrix_get_INT32` invariant checks. Its cost does not depend on `nnz`. `publish` now
+  calls it, so there is one copy of the load code.
+- `graphblas-sys/build.rs` allow-lists `GrB_Global_get_VOID`; `bindings_generated.rs`
+  regenerated (`GRAPHBLAS_SYS_UPDATE_BINDINGS=1 cargo build -p graphblas-sys`; +7 lines);
+  `tests/bindings_up_to_date.rs` passes.
+
+**`crates/nodus-core/src/level.rs`** (new):
+
+- `Level { adds, tombstones: Option<PublishedMatrix<bool>>, epoch, dim }`. `tombstones` is an
+  `Option` so the common "no tombstones" case (every stored level at Stage 1) pays no container
+  load; `None` means exactly "empty tombstone matrix" — semantically the design doc's `Level`.
+- `LevelCsr` — a level before publication (Rust `Vec<u64>` CSR pairs for adds and tombstones,
+  disjoint by construction). `LevelCsr::from_sorted_writes` builds one from a commit's net
+  write-set in O(changes + dim).
+- `Level::arenas_from_csr` (allocate + memcpy, no FFI) and `Level::from_arenas` (the O(1)
+  loads) — deliberately two steps so the caller can hold the guard around only the second.
+- `RowSource` — borrowed sorted-row access over either a published arena (sparse *or*
+  hypersparse, `Ah` binary-searched) or a Rust CSR; `LevelInput` pairs an adds and a tombstone
+  source. This is the one abstraction the merge reads through, so an input level can be
+  already-published or still Rust-side without the merge caring.
+- **`merge_levels(inputs, dim, epoch, older_levels_remain) -> LevelCsr`** — the compaction.
+  Per row, k cursors; the smallest pending column is decided by the **newest level mentioning
+  it** (add → emitted; tombstone → dropped, and carried into the output only if
+  `older_levels_remain`, the standard LSM rule). O(Σ nnz + k·dim); no hashing, no sorting, no
+  GraphBLAS. `levels_contain`/`levels_row` are the newest-wins point/row lookups the writer
+  uses (pure Rust); at Stage 1 they see one level.
+
+**`crates/nodus-core/src/relation.rs`** (structural relations only — see scope below):
+
+- `PublishedStructuralRelation` is now `{ levels: Vec<Arc<Level>>, capacity, guard }`. Same
+  public read API (`has_edge`/`neighbours_*`/`degree_*`/`capacity`/`matrix`), plus `levels()`.
+  **The read path reads the single compacted level** (`compacted()`, debug-asserting
+  `len == 1 && tombstones.is_none()`); the multi-level newest-wins read loop is Stage 2.
+  `matrix()` returns the compacted level's adds, so `nodus-store`'s checkpoint writer and
+  `traversal.rs`'s `StructuralExpand` impl are unchanged.
+- `PublishedStructuralRelation::to_working()` replaces T-034's `to_mutable()`: **O(#levels)
+  `Arc` clones, no `GrB_Matrix_dup`, no copy.**
+- **`WorkingStructuralRelation`** (new) — what `WorkingSnapshot::structural_mut` now returns.
+  Same method names as `StructuralRelation` (`add_edge`/`remove_edge`/`has_edge`/
+  `neighbours_out`/`neighbours_in`/`degree_*`/`on_vertex_deleted`/`capacity`), so every existing
+  mutation closure in `nodus-core`/`nodus-algo`/`nodus-store` compiles unchanged. Holds the
+  base `Vec<Arc<Level>>` (read in place) and the commit's net write-set (`BTreeMap<(row,col),
+  bool>` + a `(col,row)` index for column reads). Reads: write-set first, then base — rows by
+  pure-Rust arena binary search, columns by `mxv` on the base level under the *shared* guard.
+- **Op recording, not diffing (the choice the task asked to document):** the two candidates
+  were (a) mutate a dup'd matrix and diff it against the base afterwards, or (b) record the
+  closure's ops. (a) is O(nnz) twice (dup, diff) — exactly the O(state) commit Stage 1 exists
+  to remove. (b) is O(changes) by construction: each `add_edge`/`remove_edge` is one `BTreeMap`
+  op; `publish` walks the map once, already sorted, into a CSR. The write-set is kept *net*:
+  an add of a base-present pair cancels a pending delete (no entry), a delete of a base-absent
+  pair cancels a pending add — so `true` always means "absent in base, present after" and
+  `false` "present in base, absent after"; the produced level's adds and tombstones are
+  disjoint and every tombstone shadows a real edge.
+- **`WorkingStructuralRelation::publish(epoch, stats)` — the Stage 1 commit path:**
+  1. No changes and base is one level at the current capacity → **return the base `Arc<Level>`
+     as is** (O(1); the design's "old levels are `Arc`-shared, O(#levels) pointer copies"). A
+     commit touching one relation costs the others nothing; the oracle test asserts this via
+     `CommitStats::relations_reused`, and `untouched_relation_reuses_the_same_arc_level...`
+     via `Arc::ptr_eq`.
+  2. Else, **outside the guard:** `LevelCsr::from_sorted_writes` (O(changes + dim)),
+     `merge_levels([incoming, base…])` (O(nnz + changes + dim)), `Level::arenas_from_csr`
+     (O(nnz) memcpy into GraphBLAS-malloc'd arrays).
+  3. **Inside the exclusive guard:** `Level::from_arenas` — the O(1) container load(s). Only
+     this. `CommitStats::guarded` measures exactly the time the guard is held.
+  4. Return `[merged]`. Nothing freed or cleared; the base drops when unreferenced.
+  A design detail stated plainly: under compact-every-commit the incoming per-commit level is
+  merged *directly from its Rust CSR* (one `RowSource::Rust` input) rather than first being
+  container-loaded as a `Level` and then re-read — one guarded load per touched relation per
+  commit instead of two or three. Stage 2's "append without compacting" would publish that same
+  `LevelCsr` through the same `Level::arenas_from_csr`/`from_arenas` pair the merged output
+  already uses on every commit, so that constructor is exercised today.
+- `StructuralRelation` (the standalone owned-matrix type) is **unchanged** in API and tests;
+  it is what callers still construct and pass to `insert_structural`, which adopts its entries
+  as the creating commit's write-set (`WorkingStructuralRelation::from_relation`, one
+  `extractTuples`, O(its nnz), under the shared guard). `StructuralRelation::publish` gained an
+  `epoch` parameter and wraps the published matrix as a one-level relation; `entries()` added.
+- `CommitStats { guarded, unguarded, relations_merged, relations_reused, merged_nnz, changes }`
+  and `Database::commit_with_stats` (`commit` is unchanged and wraps it);
+  `WorkingSnapshot::publish_with_stats`; `Snapshot::epoch()` (commit count; levels are stamped
+  with it).
+
+### Scope: which relation kinds got the full treatment
+
+- **`StructuralRelation`: fully on levels** — published form, working form, commit path,
+  merge, tests. Done first and fully, per instruction.
+- **`IdentifiedRelation`, `HyperRelation`: NOT moved.** Still T-034's `to_mutable` (real
+  `GrB_Matrix_dup`, O(nnz)) + `container::publish` (O(nnz)) on every commit, both under the
+  exclusive guard — so a database with a large identified or hyper relation still pays O(its
+  state) per commit *for that relation*, and its readers are blocked for that long. The same
+  `Level`/`merge_levels`/`from_csr` machinery applies (an identified relation's matrix is a
+  non-iso `UINT64` CSR — `CsrArena::from_csr` already takes a per-entry `ax`; a hyper-relation
+  is one BOOL level list per role). `CommitStats::guarded` for those kinds therefore reflects the
+  old O(nnz) cost; the timing below is for structural relations only.
+
+### Measured commit latency and guarded fraction (informational, this machine, single run each)
+
+`snapshot::tests::timing_commit_latency_and_guarded_fraction_at_scale`: a relation of N edges
+over N/10 vertices is bulk-loaded in one commit, then one single-edge **add** commit and one
+single-edge **delete** commit are timed end to end (`Database::commit_with_stats`); `guarded`
+is the time the database-wide exclusive guard was held (the only time readers' GraphBLAS calls
+are blocked), `merge+copy` the Rust-side CSR build + merge-join + memcpy outside it.
+
+```
+$ cargo test --release -p nodus-core --lib -- --test-threads=1 --nocapture timing_commit
+[timing] edges=100000 vertices=10000 (profile: release)
+[timing] bulk-load commit: total=51.339875ms merge+copy(unguarded)=1.208875ms guarded=204.625µs (0.399% of total)
+[timing] single-edge ADD commit @ nnz=100000: total=848.625µs merge+copy(unguarded)=833.375µs guarded=2.166µs (0.255% of total)
+[timing] single-edge DELETE commit @ nnz=100001: total=827.917µs merge+copy(unguarded)=820.708µs guarded=1.709µs (0.206% of total)
+
+$ NODUS_TIMING_LARGE=1 cargo test --release -p nodus-core --lib -- --test-threads=1 --nocapture timing_commit
+[timing] edges=1000000 vertices=100000 (profile: release)
+[timing] bulk-load commit: total=410.504583ms merge+copy(unguarded)=12.943875ms guarded=42.625µs (0.010% of total)
+[timing] single-edge ADD commit @ nnz=1000000: total=6.778583ms merge+copy(unguarded)=6.663083ms guarded=4.667µs (0.069% of total)
+[timing] single-edge DELETE commit @ nnz=1000001: total=5.548916ms merge+copy(unguarded)=5.519167ms guarded=5.041µs (0.091% of total)
+```
+
+Debug profile (what `cargo test` runs by default), 10⁵ edges: single-edge add
+`total=10.60ms, guarded=2.25µs (0.021%)`; delete `total=10.70ms, guarded=2.33µs (0.022%)`.
+
+Reading these honestly: **the guarded fraction is 0.07–0.26 % of a single-edge commit; readers
+are blocked for ~2–5 µs per touched relation regardless of nnz** (the O(1) load; the 200 µs on
+the 10⁵ bulk load is a one-off first-call effect — `disable_hyper_hash_globally`'s `Once`
+(a `GrB_Global_set_Scalar`) runs inside the process's first guarded load; the malloc-pointer
+fetch is outside the guard, in `from_csr`). **Commit latency itself is still
+O(nnz)** — ~0.85 ms at 10⁵ and ~6 ms at 10⁶ for a one-edge change — because Stage 1 merges the
+whole relation every commit *by design*; what changed versus T-034 is *where* that O(nnz) is
+spent (a Rust merge + memcpy outside the guard, versus `GrB_Matrix_dup` + `wait` + unload +
+load inside it) and that untouched relations cost nothing. Making the per-commit cost itself
+O(changes) is exactly what Stage 2's tiering is for. The design doc asks for 10⁷–10⁸; not run
+here (the test is sized to stay in the default suite), which is stated rather than
+extrapolated. The 10⁶ bulk-load `total` (410 ms) is dominated by 10⁶ `BTreeMap` inserts in the
+mutation closure, not by the merge (13 ms).
+
+### Tests actually run
+
+New, `crates/nodus-core/src/level.rs` (6, pure Rust, no GraphBLAS):
+`from_sorted_writes_builds_valid_csr`, `merge_newest_tombstone_shadows_older_add_and_is_dropped_
+on_full_compaction`, `merge_keeps_tombstones_while_older_levels_remain`, `merge_newer_add_
+resurrects_after_older_tombstone`, `merge_grows_dimension_without_touching_inputs`, and
+**`merge_matches_newest_wins_oracle_across_seeds`** — 60 fixed-seed LCG cases, 1–5 levels deep,
+~50 % deletes, against a `BTreeMap` newest-wins oracle, checking both full compaction (no
+tombstones out) and partial (`older_levels_remain = true`, every winning tombstone carried).
+
+New, `crates/nodus-core/src/snapshot.rs` (4):
+- **`oracle_level_commits_match_reference_hashset_across_60_seeds`** (the design doc's
+  mandatory oracle-differential test): 60 seeds × 14 commits × 24 ops (add 40 %, remove 40 %,
+  in-commit read 20 %), against an independent `HashSet<(VertexId, VertexId)>`; after **every**
+  commit, `has_edge` for every pair and `neighbours_out`/`neighbours_in`/`degree_out`/
+  `degree_in` for every vertex are checked on the freshly read snapshot; the closure's own
+  reads (over base + write-set) are checked too; ~25 % of commits end with an
+  `on_vertex_deleted` cascade; ~12 % of commits are empty (exercising the reuse path); a second
+  never-touched relation rides along and is asserted reused every commit; `Snapshot::epoch`
+  and "exactly one level" asserted every commit.
+- **`reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level`**
+  (the MVCC property): 20 iterations × (4 reader threads pinning one `Arc<Snapshot>` each and
+  calling real GraphBLAS-backed `neighbours_out`/`degree_in`/`has_edge` on it 40 rounds while a
+  writer thread does 25 add+delete commits); each pinned snapshot is checked against the exact
+  reference set captured when it was taken; fresh snapshots are checked against the writer's
+  log by epoch; final state checked exhaustively. Same shape as T-034's
+  `readers_share_one_arc_snapshot_...` (which still passes unchanged).
+- `untouched_relation_reuses_the_same_arc_level_touched_one_gets_a_new_level` (`Arc::ptr_eq`
+  on levels across snapshots; old level still readable and unchanged after the commit).
+- `timing_commit_latency_and_guarded_fraction_at_scale` (above; asserts only structure and
+  `guarded < total/2`).
+
+New, `crates/graphblas/src/container.rs` (4): `from_csr_then_from_arena_matches_set_element_
+built_matrix` (Rust-built vs `setElement`-built, via `extractElement`, `vxm`, and arena rows),
+`from_csr_empty_matrix_is_valid`, `from_csr_arrays_survive_unpublish_ownership_transfer`,
+`from_csr_rejects_inconsistent_input`.
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.55s
+
+$ cargo test --workspace -- --test-threads=1
+test result: ok. 39 passed; 0 failed; ...   (graphblas -- was 35; +4)
+test result: ok. 1 passed;  0 failed; ...   (graphblas matrix_ffi_roundtrip)
+test result: ok. 1 passed;  0 failed; ...   (graphblas-sys bindings_up_to_date -- regenerated snapshot matches)
+test result: ok. 8 passed;  0 failed; ...   (nodus-algo lib, unchanged)
+test result: ok. 13 passed; 0 failed; ...   (nodus-algo golden_queries, unchanged)
+test result: ok. 68 passed; 0 failed; ...   (nodus-core -- was 58; +6 level.rs, +4 snapshot.rs)
+test result: ok. 40 passed; 0 failed; ...   (nodus-store, unchanged -- checkpoint save/load round-trips through levels)
+```
+
+Flakiness: `oracle_level_*`, `reader_holding_*`, T-034's `readers_share_one_arc_snapshot_*`, and
+`untouched_relation_*` re-run **6 consecutive times, 6/6 `4 passed; 0 failed`**, plus the two
+full-workspace runs above and the three release timing runs (all of which run the same tests).
+
+```
+$ cargo clippy -p nodus-core -p nodus-algo -p nodus-store -p graphblas --all-targets
+```
+Identical to the documented baseline: 4× `&PathBuf` (graphblas-sys build.rs), 4× undocumented
+unsafe (graphblas `impl_graphblas_type!` expansion), 1× generated bindings, 1× ffi roundtrip
+test. Five findings this task introduced during development (one undocumented `unsafe` in
+`from_csr`, three `doc_lazy_continuation`, one `manual_is_multiple_of`) were fixed before
+commit. **Zero warnings from `nodus-core`/`nodus-algo`/`nodus-store` source.**
+
+```
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+```
+No new dependencies (`OnceLock`, `BTreeMap`/`BTreeSet` are `std`).
+
+### Caller-visible changes (every one)
+
+- `WorkingSnapshot::structural(name)` / `structural_mut(name)` now return
+  `&WorkingStructuralRelation` / `&mut WorkingStructuralRelation` instead of
+  `&StructuralRelation` / `&mut StructuralRelation`. Method names/semantics are the same, so no
+  call site in the workspace needed editing (`nodus-algo/tests/golden_queries.rs`,
+  `nodus-algo/src/join.rs`, `nodus-store/src/checkpoint.rs`, `nodus-core` tests all compile
+  unchanged). A caller that named the type would need to change it.
+- `PublishedStructuralRelation::to_mutable(ctx)` is gone; `to_working()` replaces it (no
+  `Context` needed — no GraphBLAS call).
+- `StructuralRelation::publish(self, ctx, guard)` → `publish(self, ctx, guard, epoch)`.
+- Additive: `Snapshot::epoch`, `Database::commit_with_stats`, `WorkingSnapshot::
+  publish_with_stats`, `CommitStats`, `Level`, `LevelCsr`, `WorkingStructuralRelation`,
+  `PublishedStructuralRelation::levels`, `StructuralRelation::entries`, `CsrArena::from_csr`/
+  `is_iso`/`nvals`, `PublishedMatrix::from_arena`.
+- **Checkpoint on-disk format unchanged; `FORMAT_VERSION` not bumped** — with one level per
+  relation, `PublishedStructuralRelation::matrix()` still yields the one arena the writer
+  streams, and load goes through `from_entries` → `insert_structural` as before.
+
+### What Stage 2 still needs (not built, listed so nobody reads this as further along)
+
+1. **Policy:** in `WorkingStructuralRelation::publish`, replace "merge with every base level"
+   by "push `[new] ++ base`, and merge only when a size-tiering (level count/size band) or
+   reader-drain (`Arc::strong_count`) rule fires" — `merge_levels(..., older_levels_remain =
+   true)` for partial merges is already implemented and oracle-tested. The incoming level would
+   then be published via the existing `Level::arenas_from_csr`/`from_arenas` pair.
+2. **Read path:** `PublishedStructuralRelation::{has_edge, neighbours, degree}` currently read
+   `compacted()`; they need the newest-wins loop over `levels()` (point lookups: probe
+   newest→oldest; rows: `levels_row` already does it in pure Rust; columns: `mxv` per level
+   with a decided set, as `WorkingStructuralRelation::col_indices` already does; batched
+   frontier `vxm`: complement-masked per level — `traversal.rs`/`nodus-algo` would need it).
+3. **The other relation kinds** onto levels (see Scope).
+4. **Scale:** the design asks for measurements at 10⁷–10⁸ edges; done here to 10⁶.
+5. **Level epochs across checkpoint/recovery:** a loaded snapshot's levels restart at epoch 1;
+   nothing depends on epoch values yet, but a Stage 2 that does will need to persist them.
+
+### Decision-worthy items flagged (not edited into `docs/PLAN.md` or `docs/design/0X-*.md`)
+
+1. **`Level::tombstones` as `Option`.** The design writes `tombstones: PublishedMatrix<bool>
+   (may be empty)`; this implementation uses `Option<PublishedMatrix<bool>>` with `None` ≡
+   empty, to avoid one container load (and one read-only `GrB_Matrix`) per level in the
+   all-adds case. Semantically identical; worth a one-line note in 06 §2 if kept.
+2. **Merging the incoming level from its Rust CSR** rather than container-loading it first
+   (above). Under compact-every-commit this halves guarded loads; under Stage 2 the design's
+   literal sequence (load, then merge from arenas) is what would run. Either reading of the
+   design is satisfiable with the code as written; the design doc might say which it prefers.
+4. **The design's O(changes) claim for the incoming level** is O(changes + dim) with a sparse
+   `Ap`; hypersparse `Ah` would restore it. Irrelevant at Stage 1; relevant for Stage 2's
+   "commit cost O(changes + #levels)" statement.
+5. **`GrB_Global_get_VOID` added to the `graphblas-sys` allow-list** — the first new symbol
+   since T-011's allow-list rationale; recorded here so §4's "only what the safe core needs"
+   framing is updated by whoever next touches it.
