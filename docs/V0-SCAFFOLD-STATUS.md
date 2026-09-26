@@ -6281,12 +6281,24 @@ a forward one (86 ns vs 83 ns).
 ### Verification actually run
 
 ```
-$ cargo test --release -p nodus-bench -- --test-threads=1     35 passed
-$ cargo test --workspace -- --test-threads=1                  <FILL-TESTS>
-$ cargo clippy --workspace --all-targets                      <FILL-CLIPPY>
-$ cargo deny check                                            <FILL-DENY>
+$ cargo test --release -p nodus-bench -- --test-threads=1     35 passed, 0 failed
+$ cargo test --workspace -- --test-threads=1                  24 suites, all ok, 0 failed
+                                                              (nodus-core 109, nodus-algo 16,
+                                                              nodus-store 41, nodus 13,
+                                                              graphblas 39, nodus-bench 35, ...)
+$ cargo clippy --workspace --all-targets                      baseline exactly: 4 PathBuf
+                                                              (graphblas-sys build script)
+                                                              + 1 bindings-unsafe (graphblas-sys
+                                                              lib) + 4 macro-unsafe (graphblas
+                                                              lib). ZERO from nodus-bench.
+$ cargo deny check                                            advisories ok, bans ok,
+                                                              licenses ok, sources ok
 $ cargo run --release -q -p nodus-bench -- quick              10.0 s
 ```
+
+`cargo test --workspace` was run in the default (debug) profile as the task specifies; the
+`nodus-bench` figures in this section all come from `--release` runs, which is the only
+profile in which its numbers mean anything (the binary says so on stderr in a debug build).
 
 ### Deferred / not measured
 
