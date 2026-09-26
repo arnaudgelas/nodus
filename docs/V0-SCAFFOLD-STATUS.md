@@ -4233,3 +4233,224 @@ baseline. `cargo deny check`: clean.
   reader drain, per the design) is not built.
 - Default policy stays `EveryCommit` until P-005 shows OLTP-like writes, per the design's
   staging. Enabling tiering is `Database::with_policy(CompactionPolicy::size_tiered(..))`.
+
+## 27. Identified side tables made persistent (copy-on-write): a touching commit is O(changes), not O(edges) — `nodus-core`
+
+****, as §24–§26 and `docs/design/06-concurrency-v1.md` §2 state. Commit
+`6463ccc`. This closes §25's top Stage-2 item and §26's first "what remains" bullet: the
+identified relation's side tables (`by_st`/`by_ts`) were rebuilt by clone-and-apply on every
+touching commit — O(edges), measured at 6.6 ms of a 6.7 ms tiered commit at 10⁵ and ~108 ms of
+an `EveryCommit` add at 10⁶. They are now a **persistent, structurally shared** Rust map:
+consecutive snapshots share every untouched source's data by `Arc`, and a commit copies only
+what it touches. Nothing else in the engine changed — `level.rs`, `hyper_relation.rs`, the
+`neighbours_in`/column-read paths, `nodus-store`, and every `docs/design/0X-*.md` are untouched
+(the concurrent D-08 transpose work owns those files).
+
+### Design chosen — option (a), std only
+
+`SideTables` is still exactly two plain Rust maps, one per direction, and nothing about the
+matrix side moved. Each direction is now a `Table`:
+
+```
+Table = HashMap<u64 /* slot >> 8 */, Arc<Chunk>>
+Chunk = HashMap<u64 /* s (or t) */, Arc<Lists>>
+Lists = BTreeMap<u64 /* t (or s) */, Vec<EdgeId>>      // insertion order per pair
+```
+
+i.e. the task's suggested `HashMap<s, Arc<BTreeMap<t, Vec<EdgeId>>>>` with one more level of
+sharing above it, chunked by `s >> 8` (256 slots per chunk, `CHUNK_BITS`). `Clone` copies the
+outer chunk map only — O(#chunks) `Arc` clones, no edge data (~40 chunks at 10⁴ vertices,
+~390 at 10⁵). A write goes through `Arc::make_mut` at both `Arc` levels, so it copies exactly
+*the chunk* and *the list map* of the one source (in `by_st`) or target (in `by_ts`) it
+touches — ≈ 256 `Arc` clones plus one small `BTreeMap` copy — and shares everything else.
+
+Why the extra chunk level rather than the flat two-level map: with the flat form the per-commit
+cost is O(#sources) (10⁵ `Arc` clones at 10⁶ edges, ≈ 1–2 ms for both directions); with chunking
+it is O(#chunks + 256 + degree) ≈ a few µs. `cargo deny check` is unchanged (nothing added).
+
+**How MVCC is preserved — the temptation §25 named, and why `make_mut` does not fall into
+it.** `WorkingIdentifiedRelation::publish` calls `SideTables::with_changes(&base, removes,
+adds)`, which clones the base (outer maps only) and mutates the clone. Because the clone and
+the base both hold every chunk and list-map `Arc`, every shared node is at refcount ≥ 2 for the
+whole derivation, so `Arc::make_mut` **always copies and never writes through** to a node the
+base — and therefore any pinned reader — still references. The base `Arc<SideTables>` is only
+read; the published tables remain immutable while shared. The one case where `make_mut`
+mutates in place is a node the working copy created itself (a source new in this commit, or an
+already-copied node touched twice), which no other snapshot has ever seen. There is no
+`Mutex`/`RefCell` anywhere in the tables (grep below). Test (b) below is the observable check.
+
+**Semantics kept exactly:** multiplicity = list length; representative = last element of
+`by_st[s][t]` (unchanged `representative()`; the valued level still carries a plain untagged
+`EdgeId` per the D-06 correction); `edges_between` order = insertion order (the `Vec` is
+unchanged); `neighbours_out/in` now enumerate in slot order (`BTreeMap` keys) where they were
+`HashMap` order before — no test depended on the old order (all sort or use single elements),
+and deterministic is strictly better; `on_vertex_deleted` cascades unchanged (the standalone
+form's `remove_vertex` is now O(degree) — it reads the *opposite* table to find exactly the
+outer keys that hold an edge to/from the slot, instead of scanning every source). The working
+form's `adds`/`removes` write-set, `current_list`, `sync_cell` and the eager representative
+tracking are untouched; `publish`'s only change is `(*base).clone()` + loops →
+`base.with_changes(&removes, &adds)`.
+
+**Checkpoint compatibility:** `nodus-store/checkpoint.rs` was never touched — it already
+serialises an identified relation as the flat `(s, t, EdgeId)` triple list from
+`PublishedIdentifiedRelation::edges()` (which iterates the tables) and restores through
+`IdentifiedRelation::from_edges`. `FORMAT_VERSION` stays 1; all 41 `nodus-store` tests pass
+unchanged, including the identified round-trips and the tiered multi-level round-trip.
+
+### Guardrails (design §2) — how each is met
+
+1. *No "pending changes to a base" structure.* Unchanged: the transaction's `adds`/`removes`
+   are consumed once by `publish`; the published `SideTables` is complete data, and a
+   snapshot's tables are self-contained (structural sharing is a memory-layout fact, not a
+   delta relationship — each snapshot's `Table` answers every query by itself).
+2. *No count-of-changes trigger.* Nothing here triggers anything; there is no threshold, no
+   counter, no policy input.
+3. *No matrix arithmetic on the write path.* The tables are Rust maps; `with_changes` is Rust.
+4. *Nothing cleared and reused.* No node is ever emptied and refilled: `make_mut` produces a
+   new node; the old one drops when its last `Arc` does. `Table::remove` drops an emptied
+   list/source/chunk from the *copy* only.
+5. *No resize-to-add-a-node.* Not applicable to the tables.
+
+### Timing — before / after (release, `--test-threads=1`, this machine)
+
+"Before" is `94f167d` measured in this worktree immediately before the change (not copied
+from §25/§26 — note the tiered baseline came out 12.2 ms rather than §26's 6.7 ms, run-to-run
+variance on this machine); "after" is `6463ccc`. Both from the same two tests
+(`timing_identified_and_hyper_commit_guarded_fraction_at_scale`, `EveryCommit`, and the
+tiered test below, `SizeTiered { fanout: 1, min_levels: 8 }` so no merge runs).
+
+| commit | 10⁵ edges (10⁴ vertices) before → after | 10⁶ edges (10⁵ vertices) before → after |
+|---|---|---|
+| `EveryCommit` single-edge ADD (full merge) | 7.47 ms → **0.97 ms** | 108.5 ms → **14.1 ms** |
+| `EveryCommit` single-edge REMOVE (full merge) | 3.73 ms → **0.86 ms** | 39.5 ms → **12.5 ms** |
+| `SizeTiered` single-edge ADD, no merge | 12.16 ms → **64–180 µs** | 165.8 ms → **1.25–2.97 ms** |
+| `SizeTiered` single-edge REMOVE, no merge | (not measured before) → **44–80 µs** | (not measured before) → **387–773 µs** |
+| side tables alone (`with_changes`, one edge) | — → **1.5–6 µs** warm, 16 µs cold | — → **2.4 µs** warm, 33–147 µs cold |
+
+Reading the table: under `EveryCommit` what remains is the valued level merge (0.85–0.9 ms at
+10⁵, ~12 ms at 10⁶ — the same order as §25's structural merge, which was the point: the side
+tables no longer dominate anything). Under tiering the side-table part is now microseconds;
+the remaining tiered "total" is largely the test's own `edge_allocator().clone()` inside the
+closure (a 4 MB `Vec<u32>` at 10⁶, ADD only — which is why ADD > REMOVE there), plus the
+vertex-allocator clone, the level build, and the snapshot swap. The "cold" side-table figure is the first `with_changes` on freshly built
+tables (cache misses over ~390 chunk `Arc`s); the warm figure is the steady state. Two
+ranges are given where two runs disagreed. The numbers are measured at 10⁵ and 10⁶ and stated,
+not extrapolated; the design asks for 10⁷–10⁸.
+
+Verbatim (after, 10⁵ then 10⁶):
+
+```
+[timing/identified] single-edge ADD commit @ edges=100000: total=970.125µs merge+copy+tables(unguarded)=916.542µs guarded=4.667µs (0.481% of total)
+[timing/identified] single-edge REMOVE commit @ edges=100001: total=862.458µs merge+copy+tables(unguarded)=851.208µs guarded=2µs (0.232% of total)
+[timing/tiered/identified] edges=100000 vertices=10000 (profile: release)
+[timing/tiered/identified] side tables alone (with_changes on the published tables): ADD one edge=1.541µs (first call, cold: 15.583µs) REMOVE one edge=3.208µs
+[timing/tiered/identified] single-edge ADD commit (no merge; 2 levels after): total=180.083µs level-build+copy+side-tables(unguarded)=56.959µs guarded=5.75µs (3.193% of total)
+[timing/tiered/identified] single-edge REMOVE commit (no merge; 3 levels after): total=79.708µs level-build+copy+side-tables(unguarded)=60.875µs guarded=2.5µs (3.136% of total)
+
+[timing/identified] single-edge ADD commit @ edges=1000000: total=14.097833ms merge+copy+tables(unguarded)=12.755417ms guarded=8.375µs (0.059% of total)
+[timing/identified] single-edge REMOVE commit @ edges=1000001: total=12.467916ms merge+copy+tables(unguarded)=11.831875ms guarded=9.292µs (0.075% of total)
+[timing/tiered/identified] edges=1000000 vertices=100000 (profile: release)
+[timing/tiered/identified] side tables alone (with_changes on the published tables): ADD one edge=2.375µs (first call, cold: 33.25µs) REMOVE one edge=4.709µs
+[timing/tiered/identified] single-edge ADD commit (no merge; 2 levels after): total=1.251333ms level-build+copy+side-tables(unguarded)=349.374µs guarded=7.958µs (0.636% of total)
+[timing/tiered/identified] single-edge REMOVE commit (no merge; 3 levels after): total=386.958µs level-build+copy+side-tables(unguarded)=265.249µs guarded=3.667µs (0.948% of total)
+```
+
+Verbatim (before, `94f167d`, same tests):
+
+```
+[timing/identified] single-edge ADD commit @ edges=100000: total=7.4745ms merge+copy+tables(unguarded)=7.381709ms guarded=5.583µs (0.075% of total)
+[timing/identified] single-edge REMOVE commit @ edges=100001: total=3.733125ms merge+copy+tables(unguarded)=3.71ms guarded=4.042µs (0.108% of total)
+[timing/tiered/identified] edges=100000 single-edge ADD commit (no merge; 2 levels after): total=12.160042ms level-build+copy+side-tables(unguarded)=12.017375ms guarded=9.625µs (0.079% of total) (profile: release)
+[timing/identified] single-edge ADD commit @ edges=1000000: total=108.542916ms merge+copy+tables(unguarded)=107.623167ms guarded=8.125µs (0.007% of total)
+[timing/identified] single-edge REMOVE commit @ edges=1000001: total=39.507208ms merge+copy+tables(unguarded)=39.113541ms guarded=5.958µs (0.015% of total)
+[timing/tiered/identified] edges=1000000 single-edge ADD commit (no merge; 2 levels after): total=165.763708ms level-build+copy+side-tables(unguarded)=164.591916ms guarded=8.292µs (0.005% of total) (profile: release)
+```
+
+Memory: the old tables were freed wholesale when the previous snapshot dropped; now
+consecutive snapshots share most nodes, so holding many snapshots costs O(touched) per
+snapshot rather than O(edges) — a side benefit, not measured here.
+
+### Tests actually run
+
+New (`nodus-core` 96 → **100**):
+
+- `relation::tests::side_tables_clone_shares_untouched_nodes_and_never_writes_through` —
+  unit test at the `SideTables` level over sources in three chunks: `with_changes`,
+  `remove_vertex` on a clone and `remove` of an absent edge all leave the original
+  byte-for-byte unchanged; `Arc::ptr_eq` holds for every untouched list map and chunk and fails
+  for the touched ones; removing a chunk's last edge drops the chunk in the copy only.
+- `snapshot::tests::identified_commit_touching_one_source_shares_every_other_sources_side_table_by_arc`
+  (deliverable a) — 2 000 vertices, 20 000 edges, then one commit adding `s0 -> t0`: in the new
+  snapshot's tables **every other source's list map is `Arc::ptr_eq` to the previous
+  snapshot's** (`by_st`), every other target's likewise (`by_ts`), every chunk other than
+  `s0`'s / `t0`'s is the same `Arc`; `s0`'s list map and chunk are different `Arc`s; the pinned
+  snapshot's `edges_between(s0, t0)` / `neighbours_out(s0)` are unchanged; the new one has the
+  edge appended as representative (arena and GraphBLAS `matrix_representative` agree).
+- `snapshot::tests::identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source`
+  and `..._size_tiered` (deliverable b; `EveryCommit` and both `TIERED_POLICIES`) — a reader
+  pins a snapshot; the writer commits four edits **to the same source `s`** (parallel add,
+  removal of a non-representative base edge, removal of a pair's last edge + a new target,
+  removal of the representative + of another source's edge into the same target). After every
+  commit the reader's `neighbours_out(s)`, `degree_out(s)`, `edges_between(s, *)`,
+  `neighbours_in(t)`, `degree_in(t)`, `representative(s, t)`, `matrix_representative(s, t)`
+  and full `edges()` set are identical to what it saw at pin time; the freshest snapshot
+  shows every edit; dropping the pinned reader changes nothing.
+- `timing_size_tiered_identified_commit_is_dominated_by_side_tables` **renamed** to
+  `timing_size_tiered_identified_commit_side_tables_are_copy_on_write` (the old name stated the
+  property this task removed); it now times the ADD and a REMOVE commit and, separately, the
+  side-table derivation alone through the same `SideTables::with_changes` `publish` runs
+  (deliverable c). §26's table row quoting the old test stands as the historical measurement.
+
+Unchanged and passing — the regression net: `oracle_identified_level_commits_match_reference_
+across_60_seeds` and `..._size_tiered` (60 seeds each, `EveryCommit` + both `TIERED_POLICIES`,
+against the independent `BTreeMap` reference), `identified_reader_holding_an_arc_snapshot_
+across_commits_with_deletes_sees_exactly_its_own_level` and `..._size_tiered` (the threaded
+MVCC test), `untouched_identified_relation_reuses_its_arc_level_touched_one_gets_a_new_level`,
+`relation::tests::oracle_identified_matches_reference_hashmap_across_50_seeds`,
+`identified_vertex_delete_cascade`, `traversal::tests::oracle_identified_relation_expand_
+matches_reference`, and every `nodus-store` checkpoint round-trip.
+
+### Verification (run for real, at `6463ccc`)
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s)
+$ cargo test --workspace -- --test-threads=1
+graphblas          test result: ok. 39 passed
+matrix_ffi_roundtrip                 ok.  1 passed
+bindings_up_to_date                  ok.  1 passed
+nodus-algo         test result: ok.  8 passed
+golden_queries     test result: ok. 13 passed
+nodus-core         test result: ok. 100 passed   (was 96)
+nodus-store        test result: ok. 41 passed
+$ cargo clippy -p nodus-core -p nodus-store --all-targets
+   9 warnings, all pre-existing and all in graphblas-sys (build.rs, bindings.rs) and
+   graphblas/src/lib.rs:290 -- zero in nodus-core or nodus-store; identical to baseline.
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+```
+
+### Guardrail greps (over added code lines of `94f167d..6463ccc`, comments excluded)
+
+```
+$ git diff 94f167d..6463ccc -- crates | grep '^+' | grep -vE '^\+\s*(///|//!|//)' \
+    | grep -nE 'eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|\.clear\('
+(no output; exit 1)
+$ git diff 94f167d..6463ccc -- crates | grep '^+' | grep -vE '^\+\s*(///|//!|//)' \
+    | grep -nE 'resize\(|dup_to_owned|\.dup\(|ffi::|GrB_|GxB_|container::publish|Mutex|RefCell'
+(no output; exit 1)
+```
+
+476 added code lines, all in `crates/nodus-core/src/relation.rs` and `snapshot.rs`. No rebase
+was needed: `v0-engine` was still at `94f167d` when `6463ccc` was committed.
+
+### Decision-worthy items flagged (not edited into `docs/PLAN.md` or `docs/design/0X-*.md`)
+
+2. **`CHUNK_BITS = 8` is a constant, not a knob.** It sizes a chunk (256 slots) and is chosen
+   for the 10⁴–10⁵-vertex range measured here; at 10⁷ vertices the outer map is ~40 k chunks
+   (~80 µs to clone) and 10–12 bits would be better. It is deliberately not runtime-tunable
+   and has nothing to do with change counts (guardrail 2) — stating it so nobody later reads
+   it as a compaction parameter.
+3. **`neighbours_out/in` order changed** from unspecified (`HashMap`) to ascending slot index.
+   No caller or test depended on the old order; if any API doc promises "unspecified", the
+   stronger guarantee is free but should not be promised without deciding to.
