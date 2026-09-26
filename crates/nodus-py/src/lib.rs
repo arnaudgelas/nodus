@@ -518,7 +518,8 @@ impl PySnapshot {
     }
 
     /// Start a query from explicit vertices.
-    fn from_vertices(&self, ids: Vec<u64>) -> PyQuery {
+    #[pyo3(name = "from_vertices")]
+    fn query_from_vertices(&self, ids: Vec<u64>) -> PyQuery {
         PyQuery { snapshot: self.inner.clone(), spec: QuerySpec::from_vertices(vids(&ids)) }
     }
 

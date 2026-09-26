@@ -55,7 +55,7 @@ pub struct Database {
 
 impl std::fmt::Debug for Database {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Database").field("snapshot", &*self.snapshot().core()).finish()
+        f.debug_struct("Database").field("snapshot", self.snapshot().core()).finish()
     }
 }
 
@@ -376,7 +376,7 @@ impl WriteTxn {
     /// Removes `label` from `v` (a no-op if it does not have it).
     pub fn remove_label(&mut self, v: VertexId, label: &str) -> Result<()> {
         let col = label_column(label);
-        if !self.columns.iter().any(|c| *c == col) {
+        if !self.columns.contains(&col) {
             return Ok(());
         }
         self.set_property(v, &col, Value::Null)
