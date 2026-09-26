@@ -43,11 +43,21 @@ applied to a privileged base, because there is no privileged base: levels are pe
   tombstone per role that had a member.
 - **Identified side tables are Rust maps, not matrices.** Multi-edge multiplicity
   (`by_st`/`by_ts`: `(s,t) → Vec<EdgeId>`, per the D-06 correction) lives in ordinary Rust
-  maps `Arc`-shared by the published relation, rebuilt in Rust when a commit touches that
+  maps `Arc`-shared by the published relation, updated in Rust when a commit touches that
   relation. They are not a matrix, not same-dimension with anything, and never synchronized
-  into one. Their rebuild is currently O(edges) per touching commit (~108 ms at 10⁶ edges vs
-  ~8 ms for a structural commit) — a persistent-map problem, the top Stage-2 cost item, and
-  unrelated to GraphBLAS or to the withdrawn design.
+  into one. **Their rebuild is no longer O(edges)**: `V0-SCAFFOLD-STATUS.md` §27 made them
+  persistent (copy-on-write, `Arc`-shared at both the chunk and the per-source list level),
+  so a touching commit is **O(#chunks + touched sources + changes)** and a single-edge add at
+  10⁶ edges went from ~108 ms to ~14 ms under `EveryCommit` and ~166 ms to ~1.3 ms under
+  size-tiering. (This bullet previously said the rebuild was O(edges) and "the top Stage-2
+  cost item"; that was stale from Stage 1 and is corrected here. T-085 re-confirmed it
+  independently: the side tables' *size* is flat in level count — 192 MB at 4, 5 and 6 levels
+  — so they are demonstrably not rebuilt per level.)
+- **What the side tables cost in memory** (T-085, `docs/memory-model.md` §4): **204 B per
+  edge at 10⁶ and 206 B at 10⁷**, measured as `Identified`'s Rust heap minus `Structural`'s
+  on the same graph minus the edge slot→gen vector. That is 12× the entire GraphBLAS topology
+  of the same relation, and it is the dominant term in the whole engine's memory model. The
+  commit-cost problem is solved; the footprint one is not, and nothing currently tracks it.
 
 ### Write path
 
@@ -77,6 +87,15 @@ an add in `L_3`.
   (T-072); they never see the level machinery.
 
 Read amplification is bounded by the level count, which compaction keeps at ≈ 4–6.
+
+**Measured (T-085, `docs/memory-model.md` §5, §7; 10⁶ edges / 10⁵ vertices, release).** Read
+amplification at 5 levels versus 1: 1-hop neighbours 63 → 265 ns of topology work (×4.2),
+reverse neighbours 78 → 351 ns (×4.5), co-membership 824 → 1 948 ns (×2.4). **Memory
+amplification is separate and additive**: each extra level costs exactly `8 × (cap(|V|) + 1)`
+bytes of its own `Ap` regardless of how few entries it holds — 1.05 MB per level at 10⁵
+vertices — so holding 6 levels instead of 1 costs +58 % of a `Structural` relation's topology
+and, with the D-08 caches populated, that penalty twice. Keeping the level count at 4–6 is
+therefore a memory decision as well as a latency one.
 
 ### Compaction
 
@@ -176,6 +195,6 @@ against long-running readers.
 
 | Option | Adopt only if |
 |---|---|
-| Hot row-interleaved store (2–4 hottest properties per label) | T-026/T-085 show gather-bound workloads matter to real users |
+| Hot row-interleaved store (2–4 hottest properties per label) | T-026/T-085 show gather-bound workloads matter to real users. **T-085 (2026-09-23) does not support this row as written** (`docs/memory-model.md` §7): at 10⁶ edges the classes that are gather-bound are BFS-style traversal (90 % of its time at one level, 74 % at five) and, only while the relation is compacted to one level, property gather (61 %). 1-hop, reverse-neighbour and co-membership reads are topology-bound at every level count measured. And the dominant gather cost is **not** property access: it is `traversal::k_hop`'s `HashSet<VertexId>` frontier and visited-set bookkeeping, ~10× the cost of the same expansion over raw slots with a `Vec<bool>` mask. Adopt a slot-indexed frontier before a row-interleaved store. |
 | mmap/arena-backed matrices | someone is willing to own every GraphBLAS allocation via 10.4 arenas |
 | Per-relation reader mutex | Held as the fallback. T-034 (2026-09-20) replaced it with a database-wide guard on the claim that the container lifecycle races *any* concurrent GraphBLAS work; §29 (2026-09-22) found that claim's evidence was a double free in `container::publish`, now fixed, with unguarded probes clean on OpenMP-ON and OFF. The guard stays until the §29.5 gates pass, after which the plan is removal, not narrowing — there is no shared mutable `GrB_Matrix` between reader and writer at any granularity. This row is the fallback if TSan shows a same-object hazard (`docs/V0-SCAFFOLD-STATUS.md` §20, §29) |

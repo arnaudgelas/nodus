@@ -15,6 +15,17 @@ Ai : Vec<u32|u64>   indices                       (nnz)
 Ax : Vec<T>         values                        (nnz, or 1 when iso)
 ```
 
+**As built, the `u32` arm is never taken on the write path** (found by T-085, 2026-09-23).
+`CsrArena::from_csr` — the only route by which a commit publishes a level — loads `Ap` and
+`Ai` as `GrB_UINT64` unconditionally; `IndexArray::U32` exists and `Level::arena_bytes`
+handles it, but nothing the engine creates produces one. Measured consequence: **8 bytes per
+stored entry and 8 bytes per row pointer**, i.e. 9.05 B/edge for a `Structural` relation,
+constant from 10⁶ to 10⁸ edges. Also measured: every level pays its **own** `Ap` of
+`8 × (cap(|V|) + 1)` bytes whether or not its rows are occupied, so holding 6 levels instead
+of 1 costs +58 % of the relation's topology at 10⁵ vertices — the `Ah` (hypersparse) output
+`from_csr` does not yet accept is the fix for both halves of that. Full tables and method:
+`docs/memory-model.md` §4–§5.
+
 Assembly (corrected against the real 10.5.1 header by T-015-P; see
 `docs/phase-p-decision-records/T015P-REPORT.md` — no assumed API name turned out not to
 exist, but two are more specific than the plan first assumed):
@@ -142,6 +153,20 @@ serialised) described below; v0 is unaffected regardless, since it has one mutat
 lazy, cached per state, invalidated by writes, published through the same read-only
 path. S-03 measures eager vs lazy vs none (descriptor-transposed inputs) for adjacency
 and incidence separately.
+
+**Measured memory cost (T-085, `docs/memory-model.md` §3–§4).** For a square relation
+(`Structural`, `Identified`) a populated transpose costs exactly what the level costs —
++100 %, as `V0-SCAFFOLD-STATUS.md` §28 reported and this harness reproduced to the byte
+(9 048 585 B each at 10⁶ edges / 10⁵ vertices). **For incidence it is not +100 %**: the
+transpose's `Ap` is sized to the hyperedge dimension, which is `cap(largest EdgeId slot)`
+drawn from the one shared `EdgeSlotAllocator` (D-12), not to the vertex dimension. At 10⁷
+binary edges a 2-role incidence relation's transposes are **428 MB against 177 MB of
+levels — 2.42×**. Anything budgeting "transpose ≈ level" for incidence is wrong by that
+factor, and the factor grows with the edge/vertex ratio.
+
+**Measured read benefit (`docs/memory-model.md` §7).** With the cache populated, a reverse
+neighbour read costs essentially the same as a forward one — 86 ns vs 83 ns at 10⁶ edges,
+one level — and 91 % of that is the row merge, not materialisation.
 
 ## 6. Bulk paths
 

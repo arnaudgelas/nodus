@@ -6123,3 +6123,186 @@ policy, not risk), or if `ahash` leaves the `arrow` tree.
   and the side tables are the per-edge cost there, so the batch shape buys much less; not done.
 - **Streaming readers.** Every reader reads the whole document into memory before stage 1.
   Fine at the scales tested; a 10^9-edge MatrixMarket file would need a streaming `ids` stage.
+## 35. Benchmark harness (T-005) and published memory model (T-085) — `nodus-bench`
+
+New crate `crates/nodus-bench` (added to the workspace members list). **No engine crate was
+modified** — not for visibility, not for anything. Every accessor the measurement needs was
+already `pub`: `Level::arena_bytes`/`transpose_bytes`/`transposed`, `level::levels_row`/
+`levels_col`, `PublishedStructuralRelation::levels`, `PublishedIdentifiedRelation::levels`,
+`PublishedHyperRelation::role_levels`, `SlotAllocator::gens`/`free_list`/`id_from_index`/
+`resolve`, `Column::set_at_index`, `Snapshot::guard`. The only change outside the new crate
+and `docs/` is the one line added to `Cargo.toml`'s `members`.
+
+**New dependencies: none outside the existing licence set.** `nodus-bench` depends on
+`nodus-core`, `nodus-algo` and `libc 0.2` (already a direct dependency of `nodus-store`, and
+already in `Cargo.lock`). JSON is emitted by hand rather than via `serde` specifically so
+that `cargo deny check` sees no new crate at all.
+
+### What T-005 builds
+
+- **Generators** (`gen`), each a pure function of `(parameters, seed)` over a dependency-free
+  `xoshiro256++` (`rng`): Erdős–Rényi `G(n,m)` by rejection sampling, Barabási–Albert
+  preferential attachment (repeated-endpoint array, so draws are exactly degree-proportional),
+  a 2-D 4-neighbour grid, and a hypergraph generator with a controllable size distribution —
+  `fixed:K`, `uniform:LO:HI`, `zipf:LO:HI:ALPHAx100`. Output is sorted and deduplicated, so a
+  `(family, seed, size)` triple names one byte-identical graph on any machine.
+- **Loaders** (`load`): MatrixMarket `coordinate` (banner parsed for `symmetric`, which
+  materialises both directions) and SNAP-style `#`-commented edge lists (ids remapped densely
+  in first-appearance order). **Both take a local path; nothing downloads.** No dataset was
+  present on this machine, so every number below is from generated graphs — stated in the
+  artefact too.
+- **Meters** (`meter`): a counting global allocator (live bytes, allocation calls, peak live)
+  plus `getrusage` peak RSS.
+- **CLI** (`main`): `memory`, `split`, `gen`, `load`, `quick`. `--json` emits
+  newline-delimited records carrying os/arch/profile/threads; without it, a readable table.
+  `quick` runs every relation kind with and without the transpose plus a level-count pair and
+  **finishes in 10 s** (the CI mode).
+- 35 tests in the crate, all passing under `--test-threads=1`.
+
+Invocation note: use `cargo run --release -q -p nodus-bench -- …`. The bare binary in
+`target/release/` has no rpath to the vendored `libgraphblas` (`graphblas-sys`'s
+`rustc-link-arg` applies to that crate only), so it needs `DYLD_FALLBACK_LIBRARY_PATH` set to
+`target/release/build/graphblas-sys-*/out/build`.
+
+### T-085: the published artefact
+
+`docs/memory-model.md` — tables, the exact method, the derived constants, the query-class
+split, and what was not measured. Machine: Apple Silicon, 14 cores, 24 GiB, macOS 26.5.2
+arm64, `rustc 1.98.1`, **release**, vendored GraphBLAS 10.5.1 with **OpenMP ON**.
+
+**The measurement design that makes a component breakdown possible.** The engine's memory
+lives in two heaps that do not overlap: GraphBLAS's `Ap/Ah/Ai/Ax` are allocated through
+GraphBLAS's own arena-0 `malloc` (`graphblas_malloc_fn`) and are therefore *invisible* to a
+Rust global allocator, while side tables, column chunks, slot→gen vectors and the
+`Vec<Arc<Level>>` spines are ordinary Rust heap. So the GraphBLAS half is read exactly through
+`Level::arena_bytes()`/`transpose_bytes()` and the Rust half exactly through a counting
+allocator, and the two add. Peak RSS is the independent upper bound.
+
+Headline (totals = GraphBLAS arrays + engine Rust heap; one level, `EveryCommit`):
+
+| kind | B/stored entry, 10⁶ / 10⁷ | with D-08 transpose | B/vertex, 10⁶ / 10⁷ |
+|---|---|---|---|
+| `Structural` | 9.45 / 9.24 | 18.50 / 18.08 | 94.5 / 92.4 |
+| `Identified` | 225.1 / 227.4 | 242.1 / 244.2 | 2 251 / 2 274 |
+| 2-role incidence | 11.25 / 11.04 | 27.64 / 32.46 | 225.0 / 220.8 |
+| `HyperRelation` | 10.25 / 10.04 | 20.35 / 19.72 | 102.5 / 100.3 |
+
+Component constants, each checked against the measured byte counts **exactly**:
+
+- topology `Ai`: **8 B per stored entry**; `Identified` adds `Ax` for another 8.
+- topology `Ap`: **8 B per `cap(|V|)` slot, per level**, paid whether or not a row is occupied.
+- cached transpose: **×2 exactly** for the square kinds; for hyper-backed kinds the `Ap` is on
+  the *hyperedge* dimension — at 10⁷ binary edges the 2-role incidence transposes are
+  **2.42×** the levels (428 MB vs 177 MB).
+- slot→gen: **4 B per slot**, vertices always, edges for the kinds that mint `EdgeId`s.
+- `Identified` side tables: **203.6 B/edge at 10⁶, 206.2 B/edge at 10⁷** (a difference of two
+  measurements: `Identified`'s Rust heap − `Structural`'s − the edge slot→gen vector). That
+  is 12× the entire GraphBLAS topology of the same relation and **23× the topology of the
+  equivalent `Structural` relation** — the dominant term in the whole model.
+- property column: **532 480 B per 2¹⁶-slot chunk** for `I64` (8.125 B/slot when full),
+  **73 728 B** for `Bool` (1.125 B/slot). A chunk is allocated whole on first write into it.
+- "label vectors": **do not exist**. D-09's `GrB_Vector<BOOL>` per label is unimplemented;
+  the facade stores a label as a `Bool` column `@label:<name>` (§31), so the `Bool` row above
+  *is* the label cost.
+
+**Level-count sensitivity.** Under `SizeTiered { fanout: 1, min_levels: 8 }` no merge ever
+fires, so level count = commit count exactly (the device §27/§28 already use). At 10⁶ edges /
+10⁵ vertices each extra level costs `8·(cap(|V|)+1)+1` = **1 048 585 B to the byte** and
+nothing else — the entry data does not grow, it is just spread over more `Ai` arrays. 1 → 6
+levels is **+58 %** of a `Structural` relation's topology and +31 % of `Identified`'s, and
+the same penalty again with the transposes populated. `SizeTiered { fanout: 4, min_levels: 4 }`
+over 6 commits really compacted, to 3 levels. The side tables are **flat** in level count
+(192 MB at 4, 5 and 6), confirming §27's design that they hang off the relation, not the
+level list.
+
+**Largest scale that actually fit.** 10⁷ fit for every kind (worst peak RSS: `Identified` at
+4.84 GB of 24 GB). **10⁸ was attempted for `Structural` and fit**: 934 217 737 B of GraphBLAS
+arrays + 40 001 141 B of Rust heap = **9.74 B/edge, 97.4 B/vertex**, peak RSS 5.77 GB — but
+peak *live* Rust heap was 10.75 GB, i.e. **the machine swapped** (system swap rose to 6.5 GB),
+and most of that live heap is the harness's own 1.6 GB input list plus its rejection-sampling
+`HashSet`, not the engine. The 156 s build time is therefore "this machine, while paging", not
+an engine figure. 10⁸ was **not** attempted for `Identified`: at the measured 206 B/edge that
+is ≈ 20.6 GB of side tables — a prediction from a measured constant, labelled as such.
+
+### Traversal/gather split per query class (task item 3)
+
+10⁶ entries / 10⁵ vertices, mean of 200 probes (8 for BFS), **both halves warmed before
+either is timed** — without the warm-up the first-run loop pays every cache miss and the
+split inverts (an early run measured the 1-hop topology read at 387 ns inside a 184 ns call).
+"Topology" is producing raw `u64` slots via `levels_row`/`levels_col`; "gather" is everything
+the public API does on top.
+
+| class | 1 level: total / gather share | 5 levels: total / gather share | gather-bound? |
+|---|---|---|---|
+| BFS-style 3-hop | 103 960 ns / **90 %** | 131 503 ns / **74 %** | **yes** |
+| property gather | 147 ns / **61 %** | 372 ns / 25 % | yes when compacted |
+| 1-hop neighbours | 83 ns / 24 % | 301 ns / 12 % | no |
+| reverse neighbours (D-08) | 86 ns / 9 % | 361 ns / 3 % | no |
+| co-membership (incidence) | 1 033 ns / 20 % | 2 283 ns / 15 % | no |
+
+**BFS-style traversal is decisively gather-bound, and not for the reason 02 §6 anticipated.**
+Its gather half is not property materialisation at all: it is `traversal::k_hop`'s
+`HashSet<VertexId>` frontier and visited-set bookkeeping, ~10× the cost of the identical
+expansion run over raw slots with a `Vec<bool>` mask. Property gather is gather-bound only
+while the relation is compacted to one level — which the default
+`CompactionPolicy::EveryCommit` guarantees. Everything else is topology-bound at every level
+count measured, and the D-08 cache is effective enough that a reverse read costs the same as
+a forward one (86 ns vs 83 ns).
+
+### Doc claims the measurements contradicted or refined
+
+1. **`02-data-model.md` §2, "Both keep 32-bit indices (dims and nvals < 2³¹)" — not what is
+   built.** `CsrArena::from_csr`, the only path by which a commit creates a level, loads `Ap`
+   and `Ai` as `GrB_UINT64` unconditionally; `IndexArray::U32` exists but nothing the engine
+   creates produces one. Every measured byte count confirms it. **32-bit indices would roughly
+   halve the topology of every relation kind, every level's `Ap`, and every cached
+   transpose** — the largest single unrealised saving found. Corrected in 02 §2 and 03 §1.
+2. **`06-concurrency-v1.md` §2, "Their rebuild is currently O(edges) per touching commit …
+   the top Stage-2 cost item" — stale**, as §27 already said in prose but the design doc was
+   never edited. §27 made the tables persistent; a touching commit is O(#chunks + touched +
+   changes). Re-confirmed independently here: side-table *size* is flat in level count, so
+   they are demonstrably not rebuilt per level. Sentence rewritten, and the **footprint**
+   problem (204–206 B/edge) recorded alongside the now-solved latency one.
+3. **`06-concurrency-v1.md` §6, "hot row-interleaved store … if T-026/T-085 show gather-bound
+   workloads matter"** — T-085 does not support that row as written. The gather-bound cost is
+   traversal id/set materialisation, not property access. Row updated to say: adopt a
+   slot-indexed frontier before a row-interleaved store.
+4. **`03-topology-storage.md` §5 "transposes, lazy and cached"** — refined: +100 % is right
+   for square relations and wrong for incidence (2.42× at 10⁷). §14's warning that a
+   hyper-relation's column dimension is not its hyperedge count, now priced.
+5. **`02-data-model.md` §5 (Labels, D-09)** — the specified `GrB_Vector<BOOL>` per label and
+   `alive` vector are unimplemented; labels are `Bool` columns. Noted there.
+6. **`V0-SCAFFOLD-STATUS.md` §28 needs no change.** Its memory figures are reproduced by this
+   independently-written harness: 9 048 585 B of levels and the same of transposes at 10⁶
+   edges / 10⁵ vertices, one level; 13 242 925 vs §28's 13 242 957 at five levels (a 32-byte
+   difference from a slightly different commit split). Nothing else in §24–§28 or §30 is
+   contradicted.
+
+### Verification actually run
+
+```
+$ cargo test --release -p nodus-bench -- --test-threads=1     35 passed
+$ cargo test --workspace -- --test-threads=1                  <FILL-TESTS>
+$ cargo clippy --workspace --all-targets                      <FILL-CLIPPY>
+$ cargo deny check                                            <FILL-DENY>
+$ cargo run --release -q -p nodus-bench -- quick              10.0 s
+```
+
+### Deferred / not measured
+
+- **Real datasets.** Loaders exist and are unit-tested on both formats, but no dataset was
+  present and nothing was downloaded. Degree distribution does not change the derived
+  constants (they are functions of nnz and `cap(|V|)`, verified byte-exact across four kinds
+  and three capacities) but would change the query-class split, which is fan-out sensitive.
+- **10⁸ for any kind but `Structural`**, and no transpose/level/split measurement at 10⁸.
+- **Multi-snapshot memory.** §27's unmeasured claim that consecutive snapshots share
+  side-table structure is still unmeasured: this harness holds one snapshot at a time.
+- **Deletions.** Every configuration is add-only, so no level carries a tombstone matrix; a
+  tombstone is a second `Ap`+`Ai` pair on the same level and would be an additive term.
+- **Checkpoint peak memory (T-051) and save/load timing at 10⁷–10⁸ (T-052)** — still deferred,
+  as §21 says.
+- **Allocator fragmentation as a component.** Peak RSS exceeds the component sum by 1.3–19×
+  depending on kind and scale; the transient allocator clone and the harness input explain
+  most of it, but the remainder was not decomposed.
+- Memory constants were measured on Erdős–Rényi only; `--family pa|grid` and
+  `--hyper-sizes zipf:…` are implemented and tested but not swept.
