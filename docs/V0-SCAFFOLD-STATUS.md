@@ -2977,3 +2977,263 @@ to `nodus-store`'s `Cargo.toml`, adding no new licence/supply-chain surface).
   real workload/benchmark motivates it, per the design doc's own T-051 "peak memory during
   save is tested" and T-052 "timed at 10⁷ and 10⁸ edges" items (neither attempted here,
   both out of this task's stated scope).
+
+## 22. Query builder (D-27, T-090's engine-side half) — `nodus-algo`
+
+**Scope note, stated plainly per this task's own instructions:** this is v0 work (D-27/
+T-090), done via an **owner-directed widening from a "v1 swarm" effort** — not because D-27
+was already scheduled for this session, but because v1's D-28 (two-executor query plan) has
+nothing real to enhance without a v0 query surface existing first. Nothing below should be
+read as "the plan always included this"; it is recorded here exactly as done, the same
+honesty level as every prior section.
+
+This crate has no mutation path at all: every operator takes `&nodus_core::snapshot::Snapshot` (an
+already-published, read-only view) and returns a `HashSet`/`Vec`/count computed from it — there is
+no delta matrix, no threshold, no fold, and nothing pending. A query builder over an existing
+immutable snapshot has no overlap with a mutation-side incremental-fold optimisation.
+
+### Where this lives, and why
+
+`crates/nodus-algo/` (previously a placeholder — this is its first real content, matching
+the pattern `nodus-core`/`nodus-store` got their first real content in prior tasks), per
+`docs/design/01-architecture-overview.md` §3's crate table: "Query builder → logical IR →
+operators ... nodus-core (v0) / set operators (vxm/mxv, Reach, hyper_expand, co-membership)
+─ read via TopologyRead" is listed against `nodus-algo`'s row ("set operators, reachability,
+co-membership... live-induced views"). `nodus`'s own facade role (T-090's "no GraphBLAS
+types in the public API, compile-time check") is **explicitly scoped out of this task** — see
+"What T-090's facade half would still need," below. `nodus-algo` depends on `graphblas` and
+`nodus-core` (both added to its `Cargo.toml`); `nodus-store` is untouched, per this task's
+instructions.
+
+### The IR and type-safety approach
+
+`crates/nodus-algo/src/ir.rs` is a small, inspectable **data record** of what a plan asked
+for (`PlanOp`/`RoleOp` enums) — it performs no execution itself; every builder method
+appends one `PlanOp`/`RoleOp` and does the actual work by calling into `nodus-core`'s
+`relation`/`hyper_relation`/`traversal`/`columns` modules (`crates/nodus-algo/src/query.rs`,
+`comembership.rs`, `hyperedge.rs`).
+
+Type safety: **type-state**, not runtime-only validation — chosen because v0's operator set
+has exactly two "shapes" of intermediate result (a vertex set, and a row batch after
+`.gather()`), so two zero-sized marker types (`query::VertexSet`, `query::RowSet`) threaded
+through `Query<'s, State>` as `PhantomData` were enough to make the row-set-only operators
+(`.project`, `.limit`) a **compile error** to call before `.gather()`, at no generic-explosion
+cost. This is documented in `query.rs`'s own module doc comment, including the explicit
+judgment call about where the line sits: *shape* mistakes (calling a row-set method on a
+vertex set) are compile errors; *name* mistakes (a relation/hyper-relation/role/column that
+doesn't exist in this particular `Snapshot`) are a `QueryError`, not a panic and not a
+type error — catching those at compile time would require the builder to be generic over the
+snapshot's schema, which nothing in this codebase has (T-032's catalog is explicitly out of
+scope, per `columns.rs`'s own doc comment).
+
+A second, edge-valued builder, `hyperedge::HyperEdgeQuery`, exists alongside `query::Query`
+for exactly one reason: D-27 §5's role-intersection pattern ("Alice as buyer AND Bob as
+seller") operates on the **hyperedge**-vector space (`vxm(alice, H_buyer)` is a vector of
+hyperedges, not vertices), not the vertex-set space every other operator in the table
+produces. The design doc itself treats this as a composition of existing primitives rather
+than a distinct top-level operator, so it is scoped as its own small chain-builder
+(`.from_role`/`.and_role`/`.or_role`) rather than forced into `Query`'s vertex-set type
+state.
+
+### Operators: full treatment vs. deferred
+
+| Operator | Status | Where |
+|---|---|---|
+| label scan | **Done.** Generalised to any property column (D-09's "label vector" doesn't exist as a separate concept in `nodus-core` yet — see the correction below) — `Query::label_scan` scans a `Column` via `iter_entries`/a `Predicate`. | `query.rs` |
+| index lookup | **Deferred.** No index type exists in `nodus-core` yet (confirmed: `grep -rn "index" crates/nodus-core/src` finds nothing resembling D-22's equality index) — exactly the "defer if no index type exists yet" case the task instructions anticipated. | — |
+| mask filter | **Done**, as a minimal equality/null predicate (`ir::Predicate`: `Eq`/`Ne`/`IsNull`/`IsNotNull`) — `Query::filter_mask`. Not a full expression language (ordering/range comparisons): `columns.rs`'s own doc comment defers "predicate-to-mask compilation (D-21)" to a future catalog layer, and D-27/D-31 keep v0 free of a text/expression language; this is the narrowest slice that is still a real, useful mask filter. | `ir.rs`, `query.rs` |
+| set expand | **Done.** `Query::expand`, over a structural or identified relation by name, either direction — `traversal::expand_frontier`. | `query.rs` |
+| reachability `*min..max` | **Done**, both bounded and unbounded — `Query::reach`, a thin wrapper over `traversal::reach` (D-29''). | `query.rs` |
+| hyper-expand | **Done.** `Query::hyper_expand`, generalised from the design doc's one-vertex definition to a frontier union (the same move `traversal::reach`/`k_hop` already make for binary relations) via `incident`/`members`. | `comembership.rs` |
+| co-membership | **Done, both forms.** Frontier form (always allowed) via `incident`/`members`; guarded matrix form (`H_{r1}·H_{r2}ᵀ`, structural `mxm`) via `PublishedHyperRelation::role_matrix`/`dup_to_owned` + `graphblas::ops::transpose`/`mxm`, refusing with `QueryError::CardinalityGuardExceeded{estimate,budget}` when `Σ_e |e|_{r1}·|e|_{r2}` exceeds the budget (default 10⁸, `ComembershipForm::matrix_default`), never silently falling back. | `comembership.rs` |
+| `ExpandRows` | **Deferred.** Needs `TopologyRead::rows(slot)`-style raw row slicing and a measured `mxm`-crossover switch (§6) — neither exists in `nodus-core` yet, and building that infrastructure from scratch is out of this task's "compile down to existing methods" scope. | — |
+| gather | **Done.** `Query::gather`, ids → column reads → `Row { vertex, values }`, ordered by ascending slot index for determinism. | `query.rs` |
+| project · limit · count | **Done.** `Query::project` (rejects a column that was never gathered — tracked via a `columns: Vec<String>` field kept in sync on every gather/project, not re-derived from plan history, so a column an earlier `.project` already dropped can't be silently re-requested), `.limit`, `.count` (on either a vertex set or a row set). | `query.rs` |
+| role intersection (D-27 §5) | **Done**, as its own edge-valued builder (see above) — `HyperEdgeQuery::from_role`/`.and_role`/`.or_role`, plus a `.members(role)` convenience to pivot the qualifying edge set back to a vertex set. | `hyperedge.rs` |
+
+Excluded from v0 (per D-27, unconditionally, not attempted): joins, aggregation beyond
+count, path enumeration, text language.
+
+### API corrections / additions found and made along the way
+
+1. **`nodus-core` has no separate "label" concept.** `docs/design/04-query-and-operators.md`
+   §1 describes label scan against "label vector (D-09)", but `crates/nodus-core/src/
+   columns.rs`'s own doc comment explicitly scopes "the catalog itself (labels/relation
+   types/columns with inferred types)" out of that module's task. There is nothing in
+   `nodus-core` today that is a label vector distinct from an ordinary property `Column`.
+   `Query::label_scan` therefore scans **any** named column against a predicate — a strict
+   generalisation of "label vector", not a different feature, and documented as such at the
+   call site. A future catalog layer (T-032+) that adds a real label concept would only need
+   `Query::label_scan` to be pointed at whatever column it designates as a type's label; no
+   change to this module's logic.
+2. **`StructuralExpand` (the trait `traversal::reach`/`k_hop`/`expand_frontier` are generic
+   over) was only implemented for the two *mutable* relation kinds** (`StructuralRelation`/
+   `IdentifiedRelation`), never for their published (T-034), immutable counterparts
+   (`PublishedStructuralRelation`/`PublishedIdentifiedRelation`) — which is exactly what a
+   query builder over a `Snapshot` needs, since `Snapshot::structural`/`identified` return
+   only the published forms. Added two small, purely additive `impl StructuralExpand for
+   Published*` blocks to `crates/nodus-core/src/traversal.rs`, each calling the exact same
+   public `neighbours_out`/`neighbours_in` methods the published types already expose — no
+   new GraphBLAS call site, no change to any existing method or test. Flagged here as a
+   `nodus-core` change (not confined to `nodus-algo`) even though the task's primary
+   instruction was "treat `relation.rs`/`hyper_relation.rs`/`traversal.rs` as building
+   blocks, not things you reimplement" — this is additive plumbing the query builder
+   genuinely could not work without, not a reimplementation of any existing algebra.
+3. **No public way to reconstruct a `VertexId`/`EdgeId` from a raw slot index outside
+   `nodus-core`.** `Slot::from_index` is `pub(crate)` by design (its own doc comment: "does
+   not check the index against any particular allocator's `slot_count()`"); every existing
+   in-crate caller (`relation.rs`, `hyper_relation.rs`) uses it internally after a GraphBLAS
+   `extract_tuples()` call. `nodus-algo`'s `label_scan` (translating a `Column::iter_entries`
+   raw index back to a `VertexId`) and the guarded matrix co-membership form (translating a
+   `Vector::extract_tuples` row index back to a `VertexId`) both need exactly this, from
+   outside the crate. Added `SlotAllocator::id_from_index(&self, idx: u64) -> Id<K>` to
+   `crates/nodus-core/src/id.rs` — a one-line wrapper around `self.id(Slot::from_index(idx))`
+   with the same panic contract as the existing `id()`, purely additive, no existing method
+   touched.
+4. Confirmed **no `mxm_published`/matrix-level `eWiseMult` helper exists** in
+   `crates/graphblas/src/ops.rs` (only `mxv_published`/`vxm_published`) — the guarded matrix
+   co-membership form therefore follows `traversal::two_hop_via_mxm`'s already-established
+   precedent exactly: dup the published role matrices to owned `Matrix<bool>` via
+   `PublishedMatrix::dup_to_owned` (the same accessor `PublishedStructuralRelation::
+   to_mutable` uses), then call `graphblas::ops::transpose`/`mxm` directly on the owned
+   copies, structural semiring only (`Semiring::lor_land_bool`). No change to `graphblas` or
+   `container.rs` was needed or made.
+
+### Golden-query test results
+
+`cargo test -p nodus-algo -- --test-threads=1`: **12/12 passed** in
+`crates/nodus-algo/tests/golden_queries.rs` (plus 0 unit tests in `src/`, all logic being
+exercised black-box through the public builder API):
+
+```
+test comembership_frontier_and_matrix_forms_agree ... ok
+test comembership_matrix_form_cardinality_guard_refuses_with_an_estimate ... ok
+test gather_project_limit_count_terminals ... ok
+test hyper_expand_connects_buyers_to_sellers_of_their_edges ... ok
+test intersect_and_union_over_two_vertex_set_queries ... ok
+test label_scan_then_expand_matches_direct_primitive_calls ... ok
+test oracle_reach_via_builder_matches_traversal_module_across_40_seeds ... ok
+test project_rejects_a_column_that_was_never_gathered ... ok
+test reach_bounded_and_unbounded_match_traversal_module_directly_over_published_relation ... ok
+test role_intersection_golden_query_alice_buyer_and_bob_seller ... ok
+test role_intersection_or_role_is_union_of_incident_sets ... ok
+test unknown_relation_name_is_a_query_error_not_a_panic ... ok
+```
+
+Coverage, explicitly:
+
+- **The role-intersection golden query** (`docs/PLAN.md`'s M-4, T-086''): a `Sale`
+  hyper-relation (roles `buyer`/`seller`) with three hyperedges is built, then
+  `HyperEdgeQuery::from_role(..., "buyer", alice).and_role("seller", bob)` is compared
+  against a direct oracle (`incident()` called twice + a plain `HashSet` intersection) —
+  exact match, and the count (`1`, only the edge where Alice bought from Bob) is asserted
+  explicitly. A second test exercises `.or_role` (disjunction) the same way.
+- **Label scan + expand**: `Query::label_scan` against a bool `active` column, then
+  `.expand("knows", Forward)`, checked against a direct `neighbours_out` union oracle.
+- **Bounded and unbounded reachability through the builder**: both the small hand-built
+  6-vertex graph (with a cycle, to exercise the unbounded visited-mask closure actually
+  terminating and still reaching the whole component) and a **40-seed oracle-differential**
+  suite (`oracle_reach_via_builder_matches_traversal_module_across_40_seeds`, matching the
+  seeded-LCG style `traversal.rs`'s own tests use) comparing `Query::reach`'s result against
+  `nodus_core::traversal::reach` called directly on the same published relation, across four
+  `(min, max)` combinations per seed.
+- **Hyper-expand**: buyers → sellers-of-their-purchases, checked against the expected set by
+  hand (Alice → {Bob, Carol}).
+- **Co-membership, both forms**: frontier and guarded-matrix forms are asserted to agree on
+  the same dataset/query, and a separate test drives the cardinality guard to refuse with
+  `budget: 0`, asserting the returned estimate is `> 0` (not a silent fallback).
+- **Gather → project → limit → count terminals**: gather two columns, assert row content,
+  project down to one column, limit to 2 rows, assert both `.rows().len()` and `.count()`;
+  a separate test confirms `.count()` also works directly on a vertex-set query (no gather
+  needed) and that `.project` rejects an ungathered column name as a `QueryError`, not a
+  panic.
+- **Set intersection/union** between two independently-built `Query<VertexSet>` chains
+  (the algebraic form D-27 §5 generalises to when both operands are already vertex sets),
+  checked against hand-computed expected sets.
+- **Error path**: an unknown relation name from `.expand` returns `QueryError::
+  UnknownRelation`, not a panic.
+
+### Verification, exact commands and results
+
+```
+$ cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.61s
+```
+
+```
+$ cargo test --workspace -- --test-threads=1
+```
+Every pre-existing suite still passes unchanged (`nodus-core`: 58 passed; `nodus-store`: 40
+passed; `graphblas`: 35 passed; `graphblas-sys`: 1 passed; `nodus`: 1 passed); the new
+`nodus-algo` suite: **12 passed, 0 failed**.
+
+```
+$ cargo clippy -p nodus-algo --all-targets
+```
+Zero warnings from `nodus-algo` itself (one `doc_nested_refdefs` lint was hit and fixed
+during development — a markdown link-reference-in-a-list-item shape in `lib.rs`'s doc
+comment — before this run). The only warnings in the combined `-p nodus-algo` output are the
+pre-existing `graphblas`/`graphblas-sys` baseline (undocumented-unsafe-block lints in
+generated bindings and a macro-generated accessor, `&PathBuf` vs `&Path` in `build.rs`) —
+none new, none in this task's files.
+
+```
+$ cargo clippy -p nodus-core --all-targets
+```
+Zero new warnings from the `id.rs`/`traversal.rs` additions (the new `id_from_index` method
+and the two `impl StructuralExpand for Published*` blocks).
+
+```
+$ cargo deny check
+...
+advisories ok, bans ok, licenses ok, sources ok
+```
+Same pre-existing informational notices as every other section (unmatched license
+allowances from `deny.toml`'s allow-list, `shlex` at two versions via `bindgen` vs. `cmake`)
+— `nodus-algo`'s only new dependencies are the workspace-internal path deps on `graphblas`
+and `nodus-core`, adding no new licence/supply-chain surface.
+
+### What's built vs. what remains (honest summary)
+
+- **Done, fully:** the IR (`ir::PlanOp`/`RoleOp`), the type-state builder (`query::Query`
+  over `VertexSet`/`RowSet`), the edge-valued role-intersection builder
+  (`hyperedge::HyperEdgeQuery`), and the operator list in the table above — label scan
+  (generalised), mask filter (equality/null subset), set expand, bounded/unbounded
+  reachability, hyper-expand, co-membership (both forms with a real cardinality guard),
+  gather, project, limit, count, plus intersect/union combinators and the golden
+  role-intersection pattern. Twelve tests, oracle-differential where it matters most
+  (reachability across 40 seeds, the role-intersection query, co-membership form agreement).
+- **Deliberately deferred, and why:** index lookup (no index type exists in `nodus-core`
+  yet — D-22 itself is deferred in the decision log "unless Phase P users need them");
+  `ExpandRows` (needs `TopologyRead`-style raw row slicing plus a measured `mxm`-crossover
+  that doesn't exist yet — building that from scratch is out of this pass's "compile down to
+  existing methods" scope, not a difficulty judgment call); a full predicate/expression
+  language beyond equality/null (explicitly out of v0 per D-27/D-31, and `columns.rs`'s own
+  doc comment already defers general predicate-to-mask compilation to a future catalog
+  layer).
+- **What T-090's facade half (`nodus` crate) would still need**, explicitly scoped out of
+  this task: re-exporting `nodus-algo`'s `Query`/`HyperEdgeQuery`/`ir` types through a
+  `nodus`-crate-owned API that never names a `graphblas`/`nodus-core` GraphBLAS type in its
+  public signatures (today, `Query`'s methods take `&nodus_core::snapshot::Snapshot`
+  directly and its errors wrap `graphblas::GraphBlasError`/`nodus_core::relation::
+  RelationError` etc. by name — exactly the leakage T-090's "no GraphBLAS types leak,
+  compile-time check" is meant to close), plus whatever compile-time check (a `nodus`-crate
+  test asserting no `graphblas`/`graphblas-sys`/`nodus-core::relation`/`hyper_relation`
+  type appears in `nodus`'s own public API, e.g. via a doc-based or trait-bound assertion)
+  T-090 has in mind. Not attempted here per this task's own suggested split ("a reasonable
+  split... `nodus`'s facade role... can be a smaller, separate follow-up if it doesn't fit
+  cleanly in this task").
+- **Further D-27 operators a follow-up could add once the missing infrastructure exists**:
+  index lookup (once T-032/D-22 lands an equality index type) and `ExpandRows` (once
+  `TopologyRead` grows the raw-row-slicing accessor §6 assumes) — both are additive to this
+  module's shape (a new `PlanOp` variant, a new `Query` method, no change to what's already
+  here) rather than requiring a redesign.
+- **Decision-worthy, flagged rather than silently absorbed** (also noted inline in
+  `crates/nodus-algo/src/comembership.rs`'s doc comments): the guarded matrix co-membership
+  form's cardinality estimate (`Σ_e |e|_{r1}·|e|_{r2}`) is computed by dup'ing both role
+  matrices to owned form and counting per-column nonzeros via `extract_tuples` — correct, but
+  itself O(nnz) work paid *before* the guard can refuse a too-expensive query; a production
+  version would want a cheaper estimate path (e.g. maintained per-hyperedge degree counters)
+  that doesn't require materialising the tuples just to decide whether to proceed. Not
+  attempted here — this pass's job was a correct, honestly-scoped v0 operator, not a
+  performance-tuned one (no benchmark numbers are claimed anywhere in this section).

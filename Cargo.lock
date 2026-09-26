@@ -165,6 +165,10 @@ version = "0.0.0"
 [[package]]
 name = "nodus-algo"
 version = "0.0.0"
+dependencies = [
+ "graphblas",
+ "nodus-core",
+]
 
 [[package]]
 name = "nodus-core"

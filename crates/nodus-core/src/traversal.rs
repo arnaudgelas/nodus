@@ -64,7 +64,9 @@ use std::fmt;
 use graphblas::{ops, Context, GraphBlasError, Matrix};
 
 use crate::id::{VertexId, VertexSlotAllocator};
-use crate::relation::{IdentifiedRelation, RelationError, StructuralRelation};
+use crate::relation::{
+    IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation, RelationError, StructuralRelation,
+};
 
 /// Errors from traversal operations: either a relation query failed (typically a stale
 /// vertex id) or the one real GraphBLAS call this module makes ([`two_hop_via_mxm`]) failed.
@@ -159,6 +161,50 @@ impl StructuralExpand for StructuralRelation {
 }
 
 impl StructuralExpand for IdentifiedRelation {
+    fn expand_out(&self, verts: &VertexSlotAllocator, frontier: &HashSet<VertexId>) -> Result<HashSet<VertexId>> {
+        let mut out = HashSet::new();
+        for &v in frontier {
+            out.extend(self.neighbours_out(verts, v)?);
+        }
+        Ok(out)
+    }
+
+    fn expand_in(&self, verts: &VertexSlotAllocator, frontier: &HashSet<VertexId>) -> Result<HashSet<VertexId>> {
+        let mut out = HashSet::new();
+        for &v in frontier {
+            out.extend(self.neighbours_in(verts, v)?);
+        }
+        Ok(out)
+    }
+}
+
+/// D-27/T-090 addition: the query builder in `nodus-algo` runs `Reach`/`k_hop` over an
+/// **immutable, published** `Snapshot` (`crate::snapshot::Snapshot`), never over a mutable
+/// working relation -- that is the entire point of "a query builder over an existing
+/// immutable/published snapshot" (see this task's scope note). [`StructuralExpand`] was only
+/// implemented for the two mutable relation kinds above; these two impls extend the same
+/// trait, calling the exact same public `neighbours_out`/`neighbours_in` methods
+/// `PublishedStructuralRelation`/`PublishedIdentifiedRelation` (T-034) already expose, with no
+/// new GraphBLAS call site and no change to any existing method. Purely additive.
+impl StructuralExpand for PublishedStructuralRelation {
+    fn expand_out(&self, verts: &VertexSlotAllocator, frontier: &HashSet<VertexId>) -> Result<HashSet<VertexId>> {
+        let mut out = HashSet::new();
+        for &v in frontier {
+            out.extend(self.neighbours_out(verts, v)?);
+        }
+        Ok(out)
+    }
+
+    fn expand_in(&self, verts: &VertexSlotAllocator, frontier: &HashSet<VertexId>) -> Result<HashSet<VertexId>> {
+        let mut out = HashSet::new();
+        for &v in frontier {
+            out.extend(self.neighbours_in(verts, v)?);
+        }
+        Ok(out)
+    }
+}
+
+impl StructuralExpand for PublishedIdentifiedRelation {
     fn expand_out(&self, verts: &VertexSlotAllocator, frontier: &HashSet<VertexId>) -> Result<HashSet<VertexId>> {
         let mut out = HashSet::new();
         for &v in frontier {

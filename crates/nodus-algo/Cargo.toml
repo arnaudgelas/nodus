@@ -5,5 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+graphblas = { path = "../graphblas" }
+nodus-core = { path = "../nodus-core" }
+
 [lints]
 workspace = true

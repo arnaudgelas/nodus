@@ -398,6 +398,17 @@ impl<K> SlotAllocator<K> {
         Id::new_unchecked(gen, slot.0)
     }
 
+    /// Packs a raw slot index together with its *current* generation into an `Id<K>` --
+    /// equivalent to `self.id(Slot::from_index(idx))`, exposed publicly (unlike
+    /// `Slot::from_index`, which is crate-private) because a downstream crate that reads raw
+    /// row/column indices back from a `GrB_Matrix`/`GrB_Vector` extract or a [`crate::columns`]
+    /// scan (e.g. `nodus-algo`'s query builder, D-27/T-090) has no other way to turn such an
+    /// index back into a stable `Id`. Same panic contract as [`Self::id`]: the index must have
+    /// actually been produced by this allocator.
+    pub fn id_from_index(&self, idx: u64) -> Id<K> {
+        self.id(Slot::from_index(idx))
+    }
+
     /// Resolves an id to its slot, rejecting it as [`StaleId`] if the id's encoded generation
     /// does not match the slot's current generation (or the slot index is out of range, i.e.
     /// was never allocated at all). This is the core correctness guarantee D-05 exists for: a
