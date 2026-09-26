@@ -363,7 +363,7 @@ impl WriteTxn {
 
     /// Whether `v` is a live vertex of this transaction's state.
     pub fn contains_vertex(&self, v: VertexId) -> bool {
-        self.w_ref().map(|w| crate::snapshot::is_live(w.vertex_allocator(), v)).unwrap_or(false)
+        self.w_ref().map(|w| w.vertex_allocator().resolve(v).is_ok()).unwrap_or(false)
     }
 
     // --- labels and properties ----------------------------------------------------------

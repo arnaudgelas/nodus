@@ -5,7 +5,7 @@ use std::sync::Arc;
 use nodus_core::level::{merge_levels, Level, LevelInput};
 use nodus_core::relation::EdgeIdRaw;
 use nodus_core::snapshot::Snapshot as CoreSnapshot;
-use nodus_core::{EdgeId, Value, VertexId, MAX_GEN};
+use nodus_core::{EdgeId, Value, VertexId};
 
 use crate::database::{label_column, RelationKind, LABEL_COLUMN_PREFIX};
 use crate::error::{Error, Result};
@@ -103,12 +103,15 @@ impl Snapshot {
 
     // --- vertices -----------------------------------------------------------------------
 
-    /// Whether `v` is a live vertex in this snapshot. Besides the generation check every
-    /// other method performs, this also rejects an id whose slot is on the free list -- the
-    /// one way to hold such an id is from an aborted transaction that reused a freed slot
-    /// (O(free-list length); the free list is only long after many deletions).
+    /// Whether `v` is a live vertex in this snapshot.
+    ///
+    /// Plain `resolve` (O(1)). It used to also scan the free list, because
+    /// `SlotAllocator::resolve` accepted an id minted by an *aborted* transaction that reused
+    /// a freed slot; §32 fixed that in `nodus-core` (the generation is bumped on free *and*
+    /// on reuse, so free slots carry an odd generation no id ever holds) and the workaround
+    /// is gone.
     pub fn contains_vertex(&self, v: VertexId) -> bool {
-        is_live(self.core.vertex_allocator(), v)
+        self.core.vertex_allocator().resolve(v).is_ok()
     }
 
     /// Number of live vertices.
@@ -119,16 +122,9 @@ impl Snapshot {
     /// Every live vertex, in slot order. O(slots ever allocated).
     pub fn vertices(&self) -> Vec<VertexId> {
         let alloc = self.core.vertex_allocator();
-        let mut free = vec![false; alloc.slot_count()];
-        for &f in alloc.free_list() {
-            free[f as usize] = true;
-        }
-        alloc
-            .gens()
-            .iter()
-            .enumerate()
-            .filter(|&(i, &g)| !free[i] && g < MAX_GEN)
-            .map(|(i, _)| alloc.id_from_index(i as u64))
+        (0..alloc.slot_count() as u64)
+            .filter(|&i| alloc.is_live_slot(i))
+            .map(|i| alloc.id_from_index(i))
             .collect()
     }
 
@@ -140,7 +136,7 @@ impl Snapshot {
     /// The live vertex at slot `index`, if any.
     pub fn vertex_at_slot(&self, index: u64) -> Option<VertexId> {
         let alloc = self.core.vertex_allocator();
-        if index as usize >= alloc.slot_count() || alloc.free_list().contains(&index) {
+        if !alloc.is_live_slot(index) {
             return None;
         }
         Some(alloc.id_from_index(index))
@@ -370,14 +366,6 @@ impl Snapshot {
             rel.vertex_capacity(),
             rel.edge_capacity(),
         ))
-    }
-}
-
-/// See [`Snapshot::contains_vertex`].
-pub(crate) fn is_live<K>(alloc: &nodus_core::SlotAllocator<K>, id: nodus_core::Id<K>) -> bool {
-    match alloc.resolve(id) {
-        Ok(slot) => !alloc.free_list().contains(&slot.index()),
-        Err(_) => false,
     }
 }
 

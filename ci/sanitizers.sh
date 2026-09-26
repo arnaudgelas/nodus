@@ -59,7 +59,10 @@ CORE_TESTS=(
 
 run() { # run <label> <cargo test args...>
   local label="$1"; shift
-  cargo test --target "$HOST_TARGET" "$@" > "$OUT/$label.log" 2>&1
+  # -Zbuild-std: nightly refuses to link sanitizer-instrumented crates against an
+  # uninstrumented prebuilt std ("mixing -Zsanitizer will cause an ABI mismatch"),
+  # and an instrumented std is what we want anyway.
+  cargo test -Zbuild-std --target "$HOST_TARGET" "$@" > "$OUT/$label.log" 2>&1
   local rc=$?
   local reports
   reports=$(grep -c 'WARNING: ThreadSanitizer\|ERROR: AddressSanitizer' "$OUT/$label.log")

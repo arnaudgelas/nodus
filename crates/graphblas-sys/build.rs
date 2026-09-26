@@ -268,6 +268,12 @@ fn link_vendored(manifest_dir: &PathBuf, _out_dir: &PathBuf) -> PathBuf {
         if openmp.required {
             // Makes CMake itself FATAL_ERROR if FindOpenMP comes up empty.
             cfg.define("SUITESPARSE_USE_STRICT", "ON");
+            // ...but STRICT also turns *every* SUITESPARSE_USE_* into a hard
+            // requirement, and SuiteSparsePolicy defaults CUDA to ON, so a plain
+            // `GRAPHBLAS_OPENMP=on` failed configure here with "CUDA required for
+            // SuiteSparse but not found" (§32). We never want CUDA in v0; say so
+            // explicitly so STRICT only strengthens the OpenMP requirement.
+            cfg.define("SUITESPARSE_USE_CUDA", "OFF");
         }
         if let Some(prefix) = &openmp.prefix {
             // Apple clang + Homebrew libomp: FindOpenMP honours OpenMP_ROOT

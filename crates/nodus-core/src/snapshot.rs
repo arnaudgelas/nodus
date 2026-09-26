@@ -649,6 +649,94 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
+    /// §31/§32: a transaction that reuses a slot freed by an earlier *committed* transaction
+    /// and then aborts must not leave behind an id the committed snapshot resolves. Before
+    /// the two-bumps-per-cycle fix in `id.rs` it did — both allocators read the same
+    /// generation for the slot — and the `nodus` facade worked around it by also scanning
+    /// the free list in `contains_vertex`.
+    #[test]
+    fn a_vertex_id_minted_by_an_aborted_transaction_that_reused_a_freed_slot_is_stale() {
+        let db = Database::new();
+        db.commit(|w| {
+            let v = w.vertex_allocator_mut().allocate_id();
+            let slot = w.vertex_allocator().resolve(v).unwrap();
+            w.vertex_allocator_mut().free(slot);
+            Ok(())
+        })
+        .unwrap();
+
+        // The aborted transaction: reuse the freed slot, keep the id, then fail the closure
+        // so `commit` never swaps the snapshot in.
+        let mut orphan = None;
+        let err = db.commit(|w| {
+            orphan = Some(w.vertex_allocator_mut().allocate_id());
+            Err(SnapshotError::UnknownName("deliberate abort".into()))
+        });
+        assert!(err.is_err());
+        let orphan = orphan.unwrap();
+
+        let snap = db.read();
+        assert!(
+            snap.vertex_allocator().resolve(orphan).is_err(),
+            "an aborted transaction's reused-slot id must not resolve against the committed snapshot"
+        );
+        assert!(!snap.vertex_allocator().is_live_slot(orphan.slot()));
+    }
+
+    #[test]
+    fn an_edge_id_minted_by_an_aborted_transaction_that_reused_a_freed_slot_is_stale() {
+        let db = Database::new();
+        db.commit(|w| {
+            let e = w.edge_allocator_mut().allocate_id();
+            let slot = w.edge_allocator().resolve(e).unwrap();
+            w.edge_allocator_mut().free(slot);
+            Ok(())
+        })
+        .unwrap();
+
+        let mut orphan = None;
+        let err = db.commit(|w| {
+            orphan = Some(w.edge_allocator_mut().allocate_id());
+            Err(SnapshotError::UnknownName("deliberate abort".into()))
+        });
+        assert!(err.is_err());
+        let orphan = orphan.unwrap();
+
+        let snap = db.read();
+        assert!(snap.edge_allocator().resolve(orphan).is_err());
+        assert!(!snap.edge_allocator().is_live_slot(orphan.slot()));
+    }
+
+    /// The committing counterpart: the same reuse, *committed*, must produce a live id — the
+    /// fix must not reject legitimate slot reuse.
+    #[test]
+    fn a_committed_reuse_of_a_freed_slot_yields_a_live_id() {
+        let db = Database::new();
+        let mut first = None;
+        db.commit(|w| {
+            let v = w.vertex_allocator_mut().allocate_id();
+            first = Some(v);
+            let slot = w.vertex_allocator().resolve(v).unwrap();
+            w.vertex_allocator_mut().free(slot);
+            Ok(())
+        })
+        .unwrap();
+
+        let mut reused = None;
+        db.commit(|w| {
+            reused = Some(w.vertex_allocator_mut().allocate_id());
+            Ok(())
+        })
+        .unwrap();
+        let (first, reused) = (first.unwrap(), reused.unwrap());
+
+        let snap = db.read();
+        assert_eq!(reused.slot(), first.slot(), "v0 policy: immediate reuse");
+        assert_ne!(reused, first);
+        assert!(snap.vertex_allocator().resolve(reused).is_ok());
+        assert!(snap.vertex_allocator().resolve(first).is_err());
+    }
+
     #[test]
     fn empty_database_has_no_vertices_and_no_relations() {
         let db = Database::new();

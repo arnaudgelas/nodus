@@ -16,6 +16,11 @@
 //! [`VertexKind`]/[`EdgeKind`] marker types so a `VertexId` cannot be passed where an `EdgeId`
 //! is expected, even though both are `Id<K>` under the hood.
 //!
+//! The generation is bumped on `free` *and* again when `allocate` reuses the slot, so live
+//! slots always carry an even generation and free/retired ones an odd one; `resolve` checks
+//! the parity as well as the match. See [`SlotAllocator`]'s docs for why (an id minted by an
+//! aborted transaction that reused a freed slot used to resolve).
+//!
 //! v0 policy (also D-05): a freed slot is reused immediately, on the next `allocate()`. v1's
 //! epoch-retirement (a slot is only reused once no live snapshot could still resolve its old
 //! generation) is explicitly out of scope here — see the `retire` note on [`SlotAllocator`]
@@ -252,6 +257,22 @@ impl std::error::Error for StaleId {}
 /// mint/resolve `VertexId`s, and likewise for edges — this is enforced at compile time, not by
 /// convention.
 ///
+/// # Generation parity: live slots are even, free slots are odd
+///
+/// A slot's generation is bumped **twice per free/reuse cycle** — once by [`Self::free`]
+/// (live `g` → free `g+1`) and once by [`Self::allocate`] when it pops that slot off the
+/// free list (free `g+1` → live `g+2`). Every id this allocator ever mints therefore carries
+/// an *even* generation, and an odd generation means "this slot is currently free or
+/// retired". [`Self::resolve`] checks both the match and the parity.
+///
+/// This is what closes the abort-then-reuse hole §31 recorded: a transaction that allocates
+/// a slot the committed snapshot had already freed, mints an id for it, and then **aborts**,
+/// leaves the committed allocator at the free generation `g+1` while the orphaned id carries
+/// `g+2` — so `resolve` rejects it. With a single bump the two coincided and the id resolved
+/// against a slot nothing lives in. The cost is half the generation space per slot (2^23
+/// free/reuse cycles rather than 2^24 before a slot is retired), which is not a constraint
+/// worth trading a silent-aliasing bug for.
+///
 /// v0 policy: [`Self::allocate`] reuses a freed slot immediately. v1 is expected to add
 /// epoch-aware retirement (a freed slot is only added back to the free list once no live
 /// snapshot could still resolve its pre-free generation) — that would slot in as a
@@ -342,8 +363,21 @@ impl<K> SlotAllocator<K> {
 
     /// Allocates a slot: reuses the most recently freed slot if one is available (v0's
     /// immediate-reuse policy), otherwise grows by one.
+    ///
+    /// Reuse **bumps the slot's generation a second time** (see the
+    /// [live-even/free-odd invariant](Self#generation-parity-live-slots-are-even-free-slots-are-odd)
+    /// on the type docs). Without that second bump, an id minted by a transaction that
+    /// reused a freed slot and then **aborted** still matched the committed allocator's
+    /// generation for that slot and [`Self::resolve`] accepted it (§31 found this; the
+    /// facade worked around it by also scanning the free list). With it, the aborted
+    /// transaction's id carries `g + 2` while the committed allocator is still at `g + 1`,
+    /// so `resolve` rejects it as stale with no free-list scan at all.
     pub fn allocate(&mut self) -> Slot {
         if let Some(idx) = self.free.pop() {
+            // `free` only requeues a slot when a second bump still fits (see `free`).
+            let gen = &mut self.gens[idx as usize];
+            debug_assert!(*gen % 2 == 1, "a slot on the free list must hold a free (odd) generation");
+            *gen += 1;
             return Slot(idx);
         }
         let idx = self.gens.len() as u64;
@@ -367,6 +401,10 @@ impl<K> SlotAllocator<K> {
     /// generation is rejected by future [`Self::resolve`] calls, then returns it to the free
     /// list for immediate reuse (v0 policy).
     ///
+    /// The bump here moves the slot to a **free (odd) generation** that no id ever carries;
+    /// [`Self::allocate`] bumps again on reuse. That is what makes an id minted by an
+    /// aborted transaction resolvable-as-stale — see [`Self::allocate`].
+    ///
     /// Generation-wrap policy at `gen == MAX_GEN` (2^24 - 1): rather than wrapping back to 0 —
     /// which would let a sufficiently old, still-outstanding id collide with a freshly
     /// reallocated one at the same generation, exactly the ABA bug D-05 exists to prevent —
@@ -384,9 +422,23 @@ impl<K> SlotAllocator<K> {
             .expect("free() called on a slot index this allocator never allocated");
         if *gen < MAX_GEN {
             *gen += 1;
-            self.free.push(slot.0);
+            // Requeue only if `allocate`'s second bump would still fit. `MAX_GEN` is odd,
+            // so `*gen == MAX_GEN` here means the slot has just landed on its last free
+            // generation: mark it dead (nothing can resolve it) but never reuse it.
+            if *gen < MAX_GEN {
+                self.free.push(slot.0);
+            }
         }
         // else: retired, per the doc comment above — do not touch `gen`, do not requeue.
+    }
+
+    /// Whether slot `idx` is currently **live** — allocated, not freed, not retired.
+    ///
+    /// O(1): it reads the slot's generation parity (live slots are even, free ones odd; see
+    /// the type docs). Added for §32 so callers that want "is this slot occupied?" no longer
+    /// scan the free list.
+    pub fn is_live_slot(&self, idx: u64) -> bool {
+        matches!(self.gens.get(idx as usize), Some(g) if g % 2 == 0)
     }
 
     /// Packs `slot` together with its *current* generation into an `Id<K>`.
@@ -411,13 +463,15 @@ impl<K> SlotAllocator<K> {
 
     /// Resolves an id to its slot, rejecting it as [`StaleId`] if the id's encoded generation
     /// does not match the slot's current generation (or the slot index is out of range, i.e.
-    /// was never allocated at all). This is the core correctness guarantee D-05 exists for: a
-    /// stale id is never silently resolved to whatever now occupies that slot.
+    /// was never allocated at all), **or if the slot is currently free/retired** (an odd
+    /// generation — see the parity invariant on the type docs). This is the core correctness
+    /// guarantee D-05 exists for: a stale id is never silently resolved to whatever now
+    /// occupies that slot, and a *freed* slot resolves for nobody.
     pub fn resolve(&self, id: Id<K>) -> Result<Slot, StaleId> {
         let slot_idx = id.slot();
         let found_gen = self.gens.get(slot_idx as usize).copied();
         match found_gen {
-            Some(g) if g == id.gen() => Ok(Slot(slot_idx)),
+            Some(g) if g == id.gen() && g % 2 == 0 => Ok(Slot(slot_idx)),
             _ => Err(StaleId {
                 slot: slot_idx,
                 expected_gen: id.gen(),
@@ -521,12 +575,58 @@ mod tests {
         let slot1 = alloc.allocate();
         assert_eq!(slot1.index(), slot0.index(), "v0 policy: immediate reuse");
         let new_id = alloc.id(slot1);
-        assert_eq!(new_id.gen(), 1);
+        // Two bumps per cycle (§32): `free` moved 0 -> 1 (free/odd), `allocate` 1 -> 2.
+        assert_eq!(new_id.gen(), 2);
         assert_ne!(new_id, old_id);
         assert_eq!(alloc.resolve(new_id).unwrap().index(), slot1.index());
 
         // And the pre-free id is still rejected after reallocation, not aliased onto it.
         assert!(alloc.resolve(old_id).is_err());
+    }
+
+    #[test]
+    fn a_freed_slot_resolves_for_nobody() {
+        let mut alloc: VertexSlotAllocator = SlotAllocator::new();
+        let slot = alloc.allocate();
+        assert!(alloc.is_live_slot(slot.index()));
+        alloc.free(slot);
+        assert!(!alloc.is_live_slot(slot.index()));
+        // Not just the pre-free id: the id the *free generation* would pack is rejected too,
+        // so there is no bit pattern that resolves to an unoccupied slot.
+        let free_gen_id = VertexId::new(1, slot.index()).unwrap();
+        assert!(alloc.resolve(free_gen_id).is_err());
+    }
+
+    #[test]
+    fn an_id_minted_by_an_aborted_reuse_does_not_resolve_against_the_pre_abort_allocator() {
+        // §31's bug, at the allocator level: the committed state has a freed slot; a
+        // transaction reuses it, mints an id, then aborts (its allocator clone is dropped).
+        let mut committed: VertexSlotAllocator = SlotAllocator::new();
+        let slot = committed.allocate();
+        committed.free(slot);
+
+        let mut aborted = committed.clone();
+        let reused = aborted.allocate();
+        assert_eq!(reused.index(), slot.index(), "v0 policy: immediate reuse");
+        let orphan = aborted.id(reused);
+        assert!(aborted.resolve(orphan).is_ok(), "live inside the transaction");
+
+        // ...and dead everywhere else. Before §32 this resolved, because both allocators
+        // read generation `1` for the slot.
+        let err = committed.resolve(orphan).unwrap_err();
+        assert_eq!(err.slot, slot.index());
+        assert_eq!(err.expected_gen, 2);
+        assert_eq!(err.found_gen, Some(1));
+    }
+
+    #[test]
+    fn the_same_holds_for_edge_ids() {
+        let mut committed: EdgeSlotAllocator = SlotAllocator::new();
+        let slot = committed.allocate();
+        committed.free(slot);
+        let mut aborted = committed.clone();
+        let orphan = aborted.allocate_id();
+        assert!(committed.resolve(orphan).is_err());
     }
 
     #[test]
@@ -571,22 +671,29 @@ mod tests {
         assert_eq!(alloc.gens[slot.index() as usize], MAX_GEN);
         assert!(!alloc.free.contains(&slot.index()));
 
-        // The retired slot's last id is still correctly rejected as stale by nothing (its
-        // generation still matches) -- but no *new* id can ever be minted for it that would
-        // collide, since the slot never comes back from allocate().
+        // MAX_GEN is odd, so under §32's parity rule a retired slot is also a *dead* slot:
+        // `last_id` no longer resolves either. And no new id can ever be minted for the slot,
+        // since it never comes back from allocate().
+        assert!(alloc.resolve(last_id).is_err());
         let other = alloc.allocate();
         assert_ne!(other.index(), slot.index());
     }
 
     #[test]
-    fn generation_one_below_max_can_still_be_reused_once() {
+    fn generation_one_below_max_is_retired_on_free_not_reused() {
+        // Two bumps per cycle (§32) means the last *live* generation is MAX_GEN - 1: freeing
+        // from there lands on MAX_GEN, which leaves no room for allocate's second bump, so
+        // `free` must retire the slot rather than requeue it.
         let mut alloc: VertexSlotAllocator = SlotAllocator::new();
         let slot = alloc.allocate();
         alloc.gens[slot.index() as usize] = MAX_GEN - 1;
-        alloc.free(slot); // -> MAX_GEN, still requeued
-        let reused = alloc.allocate();
-        assert_eq!(reused.index(), slot.index());
-        assert_eq!(alloc.id(reused).gen(), MAX_GEN);
+        let last_id = alloc.id(slot);
+        assert!(alloc.resolve(last_id).is_ok());
+        alloc.free(slot);
+        assert_eq!(alloc.gens[slot.index() as usize], MAX_GEN);
+        assert!(!alloc.free.contains(&slot.index()), "retired, not requeued");
+        assert!(alloc.resolve(last_id).is_err());
+        assert_ne!(alloc.allocate().index(), slot.index());
     }
 
     // ---- property-style adversarial test: many allocate/free cycles, fixed seed ----
