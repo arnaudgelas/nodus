@@ -282,8 +282,8 @@ fn oracle_bfs(g: &RefGraph, src: u64) -> (BTreeMap<u64, u64>, BTreeMap<u64, u64>
     while let Some(v) = queue.pop_front() {
         let lv = level[&v];
         for t in g.out(v) {
-            if !level.contains_key(&t) {
-                level.insert(t, lv + 1);
+            if let std::collections::btree_map::Entry::Vacant(e) = level.entry(t) {
+                e.insert(lv + 1);
                 queue.push_back(t);
             }
         }
