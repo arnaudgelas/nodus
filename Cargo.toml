@@ -8,6 +8,7 @@ members = [
     "crates/nodus-algo",
     "crates/nodus",
     "crates/nodus-py",
+    "crates/nodus-bench",
 ]
 
 [workspace.package]

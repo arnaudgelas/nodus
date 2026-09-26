@@ -1,0 +1,337 @@
+//! `nodus-bench` CLI.
+//!
+//! ```text
+//! nodus-bench memory  [options]   one memory-model configuration -> one JSON record
+//! nodus-bench split   [options]   the matrix/gather split per query class
+//! nodus-bench gen     [options]   generate a graph and print its shape (no engine work)
+//! nodus-bench load --path P       load a local dataset and print its shape
+//! nodus-bench quick               the CI sweep: every kind, small, under a minute
+//! ```
+//!
+//! Every subcommand writes newline-delimited JSON to stdout when `--json` is given, and a
+//! readable table otherwise. Numbers are only meaningful from a `--release` build; the
+//! binary says so on stderr when it detects a debug build.
+
+use nodus_bench::build::Kind;
+use nodus_bench::gen::{self, Family, SizeDist};
+use nodus_bench::memory::{self, Config, Source};
+use nodus_bench::report;
+use nodus_bench::{load, split};
+use nodus_core::{Column, CompactionPolicy, Database, Value};
+use std::process::ExitCode;
+
+const USAGE: &str = "\
+nodus-bench — T-005 harness / T-085 memory model
+
+USAGE:
+    nodus-bench <command> [options]
+
+COMMANDS:
+    memory      measure one memory-model configuration
+    split       measure the matrix/gather split per query class
+    gen         generate a synthetic graph and print its shape
+    load        load a local MatrixMarket/SNAP file and print its shape
+    quick       the CI sweep (every relation kind, small, < 1 minute)
+
+COMMON OPTIONS:
+    --json                  newline-delimited JSON instead of a table
+    --seed N                generator seed (default 1)
+    --vertices N            vertices (default edges/10)
+    --edges N               binary edges, or memberships for --kind hyper (default 1000000)
+
+memory OPTIONS:
+    --kind K                structural | identified | incidence | hyper (default structural)
+    --family F              er | pa | grid (default er; ignored for --kind hyper)
+    --hyper-sizes D         fixed:K | uniform:LO:HI | zipf:LO:HI:ALPHAx100 (default uniform:2:8)
+    --policy P              every | tiered:FANOUT:MINLEVELS (default every)
+    --commits N             topology commits = level count under a non-merging policy (default 1)
+    --transpose             force the D-08 per-level transpose cache
+    --column                also write one I64 property per vertex and measure the column
+    --path FILE             measure a local dataset instead of a generated graph
+    --format F              mm | snap (default: sniffed)
+
+split OPTIONS:
+    --calls N               probes per class (default 200)
+    --hops N                BFS depth (default 3)
+";
+
+struct Args {
+    command: String,
+    json: bool,
+    seed: u64,
+    vertices: Option<u64>,
+    edges: u64,
+    kind: Kind,
+    family: Family,
+    sizes: SizeDist,
+    policy: CompactionPolicy,
+    commits: usize,
+    transpose: bool,
+    column: bool,
+    path: Option<String>,
+    format: Option<load::Format>,
+    calls: u32,
+    hops: usize,
+}
+
+fn parse_policy(s: &str) -> Option<CompactionPolicy> {
+    if s == "every" || s == "EveryCommit" {
+        return Some(CompactionPolicy::EveryCommit);
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.as_slice() {
+        ["tiered", f, m] => Some(CompactionPolicy::size_tiered(f.parse().ok()?, m.parse().ok()?)),
+        _ => None,
+    }
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut it = std::env::args().skip(1);
+    let command = it.next().ok_or_else(|| USAGE.to_string())?;
+    let mut a = Args {
+        command,
+        json: false,
+        seed: 1,
+        vertices: None,
+        edges: 1_000_000,
+        kind: Kind::Structural,
+        family: Family::ErdosRenyi,
+        sizes: SizeDist::Uniform(2, 8),
+        policy: CompactionPolicy::EveryCommit,
+        commits: 1,
+        transpose: false,
+        column: false,
+        path: None,
+        format: None,
+        calls: 200,
+        hops: 3,
+    };
+    let next = |it: &mut dyn Iterator<Item = String>, flag: &str| -> Result<String, String> {
+        it.next().ok_or_else(|| format!("{flag} needs a value"))
+    };
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--json" => a.json = true,
+            "--transpose" => a.transpose = true,
+            "--column" => a.column = true,
+            "-h" | "--help" => return Err(USAGE.to_string()),
+            "--seed" => a.seed = next(&mut it, "--seed")?.parse().map_err(|_| "bad --seed")?,
+            "--vertices" => a.vertices = Some(next(&mut it, "--vertices")?.parse().map_err(|_| "bad --vertices")?),
+            "--edges" => a.edges = next(&mut it, "--edges")?.parse().map_err(|_| "bad --edges")?,
+            "--commits" => a.commits = next(&mut it, "--commits")?.parse().map_err(|_| "bad --commits")?,
+            "--calls" => a.calls = next(&mut it, "--calls")?.parse().map_err(|_| "bad --calls")?,
+            "--hops" => a.hops = next(&mut it, "--hops")?.parse().map_err(|_| "bad --hops")?,
+            "--kind" => {
+                let v = next(&mut it, "--kind")?;
+                a.kind = Kind::parse(&v).ok_or(format!("unknown kind {v}"))?;
+            }
+            "--family" => {
+                let v = next(&mut it, "--family")?;
+                a.family = Family::parse(&v).ok_or(format!("unknown family {v}"))?;
+            }
+            "--hyper-sizes" => {
+                let v = next(&mut it, "--hyper-sizes")?;
+                a.sizes = SizeDist::parse(&v).ok_or(format!("unparsable size distribution {v}"))?;
+            }
+            "--policy" => {
+                let v = next(&mut it, "--policy")?;
+                a.policy = parse_policy(&v).ok_or(format!("unparsable policy {v}"))?;
+            }
+            "--path" => a.path = Some(next(&mut it, "--path")?),
+            "--format" => {
+                let v = next(&mut it, "--format")?;
+                a.format = Some(load::Format::parse(&v).ok_or(format!("unknown format {v}"))?);
+            }
+            other => return Err(format!("unknown option {other}\n\n{USAGE}")),
+        }
+    }
+    Ok(a)
+}
+
+impl Args {
+    fn n_vertices(&self) -> u64 {
+        self.vertices.unwrap_or((self.edges / 10).max(2))
+    }
+
+    fn source(&self) -> Source {
+        match (&self.path, self.kind) {
+            (Some(p), _) => Source::File(p.clone()),
+            (None, Kind::Hyper) => Source::SyntheticHyper(self.sizes),
+            (None, _) => Source::Synthetic(self.family),
+        }
+    }
+
+    fn config(&self) -> Config {
+        Config {
+            kind: self.kind,
+            source: self.source(),
+            n_vertices: self.n_vertices(),
+            n_edges: self.edges,
+            seed: self.seed,
+            policy: self.policy,
+            commits: self.commits,
+            transpose: self.transpose,
+            with_column: self.column,
+        }
+    }
+}
+
+fn cmd_memory(a: &Args) {
+    let r = memory::run(a.config());
+    if a.json {
+        println!("{}", report::memory_json(&r));
+    } else {
+        print!("{}", report::memory_table(std::slice::from_ref(&r)));
+    }
+}
+
+fn cmd_split(a: &Args) {
+    let n_vertices = a.n_vertices();
+    let graph = gen::generate(a.family, n_vertices, a.edges, a.seed);
+
+    // Structural, for the four binary classes.
+    let (db, _) = nodus_bench::build::build_binary(a.policy, Kind::Structural, &graph, a.commits)
+        .expect("structural build failed");
+    let snap = db.read();
+    let mut column = Column::new();
+    for i in 0..n_vertices {
+        column.set_at_index(i, Value::I64(i as i64));
+    }
+    let entries = nodus_bench::build::nnz(&snap, Kind::Structural);
+    let mut splits = vec![
+        split::one_hop(&snap, a.calls),
+        split::reverse_neighbours(&snap, a.calls),
+        split::bfs(&snap, (a.calls / 8).max(1), a.hops),
+        split::property_gather(&snap, &column, a.calls),
+    ];
+    drop(snap);
+    drop(db);
+
+    // 2-role incidence, for co-membership.
+    let db2 = Database::with_policy(a.policy);
+    nodus_bench::build::incidence(&db2, &graph, a.commits).expect("incidence build failed");
+    let snap2 = db2.read();
+    splits.push(split::comembership(&snap2, Kind::Incidence, a.calls));
+    let entries2 = nodus_bench::build::nnz(&snap2, Kind::Incidence);
+
+    if a.json {
+        for s in &splits {
+            let (scale, kind) = if s.class == "co_membership" {
+                (entries2, "incidence_2role")
+            } else {
+                (entries, "structural")
+            };
+            println!("{}", report::split_json(s, scale, kind));
+        }
+    } else {
+        print!("{}", report::split_table(&splits));
+    }
+}
+
+fn cmd_gen(a: &Args) {
+    if a.kind == Kind::Hyper {
+        let n = gen::hyperedges_for_memberships(a.edges, a.sizes);
+        let h = gen::hypergraph(a.n_vertices(), n, a.sizes, a.seed);
+        println!(
+            "hypergraph sizes={} vertices={} hyperedges={} memberships={} mean_size={:.2}",
+            a.sizes.label(),
+            h.n_vertices,
+            h.edges.len(),
+            h.memberships(),
+            h.memberships() as f64 / h.edges.len() as f64
+        );
+    } else {
+        let g = gen::generate(a.family, a.n_vertices(), a.edges, a.seed);
+        println!(
+            "{} vertices={} edges={} seed={}",
+            a.family.name(),
+            g.n_vertices,
+            g.edges.len(),
+            a.seed
+        );
+    }
+}
+
+fn cmd_load(a: &Args) -> Result<(), String> {
+    let path = a.path.as_ref().ok_or("load needs --path")?;
+    let g = load::load(std::path::Path::new(path), a.format).map_err(|e| e.to_string())?;
+    println!("{path}: vertices={} edges={}", g.n_vertices, g.edges.len());
+    Ok(())
+}
+
+/// The CI sweep: every relation kind at a size that finishes in well under a minute in
+/// release, plus the query-class split. Deliberately small — its job is to prove the harness
+/// still runs and still agrees with itself, not to produce publishable constants.
+fn cmd_quick(json: bool) {
+    let mut records = Vec::new();
+    for kind in [Kind::Structural, Kind::Identified, Kind::Incidence, Kind::Hyper] {
+        for transpose in [false, true] {
+            records.push(memory::run(Config {
+                kind,
+                source: if kind == Kind::Hyper {
+                    Source::SyntheticHyper(SizeDist::Uniform(2, 8))
+                } else {
+                    Source::Synthetic(Family::ErdosRenyi)
+                },
+                n_vertices: 20_000,
+                n_edges: 200_000,
+                seed: 1,
+                policy: CompactionPolicy::EveryCommit,
+                commits: 1,
+                transpose,
+                with_column: true,
+            }));
+        }
+    }
+    // Level-count sensitivity, one kind, both policies.
+    for commits in [1usize, 5] {
+        records.push(memory::run(Config {
+            kind: Kind::Structural,
+            source: Source::Synthetic(Family::ErdosRenyi),
+            n_vertices: 20_000,
+            n_edges: 200_000,
+            seed: 1,
+            policy: CompactionPolicy::size_tiered(1, 8),
+            commits,
+            transpose: false,
+            with_column: false,
+        }));
+    }
+    if json {
+        for r in &records {
+            println!("{}", report::memory_json(r));
+        }
+    } else {
+        print!("{}", report::memory_table(&records));
+    }
+}
+
+fn main() -> ExitCode {
+    if cfg!(debug_assertions) {
+        eprintln!("warning: this is a debug build; every number below is meaningless for the record. Use --release.");
+    }
+    let a = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match a.command.as_str() {
+        "memory" => cmd_memory(&a),
+        "split" => cmd_split(&a),
+        "gen" => cmd_gen(&a),
+        "load" => {
+            if let Err(e) = cmd_load(&a) {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "quick" => cmd_quick(a.json),
+        other => {
+            eprintln!("unknown command {other}\n\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}

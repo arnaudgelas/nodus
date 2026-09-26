@@ -1,0 +1,22 @@
+[package]
+name = "nodus-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nodus-core = { path = "../nodus-core" }
+nodus-algo = { path = "../nodus-algo" }
+libc = "0.2"
+
+[lib]
+name = "nodus_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nodus-bench"
+path = "src/main.rs"
+
+[lints]
+workspace = true
