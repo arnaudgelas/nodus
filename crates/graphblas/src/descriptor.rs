@@ -98,6 +98,21 @@ impl Descriptor {
         check(info)
     }
 
+    /// Set `GrB_OUTP = GrB_REPLACE`: clear the output before the masked
+    /// assignment, so entries outside the mask are dropped (T-070: the
+    /// `q<!visited, replace> = q'A` frontier step of BFS).
+    pub fn set_replace(&mut self) -> Result<()> {
+        // SAFETY: see `set_mask_structural`.
+        let info = unsafe {
+            ffi::GrB_Descriptor_set_INT32(
+                self.handle,
+                ffi::GrB_Desc_Value::GrB_REPLACE as i32,
+                ffi::GrB_Desc_Field::GrB_OUTP as std::os::raw::c_int,
+            )
+        };
+        check(info)
+    }
+
     /// Raw handle, for `graphblas`'s own op wrappers.
     #[doc(hidden)]
     pub fn as_raw(&self) -> ffi::GrB_Descriptor {

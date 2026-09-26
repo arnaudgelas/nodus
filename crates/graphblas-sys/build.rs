@@ -323,6 +323,17 @@ fn generate_bindings(header_dir: &PathBuf, manifest_dir: &PathBuf, out_dir: &Pat
         .allowlist_var("GxB_MIN_FIRSTI_INT64")
         .allowlist_var("GxB_MIN_FIRSTI1_INT32")
         .allowlist_var("GxB_MIN_FIRSTI1_INT64")
+        // T-070/T-071 (analytics on live-induced views, `nodus-algo`): the handful of
+        // extra built-ins the native BFS / CC / PageRank / triangle-count / s-component
+        // kernels need. `GrB_ALL` is the "every index" marker for `assign`/`extract`.
+        .allowlist_var("GrB_ALL")
+        .allowlist_var("GrB_MIN_SECOND_SEMIRING_INT64")
+        .allowlist_var("GxB_MIN_SECONDI_INT64")
+        .allowlist_var("GxB_PLUS_PAIR_INT64")
+        .allowlist_var("GrB_MINUS_FP64")
+        .allowlist_var("GrB_ABS_FP64")
+        .allowlist_var("GrB_TRIL")
+        .allowlist_var("GrB_VALUEGE_INT64")
         .default_enum_style(bindgen::EnumVariation::Rust {
             non_exhaustive: false,
         })

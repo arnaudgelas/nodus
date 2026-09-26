@@ -69,6 +69,15 @@ builtin_const!(Semiring, min_firsti_int32, GxB_MIN_FIRSTI_INT32);
 builtin_const!(Semiring, min_firsti_int64, GxB_MIN_FIRSTI_INT64);
 builtin_const!(Semiring, min_firsti1_int32, GxB_MIN_FIRSTI1_INT32);
 builtin_const!(Semiring, min_firsti1_int64, GxB_MIN_FIRSTI1_INT64);
+// T-070/T-071 analytics kernels (`nodus-algo`): `MIN_SECOND` is the
+// label-propagation semiring for connected components, `MIN_SECONDI` the
+// positional "smallest-indexed parent" semiring for BFS parents in `vxm`
+// form (for `w' = u' * A`, SuiteSparse defines `SECONDI` as the row index
+// `k` of `A(k, j)`, i.e. the frontier vertex; `FIRSTI` is the always-0 row
+// of `u'`), `PLUS_PAIR` counts structural wedge closures for triangles.
+builtin_const!(Semiring, min_second_int64, GrB_MIN_SECOND_SEMIRING_INT64);
+builtin_const!(Semiring, min_secondi_int64, GxB_MIN_SECONDI_INT64);
+builtin_const!(Semiring, plus_pair_int64, GxB_PLUS_PAIR_INT64);
 
 builtin_const!(Monoid, lor_bool, GrB_LOR_MONOID_BOOL);
 builtin_const!(Monoid, land_bool, GrB_LAND_MONOID_BOOL);
@@ -92,6 +101,8 @@ builtin_const!(BinaryOp, plus_int64, GrB_PLUS_INT64);
 builtin_const!(BinaryOp, times_int64, GrB_TIMES_INT64);
 builtin_const!(BinaryOp, min_int64, GrB_MIN_INT64);
 builtin_const!(BinaryOp, max_int64, GrB_MAX_INT64);
+builtin_const!(BinaryOp, second_int64, GrB_SECOND_INT64);
+builtin_const!(BinaryOp, minus_fp64, GrB_MINUS_FP64);
 
 builtin_const!(UnaryOp, identity_bool, GrB_IDENTITY_BOOL);
 builtin_const!(UnaryOp, identity_fp64, GrB_IDENTITY_FP64);
@@ -99,6 +110,7 @@ builtin_const!(UnaryOp, identity_int64, GrB_IDENTITY_INT64);
 builtin_const!(UnaryOp, ainv_fp64, GrB_AINV_FP64);
 builtin_const!(UnaryOp, ainv_int64, GrB_AINV_INT64);
 builtin_const!(UnaryOp, lnot, GrB_LNOT);
+builtin_const!(UnaryOp, abs_fp64, GrB_ABS_FP64);
 
 builtin_const!(IndexUnaryOp, valuene_bool, GrB_VALUENE_BOOL);
 builtin_const!(IndexUnaryOp, valuene_fp64, GrB_VALUENE_FP64);
@@ -108,6 +120,8 @@ builtin_const!(IndexUnaryOp, valuegt_int64, GrB_VALUEGT_INT64);
 builtin_const!(IndexUnaryOp, offdiag, GrB_OFFDIAG);
 builtin_const!(IndexUnaryOp, rowle, GrB_ROWLE);
 builtin_const!(IndexUnaryOp, rowindex_int64, GrB_ROWINDEX_INT64);
+builtin_const!(IndexUnaryOp, tril, GrB_TRIL);
+builtin_const!(IndexUnaryOp, valuege_int64, GrB_VALUEGE_INT64);
 
 fn opt_raw<H: Copy + OptNull, W>(w: Option<&W>, raw: impl Fn(&W) -> H) -> H {
     match w {
@@ -533,6 +547,298 @@ pub fn extract<T: GraphBlasType>(
             rows.len() as u64,
             cols.as_ptr(),
             cols.len() as u64,
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+// ---------------------------------------------------------------------------
+// T-070/T-071 (analytics on live-induced views, `nodus-algo`): the vector-
+// side and reduction wrappers the native BFS / CC / PageRank / triangle-count
+// kernels need. Same conventions as everything above (optional mask, accum,
+// raw descriptor). Type parameters are kept independent where GraphBLAS
+// typecasts (a BOOL adjacency matrix against an INT64/FP64 vector), which
+// the `mxv`/`vxm` wrappers above deliberately do not allow.
+// ---------------------------------------------------------------------------
+
+/// `w<mask> = accum(w, A*u)`, with `A` and `u` of independent element types
+/// (GraphBLAS typecasts, e.g. a BOOL pattern matrix times an FP64 vector
+/// under `PLUS_TIMES_FP64` treats `true` as `1.0`).
+pub fn mxv_mixed<TW: GraphBlasType, TA: GraphBlasType, TU: GraphBlasType>(
+    w: &mut Vector<TW>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    semiring: Semiring,
+    a: &Matrix<TA>,
+    u: &Vector<TU>,
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    // SAFETY: every handle is valid (owned wrappers); `semiring` is a
+    // built-in constant; GraphBLAS validates type compatibility itself.
+    let info = unsafe {
+        ffi::GrB_mxv(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            semiring.0,
+            a.as_raw(),
+            u.as_raw(),
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+/// `w'<mask> = accum(w', u'*A)`, with `u` and `A` of independent element
+/// types (see [`mxv_mixed`]).
+pub fn vxm_mixed<TW: GraphBlasType, TU: GraphBlasType, TA: GraphBlasType>(
+    w: &mut Vector<TW>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    semiring: Semiring,
+    u: &Vector<TU>,
+    a: &Matrix<TA>,
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    // SAFETY: see `mxv_mixed`.
+    let info = unsafe {
+        ffi::GrB_vxm(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            semiring.0,
+            u.as_raw(),
+            a.as_raw(),
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+/// `w<mask> = accum(w, u (+) v)` -- vector element-wise union under `op`.
+pub fn vector_ewise_add_binaryop<T: GraphBlasType>(
+    w: &mut Vector<T>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    op: BinaryOp,
+    u: &Vector<T>,
+    v: &Vector<T>,
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    // SAFETY: valid owned handles; `op` is a built-in constant.
+    let info = unsafe {
+        ffi::GrB_Vector_eWiseAdd_BinaryOp(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            op.0,
+            u.as_raw(),
+            v.as_raw(),
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+/// `w<mask> = accum(w, u (.*) v)` -- vector element-wise intersection under `op`.
+pub fn vector_ewise_mult_binaryop<T: GraphBlasType>(
+    w: &mut Vector<T>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    op: BinaryOp,
+    u: &Vector<T>,
+    v: &Vector<T>,
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    // SAFETY: valid owned handles; `op` is a built-in constant.
+    let info = unsafe {
+        ffi::GrB_Vector_eWiseMult_BinaryOp(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            op.0,
+            u.as_raw(),
+            v.as_raw(),
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+/// `w<mask> = accum(w, op(u))` -- vector unary apply.
+pub fn vector_apply<TW: GraphBlasType, TU: GraphBlasType>(
+    w: &mut Vector<TW>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    op: UnaryOp,
+    u: &Vector<TU>,
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    // SAFETY: valid owned handles; `op` is a built-in constant.
+    let info = unsafe {
+        ffi::GrB_Vector_apply(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            op.0,
+            u.as_raw(),
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+/// `w<mask>(:) = accum(w, s)` -- assign one scalar to every index of `w`
+/// (`GrB_ALL`), so with a mask this is "set the masked entries to `s`" and
+/// without one it makes `w` dense.
+pub fn vector_assign_scalar<T: GraphBlasType>(
+    w: &mut Vector<T>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    s: &Scalar<T>,
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    let n = w.size()?;
+    // SAFETY: valid owned handles; `GrB_ALL` is the library's static
+    // "all indices" marker, valid to read once GraphBLAS is initialised
+    // (which owning a `Vector` attests to); `n` is `w`'s real size.
+    let info = unsafe {
+        ffi::GrB_Vector_assign_Scalar(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            s.as_raw(),
+            ffi::GrB_ALL,
+            n,
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+/// `w<mask>(:) = accum(w, u)` -- assign a whole same-size vector into `w`
+/// (`GrB_ALL`), typically under a structural mask to merge `u`'s entries
+/// into `w` without touching the rest.
+pub fn vector_assign<T: GraphBlasType>(
+    w: &mut Vector<T>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    u: &Vector<T>,
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    let n = w.size()?;
+    // SAFETY: see `vector_assign_scalar`.
+    let info = unsafe {
+        ffi::GrB_Vector_assign(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            u.as_raw(),
+            ffi::GrB_ALL,
+            n,
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+/// `w<mask> = accum(w, u(indices))` -- gather `u` at an explicit index list
+/// (`w.size() == indices.len()`). Used for pointer-jumping (`f = f[f]`) in
+/// the connected-components kernel.
+pub fn vector_extract_indices<T: GraphBlasType>(
+    w: &mut Vector<T>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    u: &Vector<T>,
+    indices: &[u64],
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    // SAFETY: valid owned handles; `indices` is a valid slice the C API
+    // only reads, with its length passed alongside.
+    let info = unsafe {
+        ffi::GrB_Vector_extract(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            u.as_raw(),
+            indices.as_ptr(),
+            indices.len() as u64,
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+/// `w<mask> = accum(w, select(op, u, y))` -- vector select.
+pub fn vector_select<T: GraphBlasType, TY: GraphBlasType>(
+    w: &mut Vector<T>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    op: IndexUnaryOp,
+    u: &Vector<T>,
+    y: &Scalar<TY>,
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    // SAFETY: valid owned handles; `op` is a built-in constant.
+    let info = unsafe {
+        ffi::GrB_Vector_select_Scalar(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            op.0,
+            u.as_raw(),
+            y.as_raw(),
+            desc_raw(desc),
+        )
+    };
+    check(info)
+}
+
+/// Reduce every entry of `u` to one scalar under `monoid`. The result holds
+/// no entry (`None` from `Scalar::extract_element`) when `u` is empty.
+pub fn vector_reduce_to_scalar<T: GraphBlasType>(
+    u: &Vector<T>,
+    accum: Option<BinaryOp>,
+    monoid: Monoid,
+    desc: Option<ffi::GrB_Descriptor>,
+    ctx: &Context,
+) -> Result<Scalar<T>> {
+    let out = Scalar::<T>::new(ctx)?;
+    // SAFETY: `out` is a freshly-created valid `GrB_Scalar`; `u` is a valid
+    // owned handle; `monoid` is a built-in constant.
+    let info = unsafe {
+        ffi::GrB_Vector_reduce_Monoid_Scalar(
+            out.as_raw(),
+            accum_raw(accum),
+            monoid.0,
+            u.as_raw(),
+            desc_raw(desc),
+        )
+    };
+    check(info)?;
+    Ok(out)
+}
+
+/// `w<mask> = accum(w, reduce_rows(A))` -- reduce each row of `A` to one
+/// entry of `w` under `monoid` (row degrees with `PLUS_INT64` on a BOOL
+/// pattern, typecast). Pass `GrB_DESC_T0` to reduce columns instead.
+pub fn matrix_reduce_to_vector<TW: GraphBlasType, TA: GraphBlasType>(
+    w: &mut Vector<TW>,
+    mask: Option<&Vector<bool>>,
+    accum: Option<BinaryOp>,
+    monoid: Monoid,
+    a: &Matrix<TA>,
+    desc: Option<ffi::GrB_Descriptor>,
+) -> Result<()> {
+    // SAFETY: valid owned handles; `monoid` is a built-in constant.
+    let info = unsafe {
+        ffi::GrB_Matrix_reduce_Monoid(
+            w.as_raw(),
+            opt_raw(mask, |m| m.as_raw()),
+            accum_raw(accum),
+            monoid.0,
+            a.as_raw(),
             desc_raw(desc),
         )
     };

@@ -214,6 +214,9 @@ unsafe extern "C" {
     pub static mut GrB_AINV_FP64: GrB_UnaryOp;
 }
 unsafe extern "C" {
+    pub static mut GrB_ABS_FP64: GrB_UnaryOp;
+}
+unsafe extern "C" {
     pub static mut GrB_LNOT: GrB_UnaryOp;
 }
 unsafe extern "C" {
@@ -242,6 +245,9 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub static mut GrB_PLUS_FP64: GrB_BinaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_MINUS_FP64: GrB_BinaryOp;
 }
 unsafe extern "C" {
     pub static mut GrB_TIMES_FP64: GrB_BinaryOp;
@@ -274,6 +280,9 @@ unsafe extern "C" {
     pub static mut GrB_ROWINDEX_INT64: GrB_IndexUnaryOp;
 }
 unsafe extern "C" {
+    pub static mut GrB_TRIL: GrB_IndexUnaryOp;
+}
+unsafe extern "C" {
     pub static mut GrB_OFFDIAG: GrB_IndexUnaryOp;
 }
 unsafe extern "C" {
@@ -293,6 +302,9 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub static mut GrB_VALUEGT_INT64: GrB_IndexUnaryOp;
+}
+unsafe extern "C" {
+    pub static mut GrB_VALUEGE_INT64: GrB_IndexUnaryOp;
 }
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -403,6 +415,9 @@ pub enum GrB_WaitMode {
     GrB_MATERIALIZE = 1,
 }
 unsafe extern "C" {
+    pub static mut GrB_ALL: *const u64;
+}
+unsafe extern "C" {
     pub static mut GrB_MIN_MONOID_INT64: GrB_Monoid;
 }
 unsafe extern "C" {
@@ -421,6 +436,9 @@ unsafe extern "C" {
     pub static mut GrB_LAND_MONOID_BOOL: GrB_Monoid;
 }
 unsafe extern "C" {
+    pub static mut GxB_PLUS_PAIR_INT64: GrB_Semiring;
+}
+unsafe extern "C" {
     pub static mut GxB_ANY_PAIR_BOOL: GrB_Semiring;
 }
 unsafe extern "C" {
@@ -436,6 +454,9 @@ unsafe extern "C" {
     pub static mut GxB_MIN_FIRSTI1_INT64: GrB_Semiring;
 }
 unsafe extern "C" {
+    pub static mut GxB_MIN_SECONDI_INT64: GrB_Semiring;
+}
+unsafe extern "C" {
     pub static mut GrB_PLUS_TIMES_SEMIRING_INT64: GrB_Semiring;
 }
 unsafe extern "C" {
@@ -443,6 +464,9 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub static mut GrB_MIN_PLUS_SEMIRING_INT64: GrB_Semiring;
+}
+unsafe extern "C" {
+    pub static mut GrB_MIN_SECOND_SEMIRING_INT64: GrB_Semiring;
 }
 unsafe extern "C" {
     pub static mut GrB_LOR_LAND_SEMIRING_BOOL: GrB_Semiring;

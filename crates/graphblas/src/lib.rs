@@ -170,6 +170,17 @@ pub trait GraphBlasType: Copy + Default + 'static {
         vector: ffi::GrB_Vector,
         nvals: usize,
     ) -> (ffi::GrB_Info, Vec<u64>, Vec<Self>);
+
+    /// # Safety
+    /// `scalar` must be a valid, non-null `GrB_Scalar` handle whose type
+    /// matches `Self::grb_type()`. (T-070: the analytics kernels read their
+    /// reductions back through a `GrB_Scalar`.)
+    unsafe fn scalar_set_element(scalar: ffi::GrB_Scalar, value: Self) -> ffi::GrB_Info;
+
+    /// # Safety
+    /// `scalar` must be a valid, non-null `GrB_Scalar` handle whose type
+    /// matches `Self::grb_type()`.
+    unsafe fn scalar_extract_element(scalar: ffi::GrB_Scalar) -> (ffi::GrB_Info, Self);
 }
 
 /// Implements [`GraphBlasType`] for one built-in scalar type, dispatching to
@@ -325,7 +336,48 @@ macro_rules! impl_graphblas_type {
                 vals.truncate(n as usize);
                 (info, idx, vals)
             }
+
+            unsafe fn scalar_set_element(scalar: ffi::GrB_Scalar, value: Self) -> ffi::GrB_Info {
+                // SAFETY: forwarded to the caller's contract on `scalar`.
+                unsafe { paste_scalar_setelement!($suffix)(scalar, value) }
+            }
+
+            unsafe fn scalar_extract_element(scalar: ffi::GrB_Scalar) -> (ffi::GrB_Info, Self) {
+                let mut out: Self = Default::default();
+                // SAFETY: forwarded to the caller's contract on `scalar`;
+                // `out` is a valid out-pointer.
+                let info = unsafe { paste_scalar_extractelement!($suffix)(&mut out, scalar) };
+                (info, out)
+            }
         }
+    };
+}
+macro_rules! paste_scalar_setelement {
+    (BOOL) => {
+        ffi::GrB_Scalar_setElement_BOOL
+    };
+    (FP64) => {
+        ffi::GrB_Scalar_setElement_FP64
+    };
+    (INT64) => {
+        ffi::GrB_Scalar_setElement_INT64
+    };
+    (INT32) => {
+        ffi::GrB_Scalar_setElement_INT32
+    };
+}
+macro_rules! paste_scalar_extractelement {
+    (BOOL) => {
+        ffi::GrB_Scalar_extractElement_BOOL
+    };
+    (FP64) => {
+        ffi::GrB_Scalar_extractElement_FP64
+    };
+    (INT64) => {
+        ffi::GrB_Scalar_extractElement_INT64
+    };
+    (INT32) => {
+        ffi::GrB_Scalar_extractElement_INT32
     };
 }
 
@@ -870,6 +922,26 @@ impl<T: GraphBlasType> Scalar<T> {
     #[doc(hidden)]
     pub fn as_raw(&self) -> ffi::GrB_Scalar {
         self.handle
+    }
+
+    /// Store `value` in this scalar (T-070: the operand of
+    /// [`ops::vector_assign_scalar`]).
+    pub fn set_element(&mut self, value: T) -> Result<()> {
+        // SAFETY: `self.handle` is valid and its type matches `T`.
+        let info = unsafe { T::scalar_set_element(self.handle, value) };
+        check(info)
+    }
+
+    /// Read this scalar's value; `None` if it holds no entry (e.g. the
+    /// reduction of an empty matrix/vector, `GrB_NO_VALUE`).
+    pub fn extract_element(&self) -> Result<Option<T>> {
+        // SAFETY: `self.handle` is valid and its type matches `T`.
+        let (info, value) = unsafe { T::scalar_extract_element(self.handle) };
+        if info == ffi::GrB_Info::GrB_NO_VALUE {
+            return Ok(None);
+        }
+        check(info)?;
+        Ok(Some(value))
     }
 }
 

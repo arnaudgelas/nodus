@@ -237,6 +237,18 @@ impl Snapshot {
         &self.vertex_allocator
     }
 
+    /// The **database-wide** GraphBLAS guard (see the `guard` field's doc comment), shared
+    /// by every relation in this snapshot and every snapshot of the same `Database`. Added
+    /// for T-072 (`nodus-algo`'s live-induced view): a read-side operator that builds its
+    /// own owned matrix (`GrB_Matrix_new`/`build`/`wait`, or a `dup`) must do so under the
+    /// shared `read()` lock so it never overlaps a commit's container load, and this is the
+    /// only way to reach that lock from outside `nodus-core`. Holding a clone of this `Arc`
+    /// pins **nothing** of the snapshot's state -- not a level, not an epoch -- it is the
+    /// same object for the lifetime of the `Database`.
+    pub fn guard(&self) -> &std::sync::Arc<std::sync::RwLock<()>> {
+        &self.guard
+    }
+
     /// The edge id allocator (shared, per D-12, by binary edges and hyperedges alike) as it
     /// stood at this snapshot's commit.
     pub fn edge_allocator(&self) -> &EdgeSlotAllocator {
