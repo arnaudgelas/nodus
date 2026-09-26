@@ -1,0 +1,63 @@
+# §29.5 gate (b). Every command these jobs run lives in ci/hazard-probes.sh and
+# ci/sanitizers.sh, which are what were actually executed locally; this YAML is a
+# thin wrapper around them and has itself never been executed (no GitHub Actions
+# runner was available on the machine this was written on). See §32.
+name: concurrency
+
+on:
+  push:
+    branches: [main, v0-engine]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  hazard-probes:
+    name: hazard probes + suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14      # arm64
+          - os: ubuntu-24.04  # x86-64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Check out the vendored GraphBLAS submodule
+        run: git submodule update --init --depth 1 vendor/GraphBLAS
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install libomp (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libomp
+
+      - name: Hazard probes, process-per-test, OpenMP on and off
+        run: ci/hazard-probes.sh
+        env:
+          ITERATIONS: 5
+          HAZARD_NNZ: 200
+          HAZARD_ROUNDS: 5000
+
+  sanitizers:
+    name: ASan / TSan (${{ matrix.os }}, ${{ matrix.san }}, OpenMP ${{ matrix.omp }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-24.04]
+        san: [thread, address]
+        omp: [on, off]
+    steps:
+      - uses: actions/checkout@v4
+      - run: git submodule update --init --depth 1 vendor/GraphBLAS
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install libomp (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libomp
+      - name: Sanitizer run over the unguarded probes and the core concurrency tests
+        run: ci/sanitizers.sh "${{ matrix.san }}" "${{ matrix.omp }}"
