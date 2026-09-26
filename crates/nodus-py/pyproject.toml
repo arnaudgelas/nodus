@@ -1,0 +1,24 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "nodus"
+description = "Embedded hypergraph engine: property graph + role-typed hypergraph over sparse matrices."
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[project.optional-dependencies]
+scipy = ["numpy", "scipy"]
+test = ["numpy", "scipy", "pytest"]
+
+[tool.maturin]
+# The Cargo package is `nodus-py` (lib `nodus_py`); the importable module is `nodus`.
+manifest-path = "Cargo.toml"
+module-name = "nodus"
+features = ["pyo3/extension-module"]

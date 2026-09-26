@@ -7,7 +7,10 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-name = "nodus"
+# The Rust library is `nodus_py`; maturin renames the extension to `nodus.abi3.so`
+# (`[tool.maturin] module-name` in `pyproject.toml`) and the `#[pymodule(name = "nodus")]`
+# attribute emits `PyInit_nodus`. Naming the lib `nodus` would collide with the facade crate.
+name = "nodus_py"
 # `cdylib` is the Python extension module; `rlib` keeps `cargo test --workspace` and
 # `cargo clippy --all-targets` able to compile the crate as an ordinary library too.
 crate-type = ["cdylib", "rlib"]
@@ -17,9 +20,14 @@ crate-type = ["cdylib", "rlib"]
 nodus = { path = "../nodus" }
 # PyO3 (MIT OR Apache-2.0). `abi3-py39`: one wheel per platform for CPython >= 3.9; the
 # venv used for verification is 3.12.
-pyo3 = { version = "0.25", features = ["abi3-py39", "extension-module"] }
+pyo3 = { version = "0.29", features = ["abi3-py39", "extension-module"] }
 # rust-numpy (BSD-2-Clause): NumPy C-API bindings for the zero-copy CSR export.
-numpy = "0.25"
+numpy = "0.29"
 
 [lints]
 workspace = true
+
+[build-dependencies]
+# Emits `-undefined dynamic_lookup` for the cdylib on macOS (Python symbols resolve at
+# import time) so `cargo build --workspace` links; maturin passes the same flags itself.
+pyo3-build-config = "0.29"

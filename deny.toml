@@ -108,6 +108,15 @@ allow = [
     # no copyleft, no NC/source-available restriction) so is added here
     # rather than silently allowed via an exception.
     "Unicode-3.0",
+    # T-094 (Python bindings): `target-lexicon`, a build-time-only dependency of
+    # `pyo3-build-config` (itself build-time-only, via pyo3/numpy), is licensed
+    # "Apache-2.0 WITH LLVM-exception". The LLVM exception only *adds* permissions to
+    # Apache-2.0 (it waives the §4(d) notice requirement for compiled binaries and the
+    # GPLv2 incompatibility); it imposes no restriction plain Apache-2.0 lacks, so it
+    # meets the D-01 bar. It is not in D-01's list by name and is unavoidable with any
+    # pyo3 version -- recorded in docs/V0-SCAFFOLD-STATUS.md §31 as a judgment call for
+    # the owner to confirm; remove this line to make the gate fail again.
+    "Apache-2.0 WITH LLVM-exception",
 ]
 # The confidence threshold for detecting a license from license text.
 # The higher the value, the more closely the license text must be to the

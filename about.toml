@@ -11,6 +11,8 @@ accepted = [
     "OLDAP-2.8",
     "Unlicense",
     "Unicode-3.0",
+    # T-094: build-time-only `target-lexicon` via pyo3-build-config; see deny.toml.
+    "Apache-2.0 WITH LLVM-exception",
 ]
 
 # Vendored C sources (vendor/GraphBLAS submodule, Apache-2.0) are not a Cargo

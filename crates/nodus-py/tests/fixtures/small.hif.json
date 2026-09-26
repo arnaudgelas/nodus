@@ -1,0 +1,24 @@
+{
+  "network-type": "directed",
+  "metadata": {"name": "small fixture for nodus.import_hif", "source": "hand-written"},
+  "nodes": [
+    {"node": "alice", "attrs": {"age": 30, "team": "core"}},
+    {"node": "bob", "attrs": {"age": 41, "tags": ["not", "scalar"]}},
+    {"node": "carol"},
+    {"node": 7, "attrs": {"score": 0.5}}
+  ],
+  "edges": [
+    {"edge": "e1", "attrs": {"weight": 2}},
+    {"edge": "e2"},
+    {"edge": "e3"}
+  ],
+  "incidences": [
+    {"edge": "e1", "node": "alice", "direction": "head"},
+    {"edge": "e1", "node": "bob", "direction": "tail"},
+    {"edge": "e1", "node": "carol", "direction": "tail"},
+    {"edge": "e2", "node": "bob", "direction": "head"},
+    {"edge": "e2", "node": 7, "direction": "tail"},
+    {"edge": "e3", "node": "dave"},
+    {"edge": "e3", "node": "alice"}
+  ]
+}
