@@ -1430,6 +1430,13 @@ unsafe extern "C" {
     ) -> GrB_Info;
 }
 unsafe extern "C" {
+    pub fn GrB_Global_get_INT32(
+        object: GrB_Global,
+        arg1: *mut i32,
+        arg2: ::std::os::raw::c_int,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
     pub fn GrB_Global_get_VOID(
         object: GrB_Global,
         arg1: *mut ::std::os::raw::c_void,

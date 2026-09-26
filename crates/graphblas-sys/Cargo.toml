@@ -5,6 +5,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# Lets build.rs publish `cargo:openmp=on|off` to dependents as DEP_GRAPHBLAS_OPENMP.
+links = "graphblas"
 
 [features]
 default = []

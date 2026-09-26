@@ -15,15 +15,129 @@
 //! Either way, bindgen runs over `wrapper.h`, which `#include`s the real
 //! `GraphBLAS.h` and allow-lists only the subset of the API the `graphblas`
 //! safe core (T-012) needs right now.
+//!
+//! # OpenMP (D-03/D-04, T-017 groundwork)
+//!
+//! `GRAPHBLAS_OPENMP=on|off|auto` (default `auto`) selects whether the
+//! vendored build is compiled with OpenMP:
+//!
+//! - `auto`: on macOS, `on` if a Homebrew `libomp` is found (under
+//!   `$OpenMP_ROOT`, `$HOMEBREW_PREFIX/opt/libomp`, `/opt/homebrew/opt/libomp`
+//!   or `/usr/local/opt/libomp`), else `off`. On other platforms `on` (the
+//!   system compiler's own OpenMP runtime -- `libgomp` for gcc -- is what
+//!   CMake's `FindOpenMP` picks up; if it finds none the build falls back
+//!   to serial and says so).
+//! - `on`: as `auto` but the build **fails with instructions** if no OpenMP
+//!   toolchain is found (`SUITESPARSE_USE_STRICT=ON` makes CMake fail too).
+//! - `off`: `GRAPHBLAS_USE_OPENMP=OFF`, the pre-D-03 serial build.
+//!
+//! When OpenMP is on, `cargo:rustc-cfg=graphblas_openmp` is emitted for this
+//! crate (declared with `cargo::rustc-check-cfg`) and `cargo:openmp=on` is
+//! published as `DEP_GRAPHBLAS_OPENMP` for dependents' build scripts (the
+//! crate `links = "graphblas"`). An rpath to the OpenMP runtime's directory
+//! is added so tests find `libomp.dylib` without `DYLD_LIBRARY_PATH`.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Resolved OpenMP decision for the vendored build.
+#[derive(Debug)]
+struct OpenMp {
+    /// `true` => configure GraphBLAS with `GRAPHBLAS_USE_OPENMP=ON`.
+    enabled: bool,
+    /// Whether the user demanded `on` (=> the build must fail if OpenMP is
+    /// not actually usable) as opposed to `auto`.
+    required: bool,
+    /// A libomp install prefix (`<prefix>/lib/libomp.dylib`,
+    /// `<prefix>/include/omp.h`) when one was located explicitly; `None`
+    /// means "let CMake's `FindOpenMP` use the compiler's own runtime".
+    prefix: Option<PathBuf>,
+}
+
+/// Candidate libomp prefixes, in priority order.
+fn libomp_candidates() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(root) = env::var_os("OpenMP_ROOT") {
+        v.push(PathBuf::from(root));
+    }
+    if let Some(brew) = env::var_os("HOMEBREW_PREFIX") {
+        v.push(PathBuf::from(brew).join("opt/libomp"));
+    }
+    v.push(PathBuf::from("/opt/homebrew/opt/libomp"));
+    v.push(PathBuf::from("/usr/local/opt/libomp"));
+    v
+}
+
+fn libomp_prefix_ok(p: &Path) -> bool {
+    p.join("include/omp.h").exists()
+        && (p.join("lib/libomp.dylib").exists()
+            || p.join("lib/libomp.so").exists()
+            || p.join("lib/libomp.a").exists())
+}
+
+/// Resolve `GRAPHBLAS_OPENMP` (see the module docs).
+fn resolve_openmp() -> OpenMp {
+    println!("cargo:rerun-if-env-changed=GRAPHBLAS_OPENMP");
+    println!("cargo:rerun-if-env-changed=OpenMP_ROOT");
+    println!("cargo:rerun-if-env-changed=HOMEBREW_PREFIX");
+
+    let knob = env::var("GRAPHBLAS_OPENMP").unwrap_or_else(|_| "auto".to_string());
+    let knob = knob.trim().to_ascii_lowercase();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let found = libomp_candidates().into_iter().find(|p| libomp_prefix_ok(p));
+
+    match knob.as_str() {
+        "off" | "0" | "false" | "no" => OpenMp {
+            enabled: false,
+            required: false,
+            prefix: None,
+        },
+        "on" | "1" | "true" | "yes" => {
+            if target_os == "macos" && found.is_none() {
+                panic!(
+                    "GRAPHBLAS_OPENMP=on but no OpenMP runtime was found. Apple clang ships \
+                     no OpenMP runtime; install one with `brew install libomp` (looked under \
+                     $OpenMP_ROOT, $HOMEBREW_PREFIX/opt/libomp, /opt/homebrew/opt/libomp, \
+                     /usr/local/opt/libomp for include/omp.h + lib/libomp.dylib), or point \
+                     `OpenMP_ROOT` at a prefix containing them, or build with \
+                     GRAPHBLAS_OPENMP=off for a serial (single-threaded) GraphBLAS."
+                );
+            }
+            OpenMp {
+                enabled: true,
+                required: true,
+                prefix: found,
+            }
+        }
+        "auto" | "" => {
+            if target_os == "macos" {
+                OpenMp {
+                    enabled: found.is_some(),
+                    required: false,
+                    prefix: found,
+                }
+            } else {
+                OpenMp {
+                    enabled: true,
+                    required: false,
+                    prefix: found,
+                }
+            }
+        }
+        other => panic!("GRAPHBLAS_OPENMP={other:?} is not one of on|off|auto (default auto)"),
+    }
+}
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
 
+    // `graphblas_openmp` is set when the vendored build was compiled with
+    // OpenMP (never for `system`, whose OpenMP status is unknown here).
+    println!("cargo::rustc-check-cfg=cfg(graphblas_openmp)");
+
     let header_dir = if cfg!(feature = "system") {
+        println!("cargo:openmp=unknown");
         link_system()
     } else {
         link_vendored(&manifest_dir, &out_dir)
@@ -74,21 +188,87 @@ fn link_vendored(manifest_dir: &PathBuf, _out_dir: &PathBuf) -> PathBuf {
     println!("cargo:rerun-if-changed={}", src_dir.join("Source").display());
     println!("cargo:rerun-if-changed={}", src_dir.join("Include").display());
 
-    let dst = cmake::Config::new(&src_dir)
-        .define("GRAPHBLAS_USE_JIT", "OFF")
+    let openmp = resolve_openmp();
+    println!(
+        "cargo:warning=graphblas-sys: vendored GraphBLAS OpenMP {} (libomp prefix: {})",
+        if openmp.enabled { "ON" } else { "OFF" },
+        openmp
+            .prefix
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_string())
+    );
+
+    let mut cfg = cmake::Config::new(&src_dir);
+    cfg.define("GRAPHBLAS_USE_JIT", "OFF")
         .define("GRAPHBLAS_COMPACT", "OFF")
-        .define("GRAPHBLAS_USE_OPENMP", "OFF")
         .define("BUILD_SHARED_LIBS", "ON")
         .define("GRAPHBLAS_DEMOS", "OFF")
         .profile("Release")
         .very_verbose(false)
-        .build_target("GraphBLAS")
-        .build();
+        .build_target("GraphBLAS");
+
+    if openmp.enabled {
+        cfg.define("GRAPHBLAS_USE_OPENMP", "ON");
+        if openmp.required {
+            // Makes CMake itself FATAL_ERROR if FindOpenMP comes up empty.
+            cfg.define("SUITESPARSE_USE_STRICT", "ON");
+        }
+        if let Some(prefix) = &openmp.prefix {
+            // Apple clang + Homebrew libomp: FindOpenMP honours OpenMP_ROOT
+            // (CMP0074) for both `omp.h` and `libomp.dylib`.
+            cfg.define("OpenMP_ROOT", prefix);
+            cfg.define("CMAKE_PREFIX_PATH", prefix);
+        }
+    } else {
+        cfg.define("GRAPHBLAS_USE_OPENMP", "OFF");
+    }
+
+    let dst = cfg.build();
+    let build_dir = dst.join("build");
+
+    // Trust the CMake cache, not our own guess, for what actually got built.
+    // `GRAPHBLAS_HAS_OPENMP`/`OpenMP_C_FOUND` are plain (non-cache) CMake
+    // variables, so the durable evidence is FindOpenMP's own record of a
+    // successful C-component search plus the non-empty C flags it settled on.
+    let cache = std::fs::read_to_string(build_dir.join("CMakeCache.txt")).unwrap_or_default();
+    let find_openmp_c_ok = cache.lines().any(|l| {
+        l.starts_with("FIND_PACKAGE_MESSAGE_DETAILS_OpenMP_C:INTERNAL=[") && !l.contains("=[]")
+    });
+    let openmp_c_flags_set = cache.lines().any(|l| {
+        l.starts_with("OpenMP_C_FLAGS:STRING=") && l.trim_end().len() > "OpenMP_C_FLAGS:STRING=".len()
+    });
+    let has_openmp = openmp.enabled && find_openmp_c_ok && openmp_c_flags_set;
+    if openmp.enabled && !has_openmp {
+        if openmp.required {
+            panic!(
+                "GRAPHBLAS_OPENMP=on but CMake configured GraphBLAS without OpenMP \
+                 (see {}/CMakeCache.txt). Install an OpenMP runtime for your compiler \
+                 (`brew install libomp` on macOS with Apple clang) or set OpenMP_ROOT.",
+                build_dir.display()
+            );
+        }
+        println!(
+            "cargo:warning=graphblas-sys: GRAPHBLAS_OPENMP=auto requested OpenMP but CMake \
+             found no OpenMP toolchain; built serial (single-threaded) GraphBLAS."
+        );
+    }
+    if has_openmp {
+        println!("cargo:rustc-cfg=graphblas_openmp");
+        println!("cargo:openmp=on");
+        if let Some(prefix) = &openmp.prefix {
+            let lib = prefix.join("lib");
+            println!("cargo:rustc-link-search=native={}", lib.display());
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+            println!("cargo:openmp_lib_dir={}", lib.display());
+        }
+    } else {
+        println!("cargo:openmp=off");
+    }
 
     // `cmake::Config::build()` runs `cmake --build`+ optionally install; we
     // did not ask it to install, so the shared lib sits under the build
     // tree it reports back.
-    let build_dir = dst.join("build");
     println!("cargo:rustc-link-search=native={}", build_dir.display());
     println!("cargo:rustc-link-lib=dylib=graphblas");
     // So the built dylib is found at test/run time without a manual
@@ -225,6 +405,10 @@ fn generate_bindings(header_dir: &PathBuf, manifest_dir: &PathBuf, out_dir: &Pat
         // CSR merged in Rust can be placed in memory GraphBLAS itself would have
         // allocated and reclaimed through the same path as every unloaded array.
         .allowlist_function("GrB_Global_get_VOID")
+        // D-03: `GrB_Global_get_INT32(GrB_GLOBAL, &v, GxB_LIBRARY_OPENMP)` reports
+        // whether the linked library was compiled with OpenMP; used by the
+        // `openmp_probe` test and by anyone deciding a thread budget (D-18).
+        .allowlist_function("GrB_Global_get_INT32")
         .allowlist_var("GrB_BOOL")
         .allowlist_var("GrB_INT8")
         .allowlist_var("GrB_INT16")
