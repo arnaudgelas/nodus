@@ -8,17 +8,23 @@
 //! 1. Take a meter reading. Generate the graph. Take another: the difference is the
 //!    **input** (the harness's own `Vec<(u64, u64)>`), and it is subtracted from everything
 //!    that follows — it is the benchmark's memory, not the engine's.
-//! 2. Build the database (see [`crate::build`]). Take a reading: the difference is the
-//!    engine's **Rust heap** — side tables, `Vec<Arc<Level>>` spines, slot→gen vectors,
-//!    `HashMap` name keys. It does **not** include the GraphBLAS arrays, which are allocated
-//!    through GraphBLAS's own arena-0 `malloc` and are invisible to the Rust allocator (see
-//!    [`crate::meter`]).
+//! 2. Build the database (see [`crate::build`]), then **drop the harness's own
+//!    `Vec<VertexId>`** (8 B per vertex) so it is not mistaken for engine memory, keeping one
+//!    id as the transpose probe. Take a reading: the difference is the engine's **Rust
+//!    heap** — side tables, `Vec<Arc<Level>>` spines, slot→gen vectors, `HashMap` name keys.
+//!    It does **not** include the GraphBLAS arrays, which are allocated through GraphBLAS's
+//!    own arena-0 `malloc` and are invisible to the Rust allocator (see [`crate::meter`]).
 //! 3. Read the **GraphBLAS arrays** exactly, from `Level::arena_bytes()` summed over levels
 //!    and roles. This is the same accessor `V0-SCAFFOLD-STATUS.md` §28's table used.
 //! 4. Optionally force every level's D-08 transpose (one reverse read) and read
 //!    `Level::transpose_bytes()` the same way.
 //! 5. Optionally write one `I64` property per vertex into a column and record the Rust-heap
-//!    delta: that is the **property column chunk** cost.
+//!    delta: that is the **property column chunk** cost. Note this reading is only clean for
+//!    a kind whose republish is cheap: the column arrives in its own commit, and for
+//!    `Identified` that commit also republishes a multi-hundred-megabyte side-table
+//!    structure, whose `HashMap` rebuild noise swamps the column. Measure columns on
+//!    `Structural` (`--kind structural --column`), which is what `docs/memory-model.md`
+//!    does.
 //! 6. Record peak RSS as the independent upper bound on the sum.
 //!
 //! # What "bytes per edge" divides by
@@ -229,6 +235,12 @@ pub fn run(config: Config) -> Record {
         _ => unreachable!("input() always returns one of the two"),
     };
     let build_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    // The builders hand back every `VertexId` they minted (8 B per vertex). That vector is
+    // the *harness's*, not the engine's, so it is dropped before the reading is taken —
+    // only `probe`, one id, survives to drive the transpose build below. Without this the
+    // Rust-heap figure would carry a spurious 8 B/vertex.
+    let probe = ids[0];
+    drop(ids);
     let m_built = Meters::now();
     let (rust_heap_bytes, build_allocs) = m_input.delta(m_built);
 
@@ -242,7 +254,7 @@ pub fn run(config: Config) -> Record {
     let mut transpose_rust = 0i64;
     if config.transpose {
         let before = Meters::now();
-        build::force_transposes(&snap, config.kind, ids[0]).expect("transpose build failed");
+        build::force_transposes(&snap, config.kind, probe).expect("transpose build failed");
         let after = Meters::now();
         transpose_rust = after.live - before.live;
         gb_transpose_bytes = build::transpose_bytes(&snap, config.kind);
