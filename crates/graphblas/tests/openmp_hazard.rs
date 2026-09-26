@@ -36,6 +36,14 @@
 //! OpenMP-ON build, `mxv`/`dup`/`wait` really fan out over OpenMP threads
 //! (GraphBLAS's default chunk is 65,536 units of work per thread).
 //! `HAZARD_ROUNDS` (default 200) is the number of lifecycle cycles.
+//! `HAZARD_WRITER=full|publish|dup|wait` narrows what the writer thread does
+//! in `lifecycle_vs_unrelated_readers_unguarded` (see `lifecycle_cycle`);
+//! `HAZARD_READER=full|vector|extract|mxv` narrows the reader side
+//! (see `reader_step`).
+//!
+//! What §29 found with these: the crash needs **small** matrices and a
+//! tight loop (`HAZARD_NNZ=200 HAZARD_ROUNDS=5000`); at the 200k default
+//! the per-op work is long enough that the window is rarely hit.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -86,29 +94,77 @@ fn dim_for(nnz: usize) -> u64 {
 /// One reader step: `mxv` against `a` with a small frontier, plus one
 /// `extract_element`, plus fresh vector construction -- the same shape of
 /// GraphBLAS work `nodus-core`'s `neighbours_*`/`has_edge` do.
+///
+/// `HAZARD_READER` narrows it: `full` (default) = all of the below;
+/// `vector` = only the private `Vector::new`/`set_element`/`wait` (never
+/// touches `a`); `extract` = only `extract_element` on `a`; `mxv` = vector
+/// construction + `mxv_published` against `a`.
 fn reader_step(ctx: &Context, a: &PublishedMatrix<bool>, i: u64) -> u64 {
     let n = a.nrows();
-    let mut u = Vector::<bool>::new(ctx, n).unwrap();
-    u.set_element(i % n, true).unwrap();
-    u.set_element((i * 7 + 3) % n, true).unwrap();
-    u.wait().unwrap();
-    let mut w = Vector::<bool>::new(ctx, n).unwrap();
-    mxv_published(&mut w, None, None, Semiring::lor_land_bool(ctx), a, &u, None).unwrap();
-    let hit = a.extract_element(i % n, (i * 13) % n).unwrap().is_some() as u64;
-    w.nvals().unwrap() + hit
+    let mode = std::env::var("HAZARD_READER").unwrap_or_else(|_| "full".to_string());
+    let mut out = 0u64;
+    if mode == "full" || mode == "extract" {
+        out += a.extract_element(i % n, (i * 13) % n).unwrap().is_some() as u64;
+    }
+    if mode == "full" || mode == "vector" || mode == "mxv" {
+        let mut u = Vector::<bool>::new(ctx, n).unwrap();
+        u.set_element(i % n, true).unwrap();
+        u.set_element((i * 7 + 3) % n, true).unwrap();
+        u.wait().unwrap();
+        out += u.nvals().unwrap();
+        if mode != "vector" {
+            let mut w = Vector::<bool>::new(ctx, n).unwrap();
+            mxv_published(&mut w, None, None, Semiring::lor_land_bool(ctx), a, &u, None).unwrap();
+            out += w.nvals().unwrap();
+        }
+    }
+    out
 }
 
-/// One writer lifecycle cycle on `m`: publish (wait + unload + read-only
-/// load), dup to owned, unpublish, mutate; returns the mutable matrix.
-fn lifecycle_cycle(ctx: &Context, m: Matrix<bool>, round: u64) -> Matrix<bool> {
-    let published = publish(ctx, m).unwrap();
-    let dup = published.dup_to_owned(ctx).unwrap();
-    let mut back = published.unpublish().unwrap();
-    let n = back.nrows().unwrap();
-    back.set_element(round % n, (round * 31) % n, true).unwrap();
-    back.wait().unwrap();
-    drop(dup);
-    back
+/// One writer lifecycle cycle on `m`, shaped by `HAZARD_WRITER`:
+///
+/// - `full` (default): publish (wait + unload + read-only load), dup to
+///   owned, unpublish, mutate.
+/// - `publish`: publish + unpublish only (no dup).
+/// - `dup`: `Matrix::dup` of an ordinary owned matrix only (no container).
+/// - `wait`: `set_element` + `wait(MATERIALIZE)` only -- the same calls the
+///   24,000-op counter-test makes, as a control.
+///
+/// Returns the mutable matrix for the next round.
+fn lifecycle_cycle(ctx: &Context, mut m: Matrix<bool>, round: u64) -> Matrix<bool> {
+    let n = m.nrows().unwrap();
+    let mode = std::env::var("HAZARD_WRITER").unwrap_or_else(|_| "full".to_string());
+    match mode.as_str() {
+        "full" => {
+            let published = publish(ctx, m).unwrap();
+            let dup = published.dup_to_owned(ctx).unwrap();
+            let mut back = published.unpublish().unwrap();
+            back.set_element(round % n, (round * 31) % n, true).unwrap();
+            back.wait().unwrap();
+            drop(dup);
+            back
+        }
+        "publish" => {
+            let published = publish(ctx, m).unwrap();
+            let mut back = published.unpublish().unwrap();
+            back.set_element(round % n, (round * 31) % n, true).unwrap();
+            back.wait().unwrap();
+            back
+        }
+        "dup" => {
+            let dup = m.dup(ctx).unwrap();
+            m.set_element(round % n, (round * 31) % n, true).unwrap();
+            m.wait().unwrap();
+            drop(dup);
+            m
+        }
+        "wait" => {
+            m.set_element(round % n, (round * 31) % n, true).unwrap();
+            m.wait().unwrap();
+            m
+        }
+        other => panic!("HAZARD_WRITER={other:?}: expected full|publish|dup|wait"),
+    }
 }
 
 #[test]
@@ -148,13 +204,20 @@ fn lifecycle_vs_unrelated_readers_unguarded() {
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicU64::new(0));
 
-    let readers: Vec<_> = (0..8)
-        .map(|t| {
+    // Each reader owns its own published matrix: unrelated to the writer's
+    // objects, never republished. All of them (and the writer's matrix) are
+    // built *before* any thread starts, so the only concurrency in this test
+    // is the one it is about.
+    let owned: Vec<Arc<PublishedMatrix<bool>>> = (0..8u64)
+        .map(|t| Arc::new(publish(&ctx, random_bool_matrix(&ctx, n, nnz, 1000 + t)).unwrap()))
+        .collect();
+    let mut m = random_bool_matrix(&ctx, n, nnz, 7);
+
+    let readers: Vec<_> = owned
+        .into_iter()
+        .map(|own| {
             let stop = Arc::clone(&stop);
             let reads = Arc::clone(&reads);
-            // Each reader owns its own published matrix: unrelated to the
-            // writer's objects, never republished.
-            let own = Arc::new(publish(&ctx, random_bool_matrix(&ctx, n, nnz, 1000 + t)).unwrap());
             std::thread::spawn(move || {
                 let ctx = Context::new();
                 let mut i = 0u64;
@@ -167,7 +230,6 @@ fn lifecycle_vs_unrelated_readers_unguarded() {
         })
         .collect();
 
-    let mut m = random_bool_matrix(&ctx, n, nnz, 7);
     for r in 0..rounds() as u64 {
         m = lifecycle_cycle(&ctx, m, r);
     }
