@@ -416,7 +416,7 @@ fn oracle_pagerank_within_1e6_l1_across_seeds() {
             assert_eq!(got.iterations, iters, "seed {seed}: iteration count");
             let l1: f64 = got.ranks.iter().map(|&(v, r)| (r - expected[&v]).abs()).sum();
             assert!(l1 < 1e-6, "seed {seed}: L1 {l1}");
-            if n > 0 {
+            if !expected.is_empty() {
                 let total: f64 = got.ranks.iter().map(|&(_, r)| r).sum();
                 assert!((total - 1.0).abs() < 1e-9, "seed {seed}: ranks sum {total}");
             }
@@ -465,7 +465,8 @@ fn oracle_triangle_count_across_seeds() {
 fn oracle_degree_stats_across_seeds() {
     let mut runs = 0;
     for (seed, n, commits, ops, policy, kind) in cases() {
-        let (db, reference, _) = random_db(seed * 97, n, commits, ops, policy, kind);
+      for rep in 0..2 {
+        let (db, reference, _) = random_db(seed * 97 + rep, n, commits, ops, policy, kind);
         let (_snap, view) = view_of(&db, kind);
         let got = analytics::degree_stats(&view).unwrap();
         let mut out: BTreeMap<u64, u64> = reference.live.iter().map(|&v| (v, 0)).collect();
@@ -490,6 +491,7 @@ fn oracle_degree_stats_across_seeds() {
             assert!(got.out.histogram.is_empty());
         }
         runs += 1;
+      }
     }
     assert!(runs >= 30);
 }
