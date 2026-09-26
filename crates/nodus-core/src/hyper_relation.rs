@@ -628,9 +628,11 @@ impl PublishedHyperRelation {
         Ok(idx.into_iter().map(|i| edges.id(Slot::from_index(i))).collect())
     }
 
-    /// `members(e, T, r) = mxv(H_{T,r}, e)`: the vertices playing `role` in hyperedge `e` --
-    /// column `e`, newest-wins across the role's levels ([`levels_col`]: one-hot
-    /// `graphblas::ops::mxv_published` per level under the shared guard, decided-set masked).
+    /// `members(e, T, r)`: the vertices playing `role` in hyperedge `e` -- column `e`,
+    /// newest-wins across the role's levels ([`levels_col`] -- D-08: row `e` of each level's
+    /// lazily built, cached transpose `H_{T,r}ᵀ`, the same one-row Rust merge-join as
+    /// [`Self::incident`]; the first `members` call touching a level builds its transpose,
+    /// under the exclusive guard, which is why this method holds no guard itself).
     pub fn members(
         &self,
         verts: &VertexSlotAllocator,

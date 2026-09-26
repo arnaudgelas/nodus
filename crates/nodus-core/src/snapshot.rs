@@ -3324,4 +3324,538 @@ mod tests {
         assert!(add_stats.guarded < add_total / 2);
         assert!(del_stats.guarded < del_total / 2);
     }
+
+    // ---------------------------------------------------------------------------------
+    // D-08 per-level lazy cached transpose (`docs/V0-SCAFFOLD-STATUS.md` §28): column reads
+    // (`neighbours_in`, hyper `members`) as row reads of each immutable level's transpose.
+    // ---------------------------------------------------------------------------------
+
+    use crate::id::{EdgeId, VertexId};
+
+    /// Reference in-neighbours of `v` from an edge set.
+    fn ref_in(edges: &std::collections::HashSet<(VertexId, VertexId)>, v: VertexId) -> Vec<VertexId> {
+        let mut r: Vec<VertexId> = edges.iter().filter(|&&(_, t)| t == v).map(|&(s, _)| s).collect();
+        r.sort();
+        r
+    }
+
+    /// **(c) Newest-wins holds in the column direction across un-merged levels:** an older
+    /// level's add that a newer level tombstones is *physically present in the older level's
+    /// transpose* (asserted on the transposed arena) and *absent from `neighbours_in`*; a
+    /// still-newer re-add resurrects it; the hyper `members` column behaves identically; the
+    /// `mxv` path and a full compaction agree with every answer.
+    #[test]
+    fn column_reads_over_transposed_levels_apply_newest_wins_under_tiering() {
+        let mut db = Database::with_policy(EQUAL_SIZES_ONLY);
+        let ctx = Context::new();
+        let mut ids = Vec::new();
+        db.commit(|w| {
+            w.insert_structural("s", StructuralRelation::new(&ctx).unwrap())?;
+            w.insert_hyper("h", HyperRelation::new(&ctx, &HROLES).unwrap())?;
+            for _ in 0..4 {
+                ids.push(w.vertex_allocator_mut().allocate_id());
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (a, b, c, z) = (ids[0], ids[1], ids[2], ids[3]);
+        // L2 (oldest, size 3): a->z, b->z, c->z; hyperedge h1 with sellers {a, b, c}.
+        let mut h1 = None;
+        db.commit(|w| {
+            let verts = w.vertex_allocator().clone();
+            let mut edges = w.edge_allocator().clone();
+            let s = w.structural_mut("s").unwrap();
+            for &v in &[a, b, c] {
+                s.add_edge(&verts, v, z).unwrap();
+            }
+            let h = w.hyper_mut("h").unwrap();
+            let e = h.create_hyperedge(&mut edges).unwrap();
+            for &v in &[a, b, c] {
+                h.add_member(&verts, &edges, e, "seller", v).unwrap();
+            }
+            h1 = Some(e);
+            *w.edge_allocator_mut() = edges;
+            Ok(())
+        })
+        .unwrap();
+        let h1 = h1.unwrap();
+        // L1 (size 2): tombstone a->z and b->z (and a, b leave h1).
+        db.commit(|w| {
+            let verts = w.vertex_allocator().clone();
+            let edges = w.edge_allocator().clone();
+            let s = w.structural_mut("s").unwrap();
+            assert!(s.remove_edge(&verts, a, z).unwrap());
+            assert!(s.remove_edge(&verts, b, z).unwrap());
+            let h = w.hyper_mut("h").unwrap();
+            assert!(h.remove_member(&verts, &edges, h1, "seller", a).unwrap());
+            assert!(h.remove_member(&verts, &edges, h1, "seller", b).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        // L0 (size 1): re-add b->z (resurrection over L1's tombstone); b rejoins h1.
+        db.commit(|w| {
+            let verts = w.vertex_allocator().clone();
+            let edges = w.edge_allocator().clone();
+            assert!(w.structural_mut("s").unwrap().add_edge(&verts, b, z).unwrap());
+            assert!(w.hyper_mut("h").unwrap().add_member(&verts, &edges, h1, "seller", b).unwrap());
+            Ok(())
+        })
+        .unwrap();
+
+        let snap = db.read();
+        let verts = snap.vertex_allocator();
+        let edges = snap.edge_allocator();
+        let s = snap.structural("s").unwrap();
+        let h = snap.hyper("h").unwrap();
+        assert_eq!(s.levels().len(), 3, "sizes [1, 2, 3] never band under EQUAL_SIZES_ONLY");
+        assert_eq!(h.role_levels("seller").unwrap().len(), 3);
+        let (ai, bi, ci, zi) = (
+            verts.resolve(a).unwrap().index(),
+            verts.resolve(b).unwrap().index(),
+            verts.resolve(c).unwrap().index(),
+            verts.resolve(z).unwrap().index(),
+        );
+        for l in s.levels() {
+            assert!(!l.transpose_built(), "no column read yet: no transpose may exist");
+        }
+
+        // The column read: newest wins -> {b, c}; a is shadowed, b resurrected.
+        let mut inn = s.neighbours_in(verts, z).unwrap();
+        inn.sort();
+        assert_eq!(inn, vec![b, c]);
+        assert_eq!(s.degree_in(verts, z).unwrap(), 2);
+        let mut members = h.members(verts, edges, h1, "seller").unwrap();
+        members.sort();
+        assert_eq!(members, vec![b, c]);
+
+        // Every level now has a transpose; the shadowed add is physically in the oldest
+        // level's transpose, the tombstone in the middle one's, the resurrection in the newest.
+        let [l0, l1, l2] = [&s.levels()[0], &s.levels()[1], &s.levels()[2]];
+        assert!(l0.transpose_built() && l1.transpose_built() && l2.transpose_built());
+        let (t0, t1, t2) = (l0.transpose_if_built().unwrap(), l1.transpose_if_built().unwrap(), l2.transpose_if_built().unwrap());
+        assert_eq!(t2.adds_row(zi), vec![ai, bi, ci], "oldest level's transpose still holds a->z and b->z");
+        assert!(t1.tombstones_contain(zi, ai) && t1.tombstones_contain(zi, bi), "middle level's transposed tombstones");
+        assert_eq!(t1.adds_row(zi), Vec::<u64>::new());
+        assert_eq!(t0.adds_row(zi), vec![bi], "newest level's transposed re-add");
+        assert_eq!((t2.nrows(), t2.ncols()), (l2.ncols(), l2.nrows()));
+
+        // The pre-D-08 `mxv` path agrees, column by column, for both kinds.
+        let local_guard = std::sync::RwLock::new(());
+        for col in 0..s.capacity() {
+            assert_eq!(
+                crate::level::levels_col(s.levels(), col, &local_guard).unwrap(),
+                crate::level::levels_col_mxv(s.levels(), col, &local_guard).unwrap(),
+                "structural col {col}"
+            );
+        }
+        let hl = h.role_levels("seller").unwrap();
+        for col in 0..h.edge_capacity() {
+            assert_eq!(
+                crate::level::levels_col(hl, col, &local_guard).unwrap(),
+                crate::level::levels_col_mxv(hl, col, &local_guard).unwrap(),
+                "hyper seller col {col}"
+            );
+        }
+
+        // A vertex-delete cascade inside a commit reads columns through the working form's
+        // base transposes (already built, shared by `Arc` with this snapshot) and the
+        // write-set; deleting z removes every in-edge; then a full compaction agrees.
+        db.commit(|w| {
+            let slot = w.vertex_allocator().resolve(z).unwrap();
+            w.structural_mut("s").unwrap().on_vertex_deleted(slot).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        db.set_policy(CompactionPolicy::EveryCommit);
+        db.commit(|_| Ok(())).unwrap();
+        let after = db.read();
+        let s2 = after.structural("s").unwrap();
+        assert_eq!(s2.levels().len(), 1);
+        assert!(!s2.levels()[0].transpose_built(), "a merged level starts with an empty cache");
+        assert_eq!(s2.entries(), Vec::<(u64, u64)>::new());
+        assert_eq!(s2.neighbours_in(after.vertex_allocator(), b).unwrap(), Vec::<VertexId>::new());
+        // The old snapshot, still pinned, keeps its levels and their transposes untouched.
+        let mut inn = s.neighbours_in(verts, z).unwrap();
+        inn.sort();
+        assert_eq!(inn, vec![b, c]);
+        assert!(Arc::ptr_eq(&t2, &l2.transpose_if_built().unwrap()));
+    }
+
+    /// **(b) Concurrent first column reads on a shared `Arc<Snapshot>` build each level's
+    /// transpose exactly once, with correct results, while other threads hold the shared
+    /// guard in `has_edge` and a writer commits (taking the exclusive guard) underneath.**
+    /// This is the `OnceLock`/build-mutex + T-034-guard interaction: the transpose build takes
+    /// `guard.write()` for its container load, so a reader that entered the column read
+    /// holding `guard.read()` would deadlock itself (or, with two such readers, each other
+    /// through the build mutex). The column read path therefore holds no guard outside the
+    /// build; this test would hang under `--test-threads=1` within its timeout if it did.
+    /// Run under two tiered policies so the snapshot has several levels with tombstones.
+    #[test]
+    fn concurrent_first_column_reads_build_each_transpose_once_with_correct_results() {
+        for (round, policy) in TIERED_POLICIES.iter().enumerate() {
+            let db = Arc::new(Database::with_policy(*policy));
+            let ctx = Context::new();
+            let nverts = 64usize;
+            let mut ids = Vec::new();
+            db.commit(|w| {
+                w.insert_structural("s", StructuralRelation::new(&ctx).unwrap())?;
+                w.insert_hyper("h", HyperRelation::new(&ctx, &HROLES).unwrap())?;
+                for _ in 0..nverts {
+                    ids.push(w.vertex_allocator_mut().allocate_id());
+                }
+                Ok(())
+            })
+            .unwrap();
+            // Several commits of adds and deletes -> several levels, some tombstones.
+            let mut edges_ref: std::collections::HashSet<(VertexId, VertexId)> = std::collections::HashSet::new();
+            let mut members_ref: std::collections::HashMap<(EdgeId, &str), std::collections::HashSet<VertexId>> = std::collections::HashMap::new();
+            let mut hes: Vec<EdgeId> = Vec::new();
+            let mut rng = Lcg(0xD08_0000 + round as u64);
+            for commit in 0..12 {
+                db.commit(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    let mut edges = w.edge_allocator().clone();
+                    let s = w.structural_mut("s").unwrap();
+                    for _ in 0..40 {
+                        let (x, y) = (ids[rng.below(nverts)], ids[rng.below(nverts)]);
+                        if rng.below(10) < 6 || commit == 0 {
+                            s.add_edge(&verts, x, y).unwrap();
+                            edges_ref.insert((x, y));
+                        } else {
+                            s.remove_edge(&verts, x, y).unwrap();
+                            edges_ref.remove(&(x, y));
+                        }
+                    }
+                    let h = w.hyper_mut("h").unwrap();
+                    if hes.len() < 6 {
+                        hes.push(h.create_hyperedge(&mut edges).unwrap());
+                    }
+                    for _ in 0..12 {
+                        let e = hes[rng.below(hes.len())];
+                        let v = ids[rng.below(nverts)];
+                        let role = HROLES[rng.below(2)];
+                        if rng.below(10) < 6 || commit == 0 {
+                            h.add_member(&verts, &edges, e, role, v).unwrap();
+                            members_ref.entry((e, role)).or_default().insert(v);
+                        } else {
+                            h.remove_member(&verts, &edges, e, role, v).unwrap();
+                            members_ref.entry((e, role)).or_default().remove(&v);
+                        }
+                    }
+                    *w.edge_allocator_mut() = edges;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let snap = db.read();
+            let s = snap.structural("s").unwrap();
+            let h = snap.hyper("h").unwrap();
+            let nlevels_s = s.levels().len();
+            let nlevels_h: usize = HROLES.iter().map(|r| h.role_levels(r).unwrap().len()).sum();
+            assert!(nlevels_s >= 2, "policy {policy:?} left {nlevels_s} structural levels; need several");
+            assert!(s.levels().iter().any(|l| l.tomb_nnz() > 0), "need at least one tombstone-carrying level");
+            for l in s.levels() {
+                assert!(!l.transpose_built());
+            }
+
+            // 8 column readers, 2 point readers (holding the shared guard in `has_edge`), and a
+            // writer committing 10 times, all released together.
+            let readers = 8usize;
+            let barrier = Arc::new(Barrier::new(readers + 3));
+            let mut handles = Vec::new();
+            for t in 0..readers {
+                let (snap, barrier, ids, edges_ref, members_ref, hes) =
+                    (Arc::clone(&snap), Arc::clone(&barrier), ids.clone(), edges_ref.clone(), members_ref.clone(), hes.clone());
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    let verts = snap.vertex_allocator();
+                    let edges = snap.edge_allocator();
+                    let s = snap.structural("s").unwrap();
+                    let h = snap.hyper("h").unwrap();
+                    // Every thread starts on a different vertex so the *first* reads really
+                    // are concurrent on the same un-built levels.
+                    for k in 0..ids.len() {
+                        let v = ids[(k + t * 7) % ids.len()];
+                        let mut got = s.neighbours_in(verts, v).unwrap();
+                        got.sort();
+                        assert_eq!(got, ref_in(&edges_ref, v), "thread {t}: neighbours_in({v:?})");
+                        assert_eq!(s.degree_in(verts, v).unwrap() as usize, got.len());
+                    }
+                    for &e in &hes {
+                        for role in HROLES {
+                            let mut got = h.members(verts, edges, e, role).unwrap();
+                            got.sort();
+                            let mut exp: Vec<VertexId> = members_ref.get(&(e, role)).cloned().unwrap_or_default().into_iter().collect();
+                            exp.sort();
+                            assert_eq!(got, exp, "thread {t}: members({e:?}, {role})");
+                        }
+                    }
+                }));
+            }
+            for t in 0..2 {
+                let (snap, barrier, ids, edges_ref) = (Arc::clone(&snap), Arc::clone(&barrier), ids.clone(), edges_ref.clone());
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    let verts = snap.vertex_allocator();
+                    let s = snap.structural("s").unwrap();
+                    for k in 0..400 {
+                        let (x, y) = (ids[(k * 13 + t) % ids.len()], ids[(k * 29 + 3 * t) % ids.len()]);
+                        assert_eq!(s.has_edge(verts, x, y).unwrap(), edges_ref.contains(&(x, y)));
+                    }
+                }));
+            }
+            // The writer pins every snapshot it produces, so every level whose transpose it
+            // (or a reader) could have built is still reachable for the accounting below.
+            let writer = {
+                let (db, barrier, ids) = (Arc::clone(&db), Arc::clone(&barrier), ids.clone());
+                thread::spawn(move || {
+                    barrier.wait();
+                    let mut pinned = Vec::new();
+                    for k in 0..10 {
+                        db.commit(|w| {
+                            let verts = w.vertex_allocator().clone();
+                            let s = w.structural_mut("s").unwrap();
+                            s.add_edge(&verts, ids[k], ids[(k * 5 + 1) % ids.len()]).unwrap();
+                            // A column read inside the writer's closure too (the working
+                            // form's base transposes, built or being built by the readers).
+                            let _ = s.neighbours_in(&verts, ids[(k * 3) % ids.len()]).unwrap();
+                            Ok(())
+                        })
+                        .unwrap();
+                        pinned.push(db.read());
+                    }
+                    pinned
+                })
+            };
+            for hnd in handles {
+                hnd.join().expect("a thread panicked");
+            }
+            let pinned = writer.join().expect("writer panicked");
+            // Every level the readers read in the column direction has a transpose ...
+            let built: u64 = s.levels().iter().filter(|l| l.transpose_built()).count() as u64
+                + HROLES.iter().map(|r| h.role_levels(r).unwrap().iter().filter(|l| l.transpose_built()).count() as u64).sum::<u64>();
+            assert_eq!(built as usize, nlevels_s + nlevels_h, "every level read in the column direction has a transpose");
+            // ... and no level -- across the reader snapshot and every writer snapshot, by
+            // `Arc` identity -- ran its build more than once.
+            let mut all_levels: Vec<Arc<crate::level::Level<bool>>> = s.levels().to_vec();
+            for r in HROLES {
+                all_levels.extend(h.role_levels(r).unwrap().iter().cloned());
+            }
+            for p in &pinned {
+                all_levels.extend(p.structural("s").unwrap().levels().iter().cloned());
+                for r in HROLES {
+                    all_levels.extend(p.hyper("h").unwrap().role_levels(r).unwrap().iter().cloned());
+                }
+            }
+            all_levels.sort_by_key(|l| Arc::as_ptr(l) as usize);
+            all_levels.dedup_by(|x, y| Arc::ptr_eq(x, y));
+            let distinct_built = all_levels.iter().filter(|l| l.transpose_built()).count() as u64;
+            let builds: u64 = all_levels.iter().map(|l| l.transpose_build_count() as u64).sum();
+            for l in &all_levels {
+                assert!(l.transpose_build_count() <= 1, "policy {policy:?}: a level was built {} times", l.transpose_build_count());
+                assert_eq!(l.transpose_build_count() == 1, l.transpose_built());
+            }
+            assert_eq!(builds, distinct_built, "policy {policy:?}: {builds} builds for {distinct_built} built levels");
+            assert!(builds >= built);
+            println!("[d08/concurrent] policy {policy:?}: {distinct_built} distinct levels built once each across {} snapshots ({builds} builds)", pinned.len() + 1);
+        }
+    }
+
+    /// (d) **D-08 latency, before/after, at 1 and 5 levels, plus the one-time build cost.**
+    /// "Before" is the pre-D-08 per-level one-hot `mxv` path (`levels_col_mxv`, kept as the
+    /// opt-out fallback), "after" the transposed-level row read (`neighbours_in`/`members`).
+    /// The build is timed as (i) `Level::transpose_csr` alone (the Rust counting sort) and
+    /// (ii) the first column read (Rust sort + memcpy + guarded O(1) load). Also reports the
+    /// memory the transpose adds. N = 10^5 (10^6 with `NODUS_TIMING_LARGE=1`). Informational
+    /// (`println!`); asserts only that the transposed path is not slower than `mxv`.
+    #[test]
+    fn timing_d08_transpose_column_reads_before_after_and_build_cost() {
+        let edges: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() { 1_000_000 } else { 100_000 };
+        let vertices: u64 = (edges / 10).max(1024);
+        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+        const SAMPLE: usize = 200;
+        let avg = |t: std::time::Duration| t / SAMPLE as u32;
+        let ratio = |before: std::time::Duration, after: std::time::Duration| before.as_secs_f64() / after.as_secs_f64().max(1e-12);
+        let local_guard = std::sync::RwLock::new(());
+
+        // ---- Structural: 1 level, then 5 ----
+        let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 });
+        let ctx = Context::new();
+        let mut ids = Vec::with_capacity(vertices as usize);
+        db.commit(|w| {
+            w.insert_structural("big", StructuralRelation::new(&ctx).unwrap())?;
+            for _ in 0..vertices {
+                ids.push(w.vertex_allocator_mut().allocate_id());
+            }
+            let verts = w.vertex_allocator().clone();
+            let rel = w.structural_mut("big").unwrap();
+            let mut rng = Lcg(0xD08_7177);
+            let mut n = 0u64;
+            while n < edges {
+                if rel.add_edge(&verts, ids[rng.below(vertices as usize)], ids[rng.below(vertices as usize)]).unwrap() {
+                    n += 1;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut structural_lines = Vec::new();
+        let mut in_before = Vec::new();
+        let mut in_after = Vec::new();
+        for target in [1usize, 5] {
+            if target == 5 {
+                for k in 0..4 {
+                    db.commit(|w| {
+                        let verts = w.vertex_allocator().clone();
+                        let rel = w.structural_mut("big").unwrap();
+                        let mut j = 1 + k * 3;
+                        while !rel.add_edge(&verts, ids[0], ids[j]).unwrap() {
+                            j += 1;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            }
+            let snap = db.read();
+            let verts = snap.vertex_allocator();
+            let rel = snap.structural("big").unwrap();
+            assert_eq!(rel.levels().len(), target);
+            let big = &rel.levels()[target - 1];
+            let vidx = |k: usize| verts.resolve(ids[k * 37 % ids.len()]).unwrap().index();
+            // Before: the mxv path (a local guard -- single-threaded here, so contention is
+            // not what is being measured).
+            let _warm = crate::level::levels_col_mxv(rel.levels(), vidx(0), &local_guard).unwrap();
+            let t = std::time::Instant::now();
+            let mut sum = 0usize;
+            for k in 0..SAMPLE {
+                sum += crate::level::levels_col_mxv(rel.levels(), vidx(k), &local_guard).unwrap().len();
+            }
+            let before = avg(t.elapsed());
+            // Build cost: the Rust sort alone, then the first real column read.
+            let t = std::time::Instant::now();
+            let csr = big.transpose_csr();
+            let sort_only = t.elapsed();
+            assert_eq!(csr.adds_nnz() as u64, big.adds_nnz());
+            drop(csr);
+            // At 5 levels the big level is the same `Arc` as at 1 level (already built by
+            // the reads above); only the four new small levels are un-built here.
+            assert!(rel.levels()[..target - 1].iter().all(|l| !l.transpose_built()));
+            assert_eq!(big.transpose_built(), target == 5);
+            let t = std::time::Instant::now();
+            let first = rel.neighbours_in(verts, ids[0]).unwrap().len();
+            let first_read = t.elapsed();
+            assert!(rel.levels().iter().all(|l| l.transpose_built()));
+            let t = std::time::Instant::now();
+            let mut sum2 = 0usize;
+            for k in 0..SAMPLE {
+                sum2 += rel.neighbours_in(verts, ids[k * 37 % ids.len()]).unwrap().len();
+            }
+            let after = avg(t.elapsed());
+            assert_eq!(sum, sum2, "mxv path and transpose path must agree on every sampled column");
+            let (bytes, tbytes): (usize, usize) = (
+                rel.levels().iter().map(|l| l.arena_bytes()).sum(),
+                rel.levels().iter().map(|l| l.transpose_bytes()).sum(),
+            );
+            structural_lines.push(format!(
+                "[timing/d08/structural] levels={target} nnz(big)={}: neighbours_in avg over {SAMPLE}: before(mxv)={before:?} after(transpose)={after:?} (x{:.1} faster); one-time build of the big level: transpose_csr(Rust)={sort_only:?}, first neighbours_in ({})={first_read:?} (returned {first}); memory: levels={bytes}B transposes={tbytes}B (+{:.0}%)",
+                big.adds_nnz(),
+                ratio(before, after),
+                if target == 1 { "builds the big level: sort+memcpy+guarded load" } else { "builds the 4 new size-1 levels; big already built" },
+                100.0 * tbytes as f64 / bytes.max(1) as f64
+            ));
+            in_before.push(before);
+            in_after.push(after);
+        }
+
+        // ---- Hyper: two roles, `members` at 1 level then 5 ----
+        let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 });
+        let hyperedges: u64 = (edges / 10).max(16);
+        let mut hes = Vec::with_capacity(hyperedges as usize);
+        let mut vids = Vec::with_capacity(vertices as usize);
+        db.commit(|w| {
+            w.insert_hyper("big", HyperRelation::new(&ctx, &HROLES).unwrap())?;
+            for _ in 0..vertices {
+                vids.push(w.vertex_allocator_mut().allocate_id());
+            }
+            let verts = w.vertex_allocator().clone();
+            let mut e_alloc = w.edge_allocator().clone();
+            let rel = w.hyper_mut("big").unwrap();
+            for _ in 0..hyperedges {
+                hes.push(rel.create_hyperedge(&mut e_alloc).unwrap());
+            }
+            let mut rng = Lcg(0xD08_4E71);
+            let mut m = 0u64;
+            while m < edges {
+                let e = hes[rng.below(hyperedges as usize)];
+                let v = vids[rng.below(vertices as usize)];
+                if rel.add_member(&verts, &e_alloc, e, HROLES[rng.below(2)], v).unwrap() {
+                    m += 1;
+                }
+            }
+            *w.edge_allocator_mut() = e_alloc;
+            Ok(())
+        })
+        .unwrap();
+        let mut hyper_lines = Vec::new();
+        let mut mem_before = Vec::new();
+        let mut mem_after = Vec::new();
+        for target in [1usize, 5] {
+            if target == 5 {
+                for k in 0..4 {
+                    db.commit(|w| {
+                        let verts = w.vertex_allocator().clone();
+                        let e_alloc = w.edge_allocator().clone();
+                        let rel = w.hyper_mut("big").unwrap();
+                        let mut j = 1 + k * 3;
+                        while !rel.add_member(&verts, &e_alloc, hes[0], "buyer", vids[j]).unwrap() {
+                            j += 1;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+            }
+            let snap = db.read();
+            let (verts, e_alloc) = (snap.vertex_allocator(), snap.edge_allocator());
+            let rel = snap.hyper("big").unwrap();
+            let levels = rel.role_levels("buyer").unwrap();
+            assert_eq!(levels.len(), target);
+            let eidx = |k: usize| e_alloc.resolve(hes[k * 37 % hes.len()]).unwrap().index();
+            let _warm = crate::level::levels_col_mxv(levels, eidx(0), &local_guard).unwrap();
+            let t = std::time::Instant::now();
+            let mut sum = 0usize;
+            for k in 0..SAMPLE {
+                sum += crate::level::levels_col_mxv(levels, eidx(k), &local_guard).unwrap().len();
+            }
+            let before = avg(t.elapsed());
+            assert!(levels[..target - 1].iter().all(|l| !l.transpose_built()));
+            let t = std::time::Instant::now();
+            let first = rel.members(verts, e_alloc, hes[0], "buyer").unwrap().len();
+            let first_read = t.elapsed();
+            let t = std::time::Instant::now();
+            let mut sum2 = 0usize;
+            for k in 0..SAMPLE {
+                sum2 += rel.members(verts, e_alloc, hes[k * 37 % hes.len()], "buyer").unwrap().len();
+            }
+            let after = avg(t.elapsed());
+            assert_eq!(sum, sum2);
+            hyper_lines.push(format!(
+                "[timing/d08/hyper] buyer levels={target} nnz(big)={}: members avg over {SAMPLE}: before(mxv)={before:?} after(transpose)={after:?} (x{:.1} faster); first members call ({})={first_read:?} (returned {first})",
+                levels[target - 1].adds_nnz(),
+                ratio(before, after),
+                if target == 1 { "builds the big buyer level" } else { "builds the 4 new size-1 buyer levels; big already built" }
+            ));
+            mem_before.push(before);
+            mem_after.push(after);
+        }
+
+        println!("[timing/d08] edges/memberships={edges} vertices={vertices} (profile: {profile})");
+        for l in structural_lines.iter().chain(hyper_lines.iter()) {
+            println!("{l}");
+        }
+        for (b, a) in in_before.iter().zip(&in_after).chain(mem_before.iter().zip(&mem_after)) {
+            assert!(a <= b, "the transposed-level read ({a:?}) must not be slower than the mxv path ({b:?})");
+        }
+    }
 }

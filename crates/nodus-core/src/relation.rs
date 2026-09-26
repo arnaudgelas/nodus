@@ -58,12 +58,13 @@
 //!   multi-edge list) without the bit collision. Flagged in the T-021 report as something
 //!   that should inform D-06 if it's ever revisited, not corrected here (out of scope to
 //!   edit the decision docs).
-//! - **Reverse-direction neighbours use `mxv`, not a materialized/cached transpose.**
-//!   `neighbours_out`/`degree_out` (`Structural`) use `vxm` with a one-hot input vector over
-//!   the `LOR_LAND_BOOL` semiring (`w = u' * A`, i.e. row `v`); `neighbours_in`/`degree_in`
-//!   use `mxv` the other way (`w = A * u`, i.e. column `v`) -- both directions read directly
-//!   off `A_R` with no transpose call at all, sparse in the number of neighbours returned.
-//!   D-08's lazy/cached transpose (T-024/D-34 territory) is not built here, as instructed.
+//! - **Reverse-direction neighbours on the standalone [`StructuralRelation`] use `mxv`, not
+//!   a materialized/cached transpose.** `neighbours_out`/`degree_out` use `vxm` with a
+//!   one-hot input vector over the `LOR_LAND_BOOL` semiring (`w = u' * A`, i.e. row `v`);
+//!   `neighbours_in`/`degree_in` use `mxv` the other way (`w = A * u`, i.e. column `v`).
+//!   The **published** form ([`PublishedStructuralRelation`]) reads columns through D-08's
+//!   per-level lazy cached transpose instead (`level::levels_col` / `Level::transposed`):
+//!   a level is immutable, so its transpose is built at most once and never invalidated.
 //! - **`Identified` has no matrix-based neighbour query.** Its side tables already answer
 //!   `neighbours_out`/`neighbours_in`/degree directly and more cheaply than a matrix round
 //!   trip would (the matrix is read-modify-write plumbing for D-06's "structural semirings
@@ -410,7 +411,9 @@ impl PublishedStructuralRelation {
     }
 
     /// Newest-wins row (`Out`: [`levels_row`], pure Rust over the arenas) or column (`In`:
-    /// [`levels_col`], `mxv` per level under the shared guard, decided-set masked).
+    /// [`levels_col`] -- D-08: the same pure-Rust row merge over each level's lazily built,
+    /// cached transpose; the first column read touching a level builds its transpose, which
+    /// is why this path does **not** hold the guard -- see `Level::transposed`).
     fn neighbours(&self, verts: &VertexSlotAllocator, v: VertexId, dir: Direction) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
         if v_idx >= self.capacity {

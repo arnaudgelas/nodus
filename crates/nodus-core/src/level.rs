@@ -7,7 +7,9 @@
 //! [`CompactionPolicy::EveryCommit`] (Stage 1: one level after every commit);
 //! [`CompactionPolicy::SizeTiered`] (Stage 2) lets several levels coexist and merges runs of
 //! levels of comparable *size* (entries held), with the newest-wins read path
-//! ([`levels_contain`]/[`levels_row`]/[`levels_col`]) answering reads across them.
+//! ([`levels_contain`]/[`levels_row`]/[`levels_col`]) answering reads across them. Column
+//! reads go through **D-08's per-level lazy cached transpose** ([`Level::transposed`]): a
+//! read-side, derived, never-invalidated view of an immutable level -- see [`Level`]'s doc.
 //!
 //! 1. A [`Level`] is complete, first-class data for the commits it covers. It is not a
 //!    "pending changes to a base" structure; there is no privileged base. A level list is a
@@ -49,7 +51,8 @@
 //! merge function (`merge_row`) serves both; there is no forked copy per value type.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use graphblas::container::{CsrArena, PublishedMatrix};
 use graphblas::{ops, Context, GraphBlasType, Vector};
@@ -87,13 +90,79 @@ impl LevelValue for bool {
 /// to shadow; under `SizeTiered` a level carries tombstones exactly while an older level it
 /// shadows is still un-merged); `None` means exactly "an empty tombstone matrix". Semantically this is the design doc's
 /// `Level { adds, tombstones (may be empty), epoch, dim }`.
+///
+/// ## The per-level lazy transpose cache (D-08) -- read-side only
+///
+/// `transpose` is **a derived, read-only view of this immutable level**, built at most once,
+/// on the first *column* read that needs it ([`Self::transposed`]), and never invalidated --
+/// because a level never changes, its transpose never goes stale. D-08 ("transposes lazy,
+/// cached per state, invalidated by writes") maps onto levels as: *a new level starts with an
+/// empty cache*; compaction produces a new level with its own empty cache; the old level's
+/// transpose drops with the old level. The transpose is itself a `Level<V>` (adds and, if
+/// present, tombstones both transposed, same epoch, `ncols x nrows`), so the column-direction
+/// read is the **same newest-wins row merge** ([`levels_row`]) as the row direction, run over
+/// the transposed levels -- no per-vertex `mxv` (the pre-existing T-024 column-read cost).
+///
+/// **It is not on the commit path.** Nothing in [`WorkingLevels::publish`] or
+/// `Database::commit` reads or builds it; a commit only ever creates levels whose cache is
+/// empty (`from_arenas`/`from_published`). Building it is a **Rust counting-sort CSR->CSC
+/// over this level's own owned `Ap/Ah/Ai/Ax` arrays** ([`transpose_csr`], D-33'', no FFI,
+/// O(nnz + ncols)), a `memcpy` into GraphBLAS-allocated arrays ([`Level::arenas_from_csr`],
+/// no FFI), then **one O(1) container load** ([`Level::from_arenas`]) under the T-034
+/// database-wide *exclusive* guard -- the same shape as a commit's level load, and the only
+/// GraphBLAS call involved. No `GrB_transpose`, no `eWiseAdd`/`eWiseMult`/`mxm`; nothing is
+/// modified, resized, or cleared: the input level is read through `&self` and a *new*
+/// published object is produced. Guardrail 3 (no matrix-matrix add/sub on the write path)
+/// is not touched by this: it is a read-side derived view of immutable data, and the
+/// operation is a transpose of one object into a new one, not an addition or subtraction
+/// applied to an existing one.
+///
+/// **Memory:** a populated transpose roughly doubles the level's footprint (a second `Ai`
+/// of `nnz` indices, a second `Ap` of `ncols + 1`, a second `Ax` for valued levels, and the
+/// same again for tombstones). Opt out process-wide with [`set_transpose_cache_enabled`]
+/// (the column read then falls back to the per-level one-hot `mxv`).
+///
+/// **Threading:** `OnceLock` makes initialisation single-shot and thread-safe; a
+/// `Mutex<()>` around the build lets a failed build (`Err`) be retried by the next caller
+/// instead of poisoning the cache, and keeps concurrent first readers from double-building
+/// (they wait on the mutex, *not* on the guard -- see [`Self::transposed`] for why a caller
+/// must not hold the guard when it calls in).
 pub struct Level<V: LevelValue = bool> {
     adds: PublishedMatrix<V>,
     tombstones: Option<PublishedMatrix<bool>>,
     epoch: u64,
     nrows: u64,
     ncols: u64,
+    /// D-08 per-level lazy transpose cache. See the type's doc comment.
+    transpose: OnceLock<Arc<Level<V>>>,
+    /// Serialises the *build* of `transpose` (not its reads, which are lock-free `get`s).
+    transpose_build: Mutex<()>,
+    /// How many times a transpose build ran for this level (0 or 1 by construction;
+    /// [`Self::transpose_build_count`] lets a concurrency test assert exactly that).
+    transpose_builds: std::sync::atomic::AtomicU32,
 }
+
+/// Process-wide opt-out for the per-level transpose cache (D-08). Default: enabled. When
+/// disabled, [`levels_col`] answers column reads with the pre-existing per-level one-hot
+/// `mxv` path ([`levels_col_mxv`]) and builds no transpose; already-built transposes are
+/// kept (a level is immutable, so they stay correct) but not consulted.
+static TRANSPOSE_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Enable/disable the per-level transpose cache process-wide (a memory/latency knob; see
+/// [`Level`]'s doc comment). Not a compaction or write-path setting of any kind.
+pub fn set_transpose_cache_enabled(enabled: bool) {
+    TRANSPOSE_CACHE_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Whether the per-level transpose cache is enabled (see [`set_transpose_cache_enabled`]).
+pub fn transpose_cache_enabled() -> bool {
+    TRANSPOSE_CACHE_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Tests that flip [`set_transpose_cache_enabled`] serialise on this, so they stay correct
+/// when the test harness runs them in parallel.
+#[cfg(test)]
+pub(crate) static TRANSPOSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 impl<V: LevelValue> std::fmt::Debug for Level<V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -103,6 +172,7 @@ impl<V: LevelValue> std::fmt::Debug for Level<V> {
             .field("ncols", &self.ncols)
             .field("adds_nnz", &self.adds.arena().nvals())
             .field("tombstones_nnz", &self.tombstones.as_ref().map(|t| t.arena().nvals()))
+            .field("transpose_built", &self.transpose.get().is_some())
             .finish()
     }
 }
@@ -165,6 +235,9 @@ impl<V: LevelValue> Level<V> {
             epoch,
             nrows,
             ncols,
+            transpose: OnceLock::new(),
+            transpose_build: Mutex::new(()),
+            transpose_builds: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -206,6 +279,9 @@ impl<V: LevelValue> Level<V> {
             epoch: arenas.epoch,
             nrows: arenas.nrows,
             ncols: arenas.ncols,
+            transpose: OnceLock::new(),
+            transpose_build: Mutex::new(()),
+            transpose_builds: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -238,6 +314,131 @@ impl<V: LevelValue> Level<V> {
             None => false,
         }
     }
+
+    /// Whether the D-08 transpose has been built for this level (a lock-free
+    /// `OnceLock::get`; test/inspection helper).
+    pub fn transpose_built(&self) -> bool {
+        self.transpose.get().is_some()
+    }
+
+    /// How many transpose builds ran for this level: 0 before the first column read, 1
+    /// after -- never more (test/inspection helper for the concurrent-first-read test).
+    pub fn transpose_build_count(&self) -> u32 {
+        self.transpose_builds.load(Ordering::Relaxed)
+    }
+
+    /// The built transpose, if any, **without** building it (`Arc`-cloned so tests can check
+    /// identity across reads with `Arc::ptr_eq`).
+    pub fn transpose_if_built(&self) -> Option<Arc<Level<V>>> {
+        self.transpose.get().cloned()
+    }
+
+    /// **The D-08 lazy transpose: this level as an `ncols x nrows` level whose row `c` is
+    /// this level's column `c`** (adds and tombstones both transposed; same epoch). Built on
+    /// the first call, at most once per level, and returned by reference thereafter with no
+    /// lock taken (`OnceLock::get`). See the type's doc comment for what it is and is not.
+    ///
+    /// Build cost, once: O(nnz + ncols) Rust counting sort over the owned arrays + O(nnz)
+    /// `memcpy`, both **outside** any lock but the build mutex; then the O(1) container load
+    /// **inside `guard.write()`** -- a container load is real GraphBLAS work and T-034 (§20)
+    /// showed such calls are unsafe to overlap with any other thread's GraphBLAS call on this
+    /// OpenMP-less build, so it takes the same exclusive guard a commit's load takes.
+    ///
+    /// **The caller must not hold `guard` (read or write) when calling this.** `RwLock` is
+    /// not upgradable: a caller holding `read()` would deadlock against its own `write()`;
+    /// and two concurrent first readers each holding `read()` would deadlock with each other
+    /// through the build mutex (one waits in `write()` for the other's `read()` to drop, the
+    /// other waits on the mutex for the first). This is exactly why the column read path is
+    /// now guard-free except inside this build ([`levels_col`]), where it used to hold
+    /// `read()` for the whole `mxv` loop.
+    pub fn transposed(&self, guard: &RwLock<()>) -> Result<&Arc<Level<V>>> {
+        if let Some(t) = self.transpose.get() {
+            return Ok(t);
+        }
+        let _building = self.transpose_build.lock().expect("transpose build mutex poisoned");
+        if let Some(t) = self.transpose.get() {
+            return Ok(t);
+        }
+        // Outside the guard: pure-Rust CSR -> CSC (D-33'', reads the arenas directly), then
+        // the memcpy into GraphBLAS-allocated arrays.
+        let csr = self.transpose_csr();
+        let arenas = Level::arenas_from_csr(&csr)?;
+        // Inside the exclusive guard: the O(1) container load(s), nothing else.
+        let level = {
+            let _write_guard = guard.write().expect("relation guard poisoned");
+            Level::from_arenas(arenas)?
+        };
+        self.transpose_builds.fetch_add(1, Ordering::Relaxed);
+        // `set` cannot fail: the build mutex is held and the cache was empty under it.
+        let _ = self.transpose.set(Arc::new(level));
+        Ok(self.transpose.get().expect("transpose was just set"))
+    }
+
+    /// The transpose of this level as a Rust CSR (`ncols x nrows`), adds and tombstones,
+    /// via [`transpose_csr`]. Pure Rust, no FFI. Public for tests/tooling.
+    pub fn transpose_csr(&self) -> LevelCsr<V> {
+        let (adds_ap, adds_ai, adds_ax) = transpose_csr(&RowSource::Arena(self.adds.arena()), self.ncols);
+        let (tomb_ap, tomb_ai, _) = match &self.tombstones {
+            Some(t) => transpose_csr(&RowSource::Arena(t.arena()), self.ncols),
+            None => transpose_csr(&RowSource::<bool>::EMPTY, self.ncols),
+        };
+        LevelCsr {
+            nrows: self.ncols,
+            ncols: self.nrows,
+            epoch: self.epoch,
+            adds_ap,
+            adds_ai,
+            adds_ax,
+            tomb_ap,
+            tomb_ai,
+        }
+    }
+
+    /// Approximate heap bytes held by this level's own arrays (adds + tombstones: index
+    /// arrays at their stored width plus values), **excluding** its transpose -- see
+    /// [`Self::transpose_bytes`] for that. Informational (the timing test reports it).
+    pub fn arena_bytes(&self) -> usize {
+        fn index_bytes(a: &graphblas::container::IndexArray) -> usize {
+            a.len() * if a.as_u32_slice().is_some() { 4 } else { 8 }
+        }
+        fn matrix_bytes<T: GraphBlasType>(m: &PublishedMatrix<T>) -> usize {
+            let a = m.arena();
+            index_bytes(a.ap()) + a.ah().map_or(0, index_bytes) + index_bytes(a.ai()) + std::mem::size_of_val(a.ax())
+        }
+        matrix_bytes(&self.adds) + self.tombstones.as_ref().map_or(0, matrix_bytes)
+    }
+
+    /// Approximate heap bytes held by the built transpose (0 if not built).
+    pub fn transpose_bytes(&self) -> usize {
+        self.transpose.get().map_or(0, |t| t.arena_bytes())
+    }
+}
+
+/// **CSR -> CSC by counting sort, in Rust (no GraphBLAS).** Given a row-major source with
+/// `ncols` columns, returns `(ap, ai, ax)` of its transpose: `ap` has `ncols + 1` entries,
+/// `ai[k]` is the *row* of the k-th entry in column-major order, and `ax` its value (empty
+/// when `V::ISO`). Rows within each output vector come out strictly increasing because the
+/// source is walked in increasing row order and its columns are sorted within a row -- so
+/// the result is directly loadable as a non-jumbled sparse arena. O(nnz + ncols): two passes
+/// over the source (count, then place) and one over a permutation for the values.
+pub fn transpose_csr<V: LevelValue>(src: &RowSource<'_, V>, ncols: u64) -> (Vec<u64>, Vec<u64>, Vec<V>) {
+    let ncols = ncols as usize;
+    let mut ap = vec![0u64; ncols + 1];
+    src.for_each_entry(|_, k| ap[src.col(k) as usize + 1] += 1);
+    prefix_sum(&mut ap);
+    let nnz = ap[ncols] as usize;
+    let mut next: Vec<u64> = ap[..ncols].to_vec();
+    let mut ai = vec![0u64; nnz];
+    let mut perm = vec![0usize; nnz];
+    src.for_each_entry(|r, k| {
+        let c = src.col(k) as usize;
+        let pos = next[c] as usize;
+        next[c] += 1;
+        ai[pos] = r;
+        perm[pos] = k;
+    });
+    let ax: Vec<V> = if V::ISO { Vec::new() } else { perm.iter().map(|&k| src.val(k)).collect() };
+    (ap, ai, ax)
 }
 
 /// The arenas of a level after [`Level::arenas_from_csr`] and before [`Level::from_arenas`]:
@@ -488,6 +689,32 @@ impl<'a, V: LevelValue> RowSource<'a, V> {
         }
     }
 
+    /// Visit every stored entry as `(row, Ai position)`, rows in increasing order (for a
+    /// hypersparse arena by walking `Ah`, no per-row binary search).
+    fn for_each_entry(&self, mut f: impl FnMut(u64, usize)) {
+        match self {
+            RowSource::Rust { ap, .. } => {
+                for r in 0..ap.len().saturating_sub(1) {
+                    for k in ap[r] as usize..ap[r + 1] as usize {
+                        f(r as u64, k);
+                    }
+                }
+            }
+            RowSource::Arena(arena) => {
+                let ap = arena.ap();
+                for slot in 0..ap.len().saturating_sub(1) {
+                    let r = match arena.ah() {
+                        None => slot as u64,
+                        Some(ah) => ah.get_u64(slot),
+                    };
+                    for k in ap.get_u64(slot) as usize..ap.get_u64(slot + 1) as usize {
+                        f(r, k);
+                    }
+                }
+            }
+        }
+    }
+
     /// The sorted column indices of row `r`.
     pub fn row(&self, r: u64) -> Vec<u64> {
         let (s, e) = self.row_range(r);
@@ -716,10 +943,16 @@ pub fn levels_value<V: LevelValue>(levels: &[Arc<Level<V>>], r: u64, c: u64) -> 
 /// Newest-wins row read over a level list (pure Rust, no FFI): the sorted set of columns
 /// present in row `r`. A one-row `merge_row`.
 pub fn levels_row<V: LevelValue>(levels: &[Arc<Level<V>>], r: u64) -> Vec<u64> {
-    if levels.len() == 1 && levels[0].tombstones.is_none() {
-        return levels[0].adds_row(r);
+    levels_row_refs(levels.iter().map(Arc::as_ref), r)
+}
+
+/// [`levels_row`] over borrowed levels, newest first (what [`levels_col`] runs over the
+/// transposed levels without materialising a second `Vec<Arc<_>>`).
+fn levels_row_refs<'a, V: LevelValue>(levels: impl IntoIterator<Item = &'a Level<V>>, r: u64) -> Vec<u64> {
+    let inputs: Vec<LevelInput<'_, V>> = levels.into_iter().map(LevelInput::from_level).collect();
+    if inputs.len() == 1 && matches!(inputs[0].tombstones, RowSource::Rust { ai: &[], .. }) {
+        return inputs[0].adds.row(r);
     }
-    let inputs: Vec<LevelInput<'_, V>> = levels.iter().map(|l| LevelInput::from_level(l)).collect();
     let mut add_cur: Vec<(usize, usize)> = inputs.iter().map(|i| i.adds.row_range(r)).collect();
     let mut tomb_cur: Vec<(usize, usize)> = inputs.iter().map(|i| i.tombstones.row_range(r)).collect();
     let mut cols = Vec::new();
@@ -729,15 +962,35 @@ pub fn levels_row<V: LevelValue>(levels: &[Arc<Level<V>>], r: u64) -> Vec<u64> {
     cols
 }
 
-/// Newest-wins **column** read over a `bool` level list: the sorted set of rows present in
-/// column `c`. Levels are read newest -> oldest, each by one-hot `mxv` on its adds and (if
-/// any) its tombstones under the shared `guard` (the caller must *not* already hold it);
-/// a row decided by a newer level -- as an add or as a tombstone -- is not revisited by an
-/// older one (the *decided* set), so an older add shadowed by a newer tombstone is excluded.
-/// This is the column-direction counterpart of [`levels_row`]; GraphBLAS has no cheap
-/// column read off a row-major arena, so the per-level read is the `mxv` every published
-/// column read already used.
+/// Newest-wins **column** read over a level list: the sorted set of rows present in column
+/// `c`. **D-08:** this is [`levels_row`] run over the levels' lazily built, cached transposes
+/// ([`Level::transposed`]) -- the same one-row Rust merge-join, newest first, tombstones
+/// shadowing older adds, read straight off the transposed arenas -- so after the one-time
+/// build per level it makes **no GraphBLAS call and takes no lock**. The first column read
+/// touching a level builds that level's transpose (see [`Level::transposed`] for the cost
+/// and the guard discipline: the caller must *not* hold `guard`). With the cache disabled
+/// ([`set_transpose_cache_enabled`]) this is [`levels_col_mxv`], the per-level `mxv` path.
 pub fn levels_col(levels: &[Arc<Level<bool>>], c: u64, guard: &RwLock<()>) -> Result<Vec<u64>> {
+    if !transpose_cache_enabled() {
+        return levels_col_mxv(levels, c, guard);
+    }
+    let mut transposed: Vec<&Level<bool>> = Vec::with_capacity(levels.len());
+    for level in levels {
+        if c < level.ncols() {
+            transposed.push(level.transposed(guard)?);
+        }
+    }
+    Ok(levels_row_refs(transposed, c))
+}
+
+/// The pre-D-08 column read, kept as the opt-out fallback and as the differential oracle
+/// for the transpose path in tests: levels are read newest -> oldest, each by one-hot `mxv`
+/// on its adds and (if any) its tombstones under the shared `guard` (the caller must *not*
+/// already hold it); a row decided by a newer level -- as an add or as a tombstone -- is not
+/// revisited by an older one (the *decided* set), so an older add shadowed by a newer
+/// tombstone is excluded. `bool` levels only (the one-hot `mxv` reads a BOOL matrix over
+/// `LOR_LAND_BOOL`); every column read in the engine is over a BOOL level list.
+pub fn levels_col_mxv(levels: &[Arc<Level<bool>>], c: u64, guard: &RwLock<()>) -> Result<Vec<u64>> {
     let mut rows: BTreeSet<u64> = BTreeSet::new();
     if levels.is_empty() {
         return Ok(Vec::new());
@@ -941,7 +1194,7 @@ pub struct CommitStats {
 /// `BTreeMap` insert/remove, and [`Self::publish`] walks the map once, already sorted by
 /// `(row, col)`, straight into a CSR. The reads a closure may perform are answered from
 /// `writes` first, then from `base` -- row reads by pure-Rust arena lookups (D-33''),
-/// column reads (`bool` only) by `mxv` on the base level under the shared guard.
+/// column reads (`bool` only) by the same lookups on the base levels' D-08 cached transposes.
 ///
 /// **What this is not (guardrail 1).** `writes` is a transaction's
 /// uncommitted write-set -- the batch every write-ahead-logged database has between "the
@@ -1223,10 +1476,11 @@ impl<V: LevelValue> WorkingLevels<V> {
 }
 
 impl WorkingLevels<bool> {
-    /// Column `c` as it stands now: base column via [`levels_col`] (`mxv` on each base
-    /// level's matrices, newest wins, under the shared `guard`), with this commit's write-set
-    /// applied. Sorted. `bool` only: the one-hot `mxv` reads a BOOL matrix over
-    /// `LOR_LAND_BOOL`.
+    /// Column `c` as it stands now: base column via [`levels_col`] (a row read of each base
+    /// level's D-08 cached transpose, newest wins; the first such read builds a level's
+    /// transpose under the exclusive `guard`, which the caller must not hold), with this
+    /// commit's write-set applied. Sorted. `bool` only (every column read in the engine is
+    /// over a BOOL level list).
     pub fn col(&self, c: u64, guard: &RwLock<()>) -> Result<Vec<u64>> {
         let mut rows: BTreeSet<u64> = levels_col(&self.base, c, guard)?.into_iter().collect();
         self.apply_col_writes(c, &mut rows);
@@ -1571,5 +1825,166 @@ mod tests {
         let merged = merge_levels(&inputs, 4, 4, 3, false);
         assert_eq!(merged.adds_pairs(), levels_entries(&levels, 4, 4));
         assert_eq!(merged.tomb_nnz(), 0);
+    }
+
+    // ---- D-08: per-level lazy cached transpose ----
+
+    /// `transpose_csr` on a sparse (`from_csr`) level: adds and tombstones both transposed,
+    /// dimensions swapped, rows within each output vector sorted, epoch kept.
+    #[test]
+    fn transpose_csr_transposes_adds_and_tombstones_of_a_rectangular_level() {
+        // 3 x 5: adds (0,4),(0,1),(1,1),(2,0),(2,4); tombstones (0,3),(2,3).
+        let mut writes: BTreeMap<(u64, u64), Option<bool>> = BTreeMap::new();
+        for p in [(0, 4), (0, 1), (1, 1), (2, 0), (2, 4)] {
+            writes.insert(p, Some(true));
+        }
+        for p in [(0, 3), (2, 3)] {
+            writes.insert(p, None);
+        }
+        let level = Level::from_csr(&LevelCsr::from_sorted_writes(3, 5, 7, writes)).unwrap();
+        let t = level.transpose_csr();
+        assert_eq!((t.nrows, t.ncols, t.epoch), (5, 3, 7));
+        assert_eq!(t.adds_ap, vec![0, 1, 3, 3, 3, 5]);
+        assert_eq!(t.adds_ai, vec![2, 0, 1, 0, 2]);
+        assert!(t.adds_ax.is_empty());
+        assert_eq!(t.tomb_ap, vec![0, 0, 0, 0, 2, 2]);
+        assert_eq!(t.tomb_ai, vec![0, 2]);
+        assert_eq!(t.adds_pairs(), vec![(0, 2), (1, 0), (1, 1), (4, 0), (4, 2)]);
+        // And the transposed CSR loads as a valid level whose rows are the original's columns.
+        let tl = Level::from_csr(&t).unwrap();
+        assert_eq!(tl.adds_row(4), vec![0, 2]);
+        assert!(tl.tombstones_contain(3, 0) && tl.tombstones_contain(3, 2) && !tl.tombstones_contain(3, 1));
+    }
+
+    /// A level adopted from a GraphBLAS-built matrix can be **hypersparse** (`Ah` present);
+    /// the transpose must walk `Ah`, not assume slot == row.
+    #[test]
+    fn transpose_csr_handles_a_hypersparse_published_level() {
+        let ctx = Context::new();
+        let dim = 4096u64;
+        let mut m = graphblas::Matrix::<bool>::new(&ctx, dim, dim).unwrap();
+        for (r, c) in [(5, 7), (5, 4000), (4090, 7), (4095, 4095)] {
+            m.set_element(r, c, true).unwrap();
+        }
+        m.wait().unwrap();
+        let published = graphblas::container::publish(&ctx, m).unwrap();
+        assert!(published.arena().ah().is_some(), "fixture must be hypersparse for this test to mean anything");
+        let level = Level::<bool>::from_published(published, 1, dim, dim);
+        let t = level.transpose_csr();
+        assert_eq!(t.adds_pairs(), vec![(7, 5), (7, 4090), (4000, 5), (4095, 4095)]);
+        let guard = RwLock::new(());
+        let levels = vec![Arc::new(level)];
+        assert_eq!(levels_col(&levels, 7, &guard).unwrap(), vec![5, 4090]);
+        assert_eq!(levels_col(&levels, 4000, &guard).unwrap(), vec![5]);
+        assert_eq!(levels_col(&levels, 0, &guard).unwrap(), Vec::<u64>::new());
+        assert_eq!(levels_col_mxv(&levels, 7, &guard).unwrap(), vec![5, 4090]);
+    }
+
+    /// A valued (`EdgeIdRaw`) level's transpose carries each entry's value with it.
+    #[test]
+    fn transpose_csr_carries_per_entry_values_for_a_valued_level() {
+        use crate::relation::EdgeIdRaw;
+        let mut writes: BTreeMap<(u64, u64), Option<EdgeIdRaw>> = BTreeMap::new();
+        writes.insert((0, 2), Some(EdgeIdRaw(10)));
+        writes.insert((1, 0), Some(EdgeIdRaw(11)));
+        writes.insert((1, 2), Some(EdgeIdRaw(12)));
+        writes.insert((2, 1), None);
+        let level = Level::from_csr(&LevelCsr::from_sorted_writes(3, 3, 1, writes)).unwrap();
+        let t = level.transpose_csr();
+        assert_eq!(
+            t.adds_entries(),
+            vec![(0, 1, EdgeIdRaw(11)), (2, 0, EdgeIdRaw(10)), (2, 1, EdgeIdRaw(12))]
+        );
+        assert_eq!(t.tomb_pairs(), vec![(1, 2)]);
+        let guard = RwLock::new(());
+        let tl = level.transposed(&guard).unwrap();
+        assert_eq!(tl.adds_value(2, 1), Some(EdgeIdRaw(12)));
+        assert_eq!(tl.adds_value(0, 1), Some(EdgeIdRaw(11)));
+        assert!(tl.tombstones_contain(1, 2));
+    }
+
+    /// (a) The first column read builds the transpose exactly once; later reads reuse the
+    /// same `Arc` (`Arc::ptr_eq`); no read of the row direction builds anything; the
+    /// transpose of a transpose is not built as a side effect.
+    #[test]
+    fn first_column_read_builds_the_transpose_once_and_later_reads_reuse_it() {
+        let _serial = TRANSPOSE_TEST_LOCK.lock().unwrap();
+        let level = Arc::new(Level::from_csr(&csr(4, 1, &[(0, 1), (0, 2), (1, 2), (2, 0)], &[])).unwrap());
+        let levels = vec![Arc::clone(&level)];
+        let guard = RwLock::new(());
+        assert!(!level.transpose_built());
+        let _ = levels_row(&levels, 0);
+        assert!(!level.transpose_built(), "a row read must not build a transpose");
+        assert_eq!(levels_col(&levels, 2, &guard).unwrap(), vec![0, 1]);
+        assert!(level.transpose_built());
+        let first = level.transpose_if_built().unwrap();
+        assert!(!first.transpose_built(), "no transpose-of-transpose");
+        for c in 0..4 {
+            let _ = levels_col(&levels, c, &guard).unwrap();
+        }
+        let again = level.transpose_if_built().unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "later reads must reuse the one built transpose");
+        assert!(Arc::ptr_eq(level.transposed(&guard).unwrap(), &first));
+        assert_eq!(Arc::strong_count(&first), 3, "held by the cache + our two clones, nothing else");
+        // The transposed level is `ncols x nrows`, same epoch, same size.
+        assert_eq!((first.nrows(), first.ncols(), first.epoch(), first.size()), (4, 4, 1, 4));
+        assert!(level.transpose_bytes() > 0 && level.transpose_bytes() == first.arena_bytes());
+    }
+
+    /// The transpose path and the pre-D-08 `mxv` path must agree on every column of every
+    /// random multi-level list with tombstones, for real published levels -- 60 seeds. This
+    /// is the "results identical to today's `mxv` path" check at the level layer; the
+    /// snapshot-level oracles cover it end to end.
+    #[test]
+    fn levels_col_via_transpose_matches_levels_col_via_mxv_across_60_seeds() {
+        let guard = RwLock::new(());
+        for seed in 0..60u64 {
+            let mut rng = Lcg(0xD0_8000 ^ seed);
+            let nrows = 4 + (rng.next() % 10);
+            let ncols = 4 + (rng.next() % 10);
+            let nlevels = 1 + (rng.next() % 5) as usize;
+            let mut levels: Vec<Arc<Level<bool>>> = Vec::new();
+            let mut oracle: BTreeMap<(u64, u64), bool> = BTreeMap::new();
+            for epoch in 0..nlevels as u64 {
+                let mut writes: BTreeMap<(u64, u64), Option<bool>> = BTreeMap::new();
+                for _ in 0..rng.next() % 24 {
+                    let p = (rng.next() % nrows, rng.next() % ncols);
+                    writes.insert(p, rng.next().is_multiple_of(2).then_some(true));
+                }
+                for (&p, &a) in &writes {
+                    oracle.insert(p, a.is_some());
+                }
+                levels.insert(0, Arc::new(Level::from_csr(&LevelCsr::from_sorted_writes(nrows, ncols, epoch, writes)).unwrap()));
+            }
+            for c in 0..ncols {
+                let expected: Vec<u64> = oracle.iter().filter(|(&(_, cc), &a)| a && cc == c).map(|(&(r, _), _)| r).collect();
+                let via_mxv = levels_col_mxv(&levels, c, &guard).unwrap();
+                let via_transpose = levels_col(&levels, c, &guard).unwrap();
+                assert_eq!(via_mxv, expected, "seed {seed} col {c}: mxv path vs oracle");
+                assert_eq!(via_transpose, expected, "seed {seed} col {c}: transpose path vs oracle");
+            }
+            for l in &levels {
+                assert!(l.transpose_built());
+            }
+        }
+    }
+
+    /// The process-wide opt-out: with the cache disabled a column read builds nothing and
+    /// still answers correctly (through `mxv`); re-enabled, it builds.
+    #[test]
+    fn transpose_cache_opt_out_builds_nothing_and_still_answers() {
+        let _serial = TRANSPOSE_TEST_LOCK.lock().unwrap();
+        let level = Arc::new(Level::from_csr(&csr(4, 1, &[(0, 1), (3, 1)], &[])).unwrap());
+        let levels = vec![Arc::clone(&level)];
+        let guard = RwLock::new(());
+        assert!(transpose_cache_enabled());
+        set_transpose_cache_enabled(false);
+        let r = levels_col(&levels, 1, &guard);
+        let built = level.transpose_built();
+        set_transpose_cache_enabled(true);
+        assert_eq!(r.unwrap(), vec![0, 3]);
+        assert!(!built, "opt-out must not build a transpose");
+        assert_eq!(levels_col(&levels, 1, &guard).unwrap(), vec![0, 3]);
+        assert!(level.transpose_built());
     }
 }
