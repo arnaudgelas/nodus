@@ -13,9 +13,21 @@ before v0 ships and Phase P's workload answer (Q-02) is known.
 - Snapshot objects assert `GxB_WILL_WAIT == false` and the hyper-hash policy of D-32''
   at publication (D-17).
 - Fallback (only if T-015-P finds the hyper-hash corner is real and the pre-build/
-  disable knobs do not close it): a **per-relation reader mutex** — readers of one
+  disable knobs do not close it): a **per-relation mutex** — operations on one
   relation serialised, per relation, not per database. Long analytics are unaffected
   because they run on a live-induced copy and release the snapshot after the extract.
+  It must be **exclusive**, not a reader mutex: `V0-SCAFFOLD-STATUS.md` §32 found the one
+  demonstrated same-object hazard to be *reader against reader*
+  (`GB_nvec_nonempty_update` writing a lazily-cached field into a shared `GrB_Matrix`
+  header on an OpenMP-**off** build, where GraphBLAS's `GB_ATOMIC_READ/WRITE` compile to
+  nothing), which a shared read lock does not exclude at all.
+- **The database-wide guard T-034 added is still in place.** §29 withdrew its original
+  justification (the crash was a double free in `container::publish`, since fixed) and
+  §29.5 planned removal behind two gates; §32 ran them and gate (a) failed on the TSan
+  OpenMP-off run above, so the guard was kept as-is. Note the guard does not address that
+  failure either — the plan is *not* "keep the guard because it protects us". The real
+  candidates are: build with OpenMP on (where the access is atomic), materialise
+  `nvec_nonempty` before a matrix is shared, or the exclusive per-relation mutex above.
 
 ## 2. Immutable levels per relation (D-15', D-16') — v1 design, ****
 
@@ -64,9 +76,10 @@ applied to a privileged base, because there is no privileged base: levels are pe
 1. Append the transaction to the log (D-23) — the durability boundary.
 2. Build **one new small level** from just this commit's adds and deletes: a CSR assembled
    in Rust from the batch (O(changes)), loaded read-only via the container path (O(1),
-   under the T-034 database-wide guard — retained pending the removal gates in
-   `V0-SCAFFOLD-STATUS.md` §29.5, its original justification having been a double free
-   in `publish`, since fixed).
+   under the T-034 database-wide guard). That guard's original justification was withdrawn
+   in §29 (the crash was a double free in `publish`, since fixed) and §29.5 planned its
+   removal behind two gates; §32 ran them, **gate (a) failed**, and the guard was kept —
+   see §1 above for what the failure actually was and why the guard is not the answer to it.
 3. Publish a new `Snapshot` whose level list is `[new] ++ old` — old levels are `Arc`-shared,
    so this is O(#levels) pointer copies, never O(state).
 4. Pointer swap. Readers holding the previous `Arc<Snapshot>` keep exactly their levels.
@@ -148,8 +161,10 @@ An implementation that needs to break one must stop and raise it, not work aroun
 Bounded but real read amplification for point lookups; tombstone semantics subtle enough
 that oracle-differential testing of the merge (T-080 style, 50+ seeds) is mandatory;
 transient memory duplication during a compaction; and every container load still takes the
-T-034 database-wide guard (single-digit µs per commit) until the §29.5 removal gates —
-ASan/TSan on the unguarded probes, process-per-test CI — have run.
+T-034 database-wide guard (single-digit µs per commit). The §29.5 removal gates have now
+run (`V0-SCAFFOLD-STATUS.md` §32): the process-per-test CI job exists and passes, ASan is
+clean, TSan is clean on OpenMP-on — and TSan on the OpenMP-**off** build reports a
+reader-vs-reader race inside GraphBLAS on a shared published matrix, so the guard stays.
 
 ## 3. Slot retirement (D-05 v1) — v1 design
 
@@ -197,4 +212,4 @@ against long-running readers.
 |---|---|
 | Hot row-interleaved store (2–4 hottest properties per label) | T-026/T-085 show gather-bound workloads matter to real users. **T-085 (2026-09-23) does not support this row as written** (`docs/memory-model.md` §7): at 10⁶ edges the classes that are gather-bound are BFS-style traversal (90 % of its time at one level, 74 % at five) and, only while the relation is compacted to one level, property gather (61 %). 1-hop, reverse-neighbour and co-membership reads are topology-bound at every level count measured. And the dominant gather cost is **not** property access: it is `traversal::k_hop`'s `HashSet<VertexId>` frontier and visited-set bookkeeping, ~10× the cost of the same expansion over raw slots with a `Vec<bool>` mask. Adopt a slot-indexed frontier before a row-interleaved store. |
 | mmap/arena-backed matrices | someone is willing to own every GraphBLAS allocation via 10.4 arenas |
-| Per-relation reader mutex | Held as the fallback. T-034 (2026-09-20) replaced it with a database-wide guard on the claim that the container lifecycle races *any* concurrent GraphBLAS work; §29 (2026-09-22) found that claim's evidence was a double free in `container::publish`, now fixed, with unguarded probes clean on OpenMP-ON and OFF. The guard stays until the §29.5 gates pass, after which the plan is removal, not narrowing — there is no shared mutable `GrB_Matrix` between reader and writer at any granularity. This row is the fallback if TSan shows a same-object hazard (`docs/V0-SCAFFOLD-STATUS.md` §20, §29) |
+| Per-relation **exclusive** mutex | **Promoted from fallback to a live candidate (2026-09-23).** History: T-034 (2026-09-20) replaced it with a database-wide guard on the claim that the container lifecycle races *any* concurrent GraphBLAS work; §29 (2026-09-22) found that claim's evidence was a double free in `container::publish`, now fixed, and planned removal behind two gates. §32 (2026-09-23) ran them: gate (b) (process-per-test CI) passes, ASan is clean on both builds, TSan is clean on OpenMP-**on**, and TSan on OpenMP-**off** reports a genuine same-object race — two *reader* threads racing on `A->nvec_nonempty`, a field GraphBLAS lazily caches inside the matrix header from `mxv`/`dup` and only makes atomic when built with OpenMP. So the guard was not removed, and the option is no longer a *reader* mutex: a shared read lock does not exclude reader-vs-reader. Cheaper alternatives first: build with OpenMP on, or materialise `nvec_nonempty` before publication (`docs/V0-SCAFFOLD-STATUS.md` §20, §29, §32) |

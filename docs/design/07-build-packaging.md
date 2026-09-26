@@ -214,6 +214,28 @@ ASan/UBSan on the C build, Miri on pure-Rust crates, TSan for the shared-read te
 `cargo geiger` for the `unsafe` audit (T-087: FFI and the read-only container boundary
 are the only `unsafe` regions).
 
+**Sanitizers in CI, as built (`V0-SCAFFOLD-STATUS.md` §32).**
+`.github/workflows/concurrency.yml` has two jobs, both thin wrappers around shell scripts
+(the scripts are what was actually executed; the YAML has not been run — no runner was
+available on the machine it was written on):
+
+- `ci/hazard-probes.sh` runs the `crates/graphblas/tests/openmp_hazard.rs` probes
+  **one process per test**, 5 iterations each, for `GRAPHBLAS_OPENMP=on` and `off`, plus
+  the workspace suite serial and parallel; any signal death fails the job. This is
+  §29.5's gate (b).
+- `ci/sanitizers.sh <thread|address> <on|off>` runs TSan and ASan over the same probes and
+  the two `nodus-core` concurrency tests. The **vendored C is instrumented too**, via
+  `GRAPHBLAS_SANITIZE=thread|address`, which `crates/graphblas-sys/build.rs` turns into
+  `CMAKE_C_FLAGS=-fsanitize=…`; a run against an uninstrumented `libgraphblas` would prove
+  little. Two platform facts are baked in: for TSan the C is built
+  `-fno-sanitize-link-runtime` with `-Wl,-undefined,dynamic_lookup` so the *only* runtime in
+  the process is rustc's (two runtimes abort with "interceptors … loaded too late"), and the
+  Rust side needs `-Zbuild-std` on nightly; for ASan that arrangement dies in dyld before
+  `main` (the dylib's initialiser calls `__asan_init`), so ASan instruments the **C only**,
+  with the Rust side plain and Apple's ASan runtime preloaded — it therefore covers
+  GraphBLAS's allocations and accesses (where §29's double free lived) and not pure-Rust
+  memory errors. Only macOS arm64 has actually been exercised.
+
 ## 5. Public API hygiene (T-090) and Python packaging (T-094) — built
 
 The `nodus` facade exposes **no GraphBLAS types**. The check is `crates/nodus/tests/
