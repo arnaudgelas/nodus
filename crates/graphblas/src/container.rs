@@ -1216,21 +1216,26 @@ pub fn publish<T: GraphBlasType>(_ctx: &Context, mut m: Matrix<T>) -> Result<Pub
     let ax = unsafe { unload_typed_vector::<T>(x_handle, T::grb_type())? };
 
     // The component vectors are now empty shells (their arrays were moved
-    // out above); free them, then the container header.
-    let mut p_handle = p_handle;
-    let mut h_handle = h_handle;
-    let mut i_handle = i_handle;
-    let mut x_handle = x_handle;
-    // SAFETY: all four are valid, non-null `GrB_Vector`s (from `container`,
-    // still alive), each freeable exactly once; `container` is valid and
-    // no longer needed once its components are freed.
+    // out above). `GxB_Container_free` frees every component vector the
+    // container still points at (`p`, `h`, `b`, `i`, `x`, `Y`) and then the
+    // header -- so the shells must be freed by it and **only** by it.
+    //
+    // §29 (2026-09-22): this code used to `GrB_Vector_free` the four shells
+    // itself *and then* call `GxB_Container_free`, whose `GB_Matrix_free`
+    // re-read each already-freed header through the container's stale
+    // `p`/`h`/`i`/`x` pointers. Single-threaded that read saw `GB_FREED` and
+    // was skipped (benign); with another thread allocating concurrently the
+    // freed block could already hold that thread's live `GrB_Vector`
+    // header (`magic == GB_MAGIC`), which this thread then freed out from
+    // under it -- the heap corruption T-034 (§20) attributed to the
+    // GraphBLAS engine and worked around with the database-wide guard.
+    // Guard Malloc (`DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib`)
+    // caught it deterministically in `GxB_Container_free -> GB_Matrix_free`.
+    //
+    // SAFETY: `container` is valid; its component vectors are valid, empty
+    // shells that nothing else references (`p_handle` etc. above are copies
+    // of the container's own pointers and are not used again).
     unsafe {
-        ffi::GrB_Vector_free(&mut p_handle);
-        if is_hyper {
-            ffi::GrB_Vector_free(&mut h_handle);
-        }
-        ffi::GrB_Vector_free(&mut i_handle);
-        ffi::GrB_Vector_free(&mut x_handle);
         ffi::GxB_Container_free(&mut container);
     }
 
