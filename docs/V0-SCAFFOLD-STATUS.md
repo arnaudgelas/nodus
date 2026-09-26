@@ -4146,3 +4146,90 @@ commit's write-set. `nodus-store/src/checkpoint.rs` was not edited.
    write path; if the "no dup of published matrices" rule is meant to be absolute it would need
    `mxm` over `PublishedMatrix` operands (an `ops::mxm_published`), which `graphblas` does not
    have yet.
+
+## 26. Immutable levels, Stage 2: multi-level reads + `CompactionPolicy` (D-15'/D-16') — `nodus-core`, `nodus-store`
+
+****, as §24/§25 and `docs/design/06-concurrency-v1.md` §2 state. Commits
+`a62a162` (read path + policy) and `3465208` (tests). This section was written by the
+orchestrating session from its own independent verification (the implementing agent
+stalled after committing code and tests, before the greps and this section); every number
+below was re-measured in a fresh detached worktree at `3465208`, not copied from a report.
+
+### What's built
+
+- **Multi-level newest-wins read path for all three kinds.** The Stage-1 single-level
+  `debug_assert!`s are gone. `has_edge`/`edges_between`/`is_member` probe levels newest→oldest,
+  first mention decides; `neighbours_out`/`members`/`incident`/`degree` iterate newest→oldest
+  with a decided set (via `level::levels_row`/`merge_row`, the same rule `merge_levels`
+  uses); column-direction reads (`neighbours_in`, hyper `members`) run the per-level `mxv`
+  masked by the decided set. `PublishedHyperRelation::role_matrix()` (only meaningful with
+  one level) is replaced by `role_matrix_owned()`, a **read-side** helper for `nodus-algo`'s
+  D-13'' matrix-form co-membership: `GrB_Matrix_dup` for one tombstone-free level, else a
+  Rust merge + `GrB_Matrix_build`. No commit path uses it.
+- **`CompactionPolicy`** (`level.rs`), owned by `Database` (`with_policy`/`set_policy`/
+  `policy`): `EveryCommit` (default — Stage 1 behaviour, one level after every commit, so
+  nothing observable changes for existing callers) and `SizeTiered { fanout, min_levels }`.
+  `next_merge(&self, sizes: &[u64])` selects the first run of ≥ `min_levels` adjacent levels
+  whose sizes lie within a `fanout`× band; **the only input is level sizes** — there is no
+  field, parameter, or call site keyed on a count of pending changes (guardrail 2), and the
+  unit tests pin that a single level never triggers a merge "however large". Compaction runs
+  on the writer inside `Database::commit` after the new level is built (a background
+  compactor is out of scope); `older_levels_remain` is `true` iff a level older than the run
+  is left out; inputs are dropped by `Arc` refcount.
+- **Checkpoint**: a checkpoint is a full compaction — `nodus-store` serializes the merged
+  view via `merge_levels(.., older_levels_remain = false)`; `FORMAT_VERSION` unchanged (=1);
+  a checkpoint never contains a tombstone; a tiered snapshot with several live levels
+  round-trips (`save_then_load_round_trips_under_size_tiered_with_several_live_levels`).
+
+### Measured (release, this machine, 10⁵ edges / 10⁴ vertices)
+
+| | total | unguarded | guarded |
+|---|---|---|---|
+| single-edge add, `SizeTiered`, no merge (2→5 levels) | **21–68 µs** | 17–30 µs | 1.1–5.7 µs |
+| single-edge delete, `SizeTiered`, partial merge of 5 small levels (big level untouched) | 355 µs | 342 µs | 5.6 µs |
+| single-edge add, `EveryCommit` (full merge @ nnz≈10⁵) | 895 µs | 889 µs | 1.7 µs |
+| identified single-edge add, `SizeTiered`, no merge | 6.70 ms | 6.63 ms (≈ all side tables) | 7.7 µs |
+
+Read amplification, avg of 200 (1 level → 5 levels): `neighbours_out` 103 ns → 428 ns
+(×4.2, linear in levels as expected); `has_edge` 68 ns → 136 ns (×2.0); `neighbours_in`
+584 µs → 654 µs (×1.1 — but note it is 584 µs at *one* level: the column-direction read
+is an `mxv` per call, a pre-existing T-024 cost that dwarfs the level overhead and is its
+own follow-up item).
+
+So: under tiering a commit that triggers no merge is **~40× cheaper** than the Stage-1
+full-merge commit at this size, readers are blocked for microseconds either way, and the
+read-side cost of multiple levels is bounded and linear — the trade the design predicted.
+
+### Tests (all re-run 3× in the fresh worktree, stable)
+
+The §24/§25 60-seed oracle-differential suites and MVCC tests **re-run under two
+`SizeTiered` policies** (`fanout 1 / min_levels 4` and `fanout 3 / min_levels 3`) for all
+three kinds — this is the test that matters, since it exercises newest-wins across real
+multi-level state with heavy deletes and cascades; `newer_tombstone_shadows_older_add_across_
+the_full_read_api_then_compaction_agrees`; `partial_compaction_keeps_a_shadowing_tombstone_
+full_compaction_drops_it`; `size_tiered_commit_shares_unmerged_levels_by_arc_and_reuses_
+untouched_relations`; `CompactionPolicy` unit tests; the tiered checkpoint round-trip. Suites:
+graphblas 39 · nodus-algo 8+13 · **nodus-core 96 (78→96)** · **nodus-store 41 (40→41)**.
+`cargo clippy -p nodus-core -p nodus-algo -p nodus-store --all-targets`: identical to
+baseline. `cargo deny check`: clean.
+
+### Guardrail greps (run by the orchestrating session over added code lines, comments excluded)
+
+- `eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|\.clear\(` over `1f0d651..3465208` `crates/**/*.rs`:
+  **no matches**.
+- `resize\(|dup_to_owned|\.dup\(|ffi::|GrB_|GxB_|container::publish` over added `nodus-core`
+  code: **one match** — `hyper_relation.rs:567`, the read-side `role_matrix_owned()` above.
+  Not a commit path.
+- `CompactionPolicy` definition and every call site: keyed on `sizes: &[u64]` only.
+
+### What remains
+
+- **Identified side tables** (§25's top item, unchanged here): the O(edges) Rust-map rebuild
+  dominates identified commits (6.6 ms of 6.7 ms at 10⁵). A persistent/structurally-shared
+  map fixes it; nothing to do with GraphBLAS or the withdrawn design.
+- **`neighbours_in` is ~0.6 ms per call at one level** — a per-vertex `mxv`; the level
+  machinery is not the bottleneck there, T-024's column-read strategy is.
+- Compaction runs on the writer; a background compactor (and any policy that considers
+  reader drain, per the design) is not built.
+- Default policy stays `EveryCommit` until P-005 shows OLTP-like writes, per the design's
+  staging. Enabling tiering is `Database::with_policy(CompactionPolicy::size_tiered(..))`.
