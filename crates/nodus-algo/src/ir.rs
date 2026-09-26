@@ -166,6 +166,23 @@ pub enum PlanOp {
     },
     /// Terminal: the cardinality of the current vertex set or row set.
     Count,
+    /// D-28 bridge: a bound (row-valued) result's `vertex` column becomes a set-valued
+    /// frontier again -- the reverse of the implicit `Gather` bridge. Produced by
+    /// [`crate::query::Query::collect`]. See `docs/design/04-query-and-operators.md` §10.
+    Collect,
+    /// D-28, genuinely new relative to D-27: a hash join between two row-valued query
+    /// results (each a [`crate::query::Query<RowSet>`]) on a shared key column. Inner join
+    /// only in this pass -- see [`crate::join`]'s module doc comment for exactly what's
+    /// skipped (left/right outer).
+    Join {
+        /// The key column read from the left (`self`) row set.
+        left_key: String,
+        /// The key column read from the right row set.
+        right_key: String,
+        /// The right-hand operand's own plan, so a joined plan is still fully inspectable
+        /// (mirrors how [`PlanOp::Intersect`]/[`PlanOp::Union`] carry `other`).
+        right_plan: Vec<PlanOp>,
+    },
 }
 
 /// One step of a [`crate::hyperedge::HyperEdgeQuery`]'s plan (D-27 §5's role-intersection

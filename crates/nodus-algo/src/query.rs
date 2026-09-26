@@ -329,6 +329,13 @@ impl<'s> Query<'s, RowSet> {
         &self.rows
     }
 
+    /// The columns this row set currently carries, in gather/project order -- e.g. so
+    /// [`crate::join::hash_join`] can validate a requested key column was actually gathered
+    /// before building the join, the same check [`Query::project`] already does.
+    pub fn columns(&self) -> &[String] {
+        &self.columns
+    }
+
     /// The plan so far.
     pub fn plan(&self) -> &[PlanOp] {
         &self.plan
@@ -337,5 +344,19 @@ impl<'s> Query<'s, RowSet> {
     /// Terminal: the number of rows.
     pub fn count(self) -> usize {
         self.rows.len()
+    }
+
+    /// D-28's `Collect` bridge (rows → set): the surviving rows' `vertex` field becomes a
+    /// vertex-set frontier again, so an algebraic (set-valued) operator chain can continue
+    /// after a row-valued filter/project/join step. This is the reverse of the implicit
+    /// bridge `.gather()` already performs (set → rows, D-28's `Bind`) -- unlike `Bind`,
+    /// `Collect` had no equivalent at all in D-27; it is new with this pass. Infallible:
+    /// every row already carries a `vertex` field resolved against this same snapshot, so
+    /// there is nothing left to look up or that can fail.
+    pub fn collect(self) -> Query<'s, VertexSet> {
+        let vertices: HashSet<VertexId> = self.rows.iter().map(|r| r.vertex).collect();
+        let mut plan = self.plan;
+        plan.push(PlanOp::Collect);
+        Query { snapshot: self.snapshot, vertices, plan, rows: Vec::new(), columns: Vec::new(), _state: PhantomData }
     }
 }

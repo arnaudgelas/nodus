@@ -363,3 +363,42 @@ fn intersect_and_union_over_two_vertex_set_queries() {
     let expected: HashSet<VertexId> = [ids[0], ids[2], ids[5], ids[1], ids[4]].into_iter().collect();
     assert_eq!(*union.vertices(), expected);
 }
+
+/// D-28's `Collect` bridge, end to end: gather (the existing implicit `Bind` bridge) to a row
+/// set, then `.collect()` back to a vertex set (the new bridge) and continue the algebraic
+/// chain with a further `.expand()` -- checked against a direct oracle that never goes through
+/// the row-valued side at all, and against the plan's own inspectable bridge labels.
+#[test]
+fn collect_bridges_a_row_set_back_to_a_vertex_set_for_further_algebraic_steps() {
+    let (db, ids) = build_social_graph();
+    let snap = db.read();
+
+    let gathered =
+        Query::label_scan(&snap, "active", Predicate::Eq(Value::Bool(true))).unwrap().gather(&["active"]).unwrap();
+    let expanded = gathered.collect().expand("knows", Direction::Forward).unwrap();
+
+    // Oracle: active = {0,2,5} (never touching the row-valued side at all), expanded directly
+    // via `traversal::expand_frontier` over the same published relation.
+    let active_oracle: HashSet<VertexId> = [ids[0], ids[2], ids[5]].into_iter().collect();
+    let knows = snap.structural("knows").unwrap();
+    let oracle = traversal::expand_frontier(knows, snap.vertex_allocator(), &active_oracle, Direction::Forward).unwrap();
+    assert_eq!(*expanded.vertices(), oracle);
+    // Spelled out by hand too: neighbours_out(0)={1,4}, neighbours_out(2)={3}, neighbours_out(5)={}.
+    let expected: HashSet<VertexId> = [ids[1], ids[3], ids[4]].into_iter().collect();
+    assert_eq!(*expanded.vertices(), expected);
+
+    // The plan's last three steps are Bind (the gather), Collect (the new bridge), then an
+    // algebraic Expand step -- exactly D-28's alternating-phase shape, inspectable without
+    // running anything.
+    use nodus_algo::plan::{BridgeKind, Executor, Plan, StepKind};
+    let plan = Plan::build(expanded.plan());
+    let kinds: Vec<StepKind> = plan.steps().iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds[kinds.len() - 3..],
+        [
+            StepKind::Bridge(BridgeKind::Bind),
+            StepKind::Bridge(BridgeKind::Collect),
+            StepKind::Executor(Executor::Algebraic),
+        ]
+    );
+}

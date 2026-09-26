@@ -16,25 +16,41 @@
 //!   ("Alice as buyer AND Bob as seller") as its own small edge-valued builder.
 //! - [`comembership`]: shared execution for hyper-expand and both co-membership forms.
 //! - [`error`][]: [`error::QueryError`].
+//! - [`plan`] (D-28): a real, inspectable [`plan::Plan`]/[`plan::PlanStep`] layer over
+//!   [`ir::PlanOp`], classifying each step as [`plan::Executor::Algebraic`] (GraphBLAS-shaped,
+//!   set-valued) or [`plan::Executor::Relational`] (Rust row-valued), plus explicit
+//!   `Collect`/`Bind` bridge steps ([`plan::BridgeKind`]).
+//! - [`join`] (D-28): [`join::hash_join`], a real hash join between two
+//!   [`query::Query<query::RowSet>`] results on a shared key column -- inner join only, see
+//!   the module doc comment for exactly what's skipped.
 //!
-//! **Scope, explicitly**: no joins, no aggregation beyond `.count()`, no text language --
-//! same D-27 boundary as `docs/design/04-query-and-operators.md` §1. Deferred within the
-//! operator table itself: index lookup (no index type exists yet in `nodus-core`) and
-//! `ExpandRows` (needs infrastructure this pass doesn't add) -- see
-//! `docs/V0-SCAFFOLD-STATUS.md`'s new section for exactly why.
+//! **Scope, explicitly (D-27)**: no aggregation beyond `.count()`, no path enumeration, no
+//! text language -- same D-27 boundary as `docs/design/04-query-and-operators.md` §1.
+//! Deferred within the operator table itself: index lookup (no index type exists yet in
+//! `nodus-core`) and `ExpandRows` (needs infrastructure this pass doesn't add) -- see
+//! `docs/V0-SCAFFOLD-STATUS.md`'s new section for exactly why. **D-28 (this pass) adds real
+//! joins** ([`join::hash_join`]) on top of that D-27 baseline -- see `docs/V0-SCAFFOLD-STATUS.md`'s
+//! D-28 section for what got full treatment vs. what's deferred (filter-before-expand
+//! enforcement, left/right-outer join forms).
 //!
 //! Every operator here reads through one already-published, read-only [`nodus_core::Snapshot`] --
 //! there is no pending/delta/threshold concept anywhere in this module tree, no mutation path,
 //! and no fold. A query builder over an existing immutable snapshot has no overlap with a
-//! mutation-side fold policy.
+//! mutation-side fold policy. The new [`join::hash_join`] is a plain, one-shot `HashMap`-based
+//! equi-join over two already-computed row sets -- it holds no state across calls and has nothing
+//! resembling a threshold or a delta.
 
 pub mod comembership;
 pub mod error;
 pub mod hyperedge;
 pub mod ir;
+pub mod join;
+pub mod plan;
 pub mod query;
 
 pub use error::{QueryError, Result};
 pub use hyperedge::HyperEdgeQuery;
 pub use ir::{ComembershipForm, PlanOp, Predicate, RoleOp};
+pub use join::{hash_join, JoinResult, JoinedRow};
+pub use plan::{BridgeKind, Executor, Plan, PlanError, PlanStep, StepKind};
 pub use query::{Query, Row, RowSet, VertexSet};
