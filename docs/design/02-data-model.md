@@ -19,29 +19,55 @@ VertexId = gen:u24 << 40 | slot:u40        EdgeId likewise
 
 One `EdgeId` space covers binary edges and hyperedges (D-12).
 
-## 2. Dimension policy (D-10) — P-decides (S-02); default fixed
+## 2. Dimension policy (D-10') — Decided: (B), doubling capacity
 
 All matrices share the vertex dimension; `H_{T,r}` additionally has the edge dimension.
 
+**S-02 (Phase P) disconfirmed the plan's original default at every scale reached** (5k–2M
+vertices, a 40× range): candidate B won traversal (1.2–24×) and memory (~30–35% less) at
+every point, with a structural reason more scale can't fix it — candidate A's fixed
+dimension forces `hypersparse` classification regardless of realized `|V|`, so the
+crossover its rationale expects needs `|V|` itself near the billions, unreachable by
+testing. **T-020/T-021 implement candidate B.** This reverses the original preference on
+the "wins on current traversal/memory" claim; the "never resizes" claim for (A) is not
+disputed, just judged not worth its measured cost. Reversible if real production-scale
+(10⁸+) data says otherwise, or if the owner overrides — see `docs/design/decision-log.md`
+D-10'.
+
 | Candidate | Mechanism | Trade |
 |---|---|---|
-| **(A) preferred** fixed dimension 2³¹−1, hypersparse | Memory is O(nvec), never O(dimension). **No resize, ever** — no stop-the-world growth, no capacity ratchet under churn. Frontiers stay sparse; global analytics run on compacted live views, so dense O(dimension) vectors never exist. | Row lookup is an `Ah` binary search (or hyper-hash); some kernels lose bitmap/full fast paths. |
-| (B) capacity = next power of two ≥ \|V\|, doubled on growth | Bitmap/full fast paths available. | Doubling at 10⁸ edges is a 10–25 s stop-the-world with 3× memory. Kept only if (A) measurably loses on traversal. |
+| **(B) — implemented** capacity = next power of two ≥ \|V\|, doubled on growth | Wins traversal and memory at every scale S-02 tested. Bitmap/full fast paths available. | Doubling at 10⁸ edges is a 10–25 s stop-the-world with 3× memory — **not yet measured at this scale**; S-02 only reached 2M vertices before real swapping began on the test machine. This is the main open risk of the decision. |
+| (A) fixed dimension 2³¹−1, hypersparse — kept as a documented alternative, not implemented | Memory is O(nvec), never O(dimension). **No resize, ever.** | Row lookup is an `Ah` binary search (or hyper-hash); loses bitmap/full fast paths; disconfirmed on traversal/memory at every scale actually tested. |
 
 Both keep 32-bit indices (dims and nvals < 2³¹). Slot-adjacent Rust structures
 (`slot → gen`, label vectors, column chunks) are sized by the highest slot in use and
 allocated lazily, so neither candidate has an O(dimension) cost outside GraphBLAS.
 
-## 3. Relations: binary edges (D-06) — P-decides (S-05)
+## 3. Relations: binary edges (D-06) — Decided: keep both kinds; multi-edge scheme corrected
 
-A relation `R` is one matrix per edge type. Two kinds are designed; S-05 chooses
-whether the second survives.
+S-05 found **no clean winner** between the two kinds below (`Identified` 4–9× faster on
+traversal in 3 of 4 datasets, incidence 1.3–2× faster on gather with flatter memory) — both
+are kept, not one replacing the other (see `docs/design/decision-log.md` D-06).
 
 | Kind | Matrix | Edge identity | Multi-edges |
 |---|---|---|---|
 | `Structural` | `A_R : BOOL`, iso | none | collapsed |
-| `Identified` | `A_R : UINT64` = `EdgeId` | yes | tag bit 63 → side tables keyed `(R,s,t)` and `(R,t,s)` |
-| *(S-05 alternative)* | 2-role incidence `H_{R,src}`, `H_{R,dst}` | yes (column = edge) | native |
+| `Identified` | `A_R : UINT64` = `EdgeId` | yes | side tables keyed `(R,s,t)` and `(R,t,s)`; see correction below |
+| 2-role incidence `H_{R,src}`, `H_{R,dst}` (kept alongside, not a replacement) | | yes (column = edge) | native |
+
+**Correction found building T-021 (2026-09-20): the "tag bit 63" multi-edge scheme this
+section originally specified does not work and was never implementable as written.** D-05's
+`EdgeId` packing already spends bit 63 as the top bit of the 24-bit generation field
+(`gen:u24 << 40`, occupying bits 40–63 inclusive) — any real `EdgeId` whose generation is
+`≥ 2^23` has bit 63 set *as part of its own identity*. Reserving that bit as a multi-edge
+flag on the stored value would silently corrupt such ids; the two schemes collide by
+construction, not by an edge case. **Actual scheme, as implemented:** the matrix cell stores
+a plain, untagged `EdgeId::to_raw()` (one representative parallel edge); multiplicity is
+tracked entirely in the side tables' entry count per key, not in the matrix value at all.
+Functionally equivalent for every read path defined so far (the matrix is only ever
+consulted for "does an edge exist, give me *an* `EdgeId` for it"), but anything built later
+that assumes a literal tag bit in the stored value is building on a scheme that was never
+actually implementable — this replaces that scheme, it doesn't sit alongside it.
 
 Rules that hold for either outcome:
 

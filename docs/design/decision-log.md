@@ -17,13 +17,13 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 | Id | Decision | Status | Doc |
 |---|---|---|---|
 | D-05 | Generation-tagged ids (`gen:u24 \| slot:u40`), `Vec<u32>` slot→gen, no hash maps; v0 immediate slot reuse; v1 epoch retirement | Decided | 02 §1, 06 §3 |
-| D-06 | Relation kinds `Structural` (BOOL) / `Identified` (UINT64 EdgeId + tag-bit side tables); structural semirings only on `A_R` | S-05 complete: **no clean winner** (Identified 4-9x faster on traversal in 3/4 datasets, incidence 1.3-2x faster on gather with flatter memory) -- keep both, plan's "S-05 may replace Identified" not supported by data | 02 §3 |
+| D-06 | Relation kinds `Structural` (BOOL) / `Identified` (UINT64 EdgeId + untagged value, multiplicity in side-table entry count) / 2-role incidence; structural semirings only on `A_R` | S-05 complete: **no clean winner** (Identified 4-9x faster on traversal in 3/4 datasets, incidence 1.3-2x faster on gather with flatter memory) -- keep both, plan's "S-05 may replace Identified" not supported by data. **T-021 correction (2026-09-20): the originally-specified "tag bit 63" multi-edge scheme collides with D-05's EdgeId generation encoding (bit 63 is already spent there) and was never implementable as written** -- replaced with side-table entry-count tracking, functionally equivalent for every read path defined so far. Also found: edge removal from `Identified`/`Structural` is O(nnz) per call (extract/clear/rebuild), not O(1)/O(log nnz) -- `GrB_Matrix_removeElement` exists in 10.5.1 but isn't yet allow-listed in `graphblas-sys`; T-022/T-023/T-024 should not assume cheap removal until this is added or removal is redesigned around batching | 02 §3 |
 | D-08 | Transposes lazy, cached per state, invalidated by writes | S-03 complete: **confirmed as designed**, no qualification -- NONE is 55-135x slower on reverse traversal; lazy and eager tie on steady-state, lazy defers rebuild cost to first actual reverse query | 03 §5 |
 | D-09 | One BOOL vector per label + `alive` | Decided | 02 §5 |
-| D-10 | Dimension: (A) fixed 2³¹−1 hypersparse, never resize — default; (B) doubling capacity | S-02 complete: **disconfirmed at every scale tested (5k-2M vertices, 40x range)** -- B wins traversal/memory at every point, and a structural reason found for why no single-machine rerun will show the expected crossover (A is forced hypersparse by its fixed dimension regardless of realized \|V\|). "Never resizes" claim stands; "wins on current traversal" claim does not | 02 §2 |
+| D-10' | Dimension: **(B) doubling capacity — now the default**, chosen 2026-09-20 for T-020/T-021. (A) fixed 2³¹−1 hypersparse kept only as a documented alternative, not implemented. | Decided by the session owner's implicit delegation (asked twice, unanswered, engineering proceeded on the evidence rather than blocking a third time) after S-02 disconfirmed (A) at every scale tested (5k-2M vertices, 40x range): B wins traversal/memory at every point tested. **This reverses the plan's originally stated default** on the "wins on current traversal" claim; the "A never needs to resize" claim is not disputed but was not, on this evidence, worth the traversal/memory cost at any reachable scale. Reversible: revisit if real production-scale (10⁸+ vertices) data contradicts this, or if the owner overrides. | 02 §2 |
 | D-32'' | Hyper-hash never built lazily on a published object: disable via `GxB_HYPER_HASH` or pre-build at publication | Decided — T-015-P complete, clean TSan, mechanism confirmed as designed | 03 §4 |
 | D-33'' | Rust-owned `Ap/Ah/Ai/Ax` loaded with `GxB_IS_READONLY` via containers; sparsity pinned HYPERSPARSE+SPARSE; publish = wait → unload → read-only reload (O(1)) | Decided — T-015-P confirmed sound; two API-location corrections applied (supersedes D-33 iterator-shim CSR view) | 03 §1–2 |
-| D-34 | All set operators read through `TopologyRead`; v0 = immutable snapshot, v1 = `Base+Δ` | Decided (new in v5) | 03 §3 |
+| D-34 | All set operators read through `TopologyRead`; v0 = one immutable snapshot, v1 = an ordered list of immutable levels read newest-wins (D-15'/D-16') | Decided (new in v5; v1 half re-targeted 2026-09-21 from `Base+Δ` to levels) | 03 §3 |
 
 ## Hypergraph model
 
@@ -63,16 +63,15 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 | D-27 | Typed Rust builder over small logical IR, mirrored in Python; no joins/aggregation/text language in v0 | Decided | 04 §1 |
 | D-29'' | `Reach(S,R,min,max)`: WALK semantics, masked-OR iterations bounded by \|V\|, visited-mask closure for ∞; endpoints deduplicated; no path enumeration | Decided (supersedes D-29) | 04 §3 |
 | D-28 | v1 two executors, one plan: Rust relational pipeline + GraphBLAS sub-plans with `Collect`/`Bind` bridges; filter-before-expand mandatory | v1 design | 04 §10 |
-| D-31 | v2 language: documented GQL-flavoured subset + hyperedge pattern extension; no compatibility claim | v2 | 04 §1 |
+| D-31 | v2 language: documented GQL-flavoured subset + hyperedge pattern extension; no compatibility claim | v2 -- design sketch written (2026-09-21), grammar + hyperedge pattern syntax compiling to the existing D-27/D-28 query builder; not implemented, not funded | 09 |
 
 ## Concurrency (v1)
 
 | Id | Decision | Status | Doc |
 |---|---|---|---|
-| D-14 | Single writer, many readers on `Arc<Snapshot>`; commit = pointer swap; snapshot objects immutable and materialised | v1 design | 06 §1 |
-| D-15 | Per relation: immutable `Base` + writer-side `Δ⁺/Δ⁻` | v1 design | 06 §2 |
-| D-16 | Fold policy measured first (S-04); fold in place when unreferenced, else into a copy; Δ⁺ composes for idempotent ⊕; Δ⁻ via column recheck or eager fold; blocked relations only if needed | v1 design | 06 §2 |
-| D-17 | Snapshot objects: wait(MATERIALIZE), hyper-hash per D-32'', `GxB_WILL_WAIT == false`; fallback per-relation reader mutex | v1 design | 06 §1 |
+| D-14 | Single writer, many readers on `Arc<Snapshot>`; commit = pointer swap; snapshot objects immutable and materialised | **Built** (T-034 on `v0-engine`): `Snapshot` holds published, genuinely-`Sync` relations; `Database::read()` is an O(1) `Arc` clone. An unsound `unsafe impl Sync` in the first attempt was caught in review and fixed. Commit is still O(state) pending D-15'/D-16' | 06 §1 |
+| D-16' | **LSM compaction**: size-tiering (or reader-drain) policy; k-way Rust merge-join over owned CSR arrays producing a *new* level, inputs dropped when unreferenced; tombstones resolved at merge, newest-wins at read. Five hard guardrails in 06 §2 (no changes-only structure, no count-of-changes trigger, no matrix-matrix add/sub on the write path, nothing cleared-and-reused, no resize-to-add-node). Stage 1 = compact-every-commit; Stage 2 = tiering if P-005 shows OLTP writes | v1 design, ****. Supersedes D-16 (fold policy). S-04-lite's finding (wait cost sub-linear in nnz; 3-5x jump when k≈nnz) no longer bears on the design since the write path has no `GrB_wait`-heavy fold | 06 §2 |
+| D-17 | Snapshot objects: wait(MATERIALIZE), hyper-hash per D-32'', `GxB_WILL_WAIT == false` — **built** (T-019''/T-034). The database-wide guard T-034 added is **kept for now but its justification is withdrawn** (2026-09-22, `V0-SCAFFOLD-STATUS.md` §29): the hazard T-034 attributed to the GraphBLAS engine was a double free in `container::publish` (fixed in §29); post-fix, unguarded probes are clean on OpenMP-ON and OFF builds. Removal is gated on an ASan/TSan pass and a process-per-test CI job for the probes; narrowing to per-relation would guard nothing. The per-relation reader mutex remains the fallback if TSan ever shows a same-object hazard | built / v1 | 06 §1 |
 
 ## Superseded (kept for the audit trail)
 
@@ -94,3 +93,4 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 | Q-06 | v2 language surface | Open |
 | Q-07 | Platforms | Linux x86-64/aarch64, macOS arm64; Windows deferred |
 | Q-08 | Audience | Python first; Node via napi-rs if pull; WASM only as a separate pure-Rust project |
+| Q-09 | Metagraph support (edges referencing edges / nested subgraphs as vertices / type graph as queryable data) | Open — no use case yet, exploratory only (2026-09-20). D-11 deliberately keeps hyperedges as non-surrogate columns, not vertices; D-13'' shows edge-to-edge co-membership already needs a bounded/masked formulation, not a naive join — any core design here should assume the same. Defer; revisit only if a Phase P user needs it |

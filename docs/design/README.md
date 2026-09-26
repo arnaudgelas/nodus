@@ -26,6 +26,7 @@ Status vocabulary used throughout:
 | 05 | [Persistence](05-persistence.md) | v0 checkpoint format and save/load; v1 append-only log, recovery, log bound. |
 | 06 | [Concurrency and versioning (v1)](06-concurrency-v1.md) | Snapshots, single-writer/many-reader, `Base + Δ`, fold policy, epoch retirement, `NeedsReopen`. |
 | 08 | [Phase P: prototype and decision records](08-phase-p.md) | The experiments that decide open architecture points, and the exit criteria that fund v0. |
+| 09 | [v2 query language](09-v2-language.md) | GQL-flavoured surface syntax + the hyperedge pattern extension (D-31) — a design sketch compiling to the already-built `nodus-algo` query builder (D-27/D-28), not implemented, no compatibility claim. |
 | — | [Decision log](decision-log.md) | Every D-xx, one line each, with status and the document that explains it. |
 
 ## Reading order
