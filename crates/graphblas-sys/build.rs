@@ -288,15 +288,28 @@ fn link_vendored(manifest_dir: &PathBuf, _out_dir: &PathBuf) -> PathBuf {
     // Sanitizers: instrument the vendored C itself, or a Rust-side -Zsanitizer
     // run only sees uninstrumented calls into libgraphblas.
     if let Some(san) = resolve_sanitizer() {
-        let flags = format!("-fsanitize={san} -fno-omit-frame-pointer -g");
+        // `-fno-sanitize-link-runtime`: the dylib must NOT bring its own copy of the
+        // sanitizer runtime. The Rust test executable already links rustc's
+        // `librustc-*_rt.{tsan,asan}.dylib`, and with two runtimes in one process the
+        // second one to initialise aborts with "Interceptors are not working ...
+        // ThreadSanitizer is loaded too late". So the C is *instrumented* here and gets
+        // its `__tsan_*`/`__asan_*` symbols resolved at load time from the executable,
+        // which on macOS needs `-undefined dynamic_lookup` at the dylib link.
+        let cflags = format!("-fsanitize={san} -fno-sanitize-link-runtime -fno-omit-frame-pointer -g");
+        let ldflags = format!("{cflags} -Wl,-undefined,dynamic_lookup");
         println!(
-            "cargo:warning=graphblas-sys: vendored GraphBLAS built with -fsanitize={san}"
+            "cargo:warning=graphblas-sys: vendored GraphBLAS built with -fsanitize={san} \
+             (runtime supplied by the Rust executable)"
         );
-        cfg.define("CMAKE_C_FLAGS", &flags)
-            .define("CMAKE_CXX_FLAGS", &flags)
-            .define("CMAKE_EXE_LINKER_FLAGS", &flags)
-            .define("CMAKE_SHARED_LINKER_FLAGS", &flags)
-            .define("CMAKE_MODULE_LINKER_FLAGS", &flags);
+        // SuiteSparse probes for a Fortran compiler, and CMake's Fortran compiler test
+        // inherits these linker flags -- gfortran rejects `-fno-sanitize-link-runtime`
+        // and the whole configure fails. GraphBLAS itself needs no Fortran.
+        cfg.define("SUITESPARSE_USE_FORTRAN", "OFF");
+        cfg.define("CMAKE_C_FLAGS", &cflags)
+            .define("CMAKE_CXX_FLAGS", &cflags)
+            .define("CMAKE_EXE_LINKER_FLAGS", &ldflags)
+            .define("CMAKE_SHARED_LINKER_FLAGS", &ldflags)
+            .define("CMAKE_MODULE_LINKER_FLAGS", &ldflags);
     }
 
     let dst = cfg.build();

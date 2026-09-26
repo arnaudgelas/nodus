@@ -43,6 +43,22 @@ else
   export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0 abort_on_error=0}"
 fi
 
+# macOS: the vendored dylib is itself sanitizer-instrumented, so it pulls in Apple
+# clang's own runtime at load time and the Rust runtime then reports "Interceptors are
+# not working ... loaded too late (e.g. via dlopen)". Forcing the Rust runtime in first
+# via DYLD_INSERT_LIBRARIES is the documented remedy (the abort message itself says so).
+if [ "$(uname -s)" = Darwin ]; then
+  RT_DIR="$(rustc --print sysroot)/lib/rustlib/$HOST_TARGET/lib"
+  case "$SAN" in
+    thread)  RT="$(echo "$RT_DIR"/librustc-*_rt.tsan.dylib)" ;;
+    address) RT="$(echo "$RT_DIR"/librustc-*_rt.asan.dylib)" ;;
+  esac
+  if [ -f "$RT" ]; then
+    export DYLD_INSERT_LIBRARIES="$RT"
+    echo "DYLD_INSERT_LIBRARIES=$RT" | tee -a "$OUT/summary.txt"
+  fi
+fi
+
 PROBES=(
   counter_24000_independent_matrices_no_lifecycle
   lifecycle_vs_unrelated_readers_unguarded
