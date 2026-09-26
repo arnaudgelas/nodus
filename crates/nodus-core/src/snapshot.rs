@@ -74,6 +74,7 @@ use graphblas::Context;
 use crate::columns::Column;
 use crate::hyper_relation::{HyperRelation, HyperRelationError, PublishedHyperRelation, WorkingHyperRelation};
 use crate::id::{EdgeSlotAllocator, VertexSlotAllocator};
+use crate::level::CompactionPolicy;
 use crate::relation::{
     CommitStats, IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation,
     RelationError, StructuralRelation, WorkingIdentifiedRelation, WorkingStructuralRelation,
@@ -349,20 +350,30 @@ impl WorkingSnapshot {
         self.publish_with_stats(ctx, &mut stats)
     }
 
-    /// [`Self::publish`], accumulating [`CommitStats`].
-    pub fn publish_with_stats(self, _ctx: &Context, stats: &mut CommitStats) -> Result<Snapshot> {
+    /// [`Self::publish`], accumulating [`CommitStats`]. Compacts under
+    /// [`CompactionPolicy::EveryCommit`] (one level per relation afterwards) -- the policy a
+    /// caller without a `Database` (`nodus-store`'s checkpoint load) gets.
+    pub fn publish_with_stats(self, ctx: &Context, stats: &mut CommitStats) -> Result<Snapshot> {
+        self.publish_with_policy(ctx, stats, CompactionPolicy::EveryCommit)
+    }
+
+    /// [`Self::publish_with_stats`] under an explicit [`CompactionPolicy`] -- what
+    /// [`Database::commit`] calls with the database's policy. **Compaction runs here, on the
+    /// committing thread, after each touched relation's new level is built** (inside each
+    /// working form's `publish`); a background compactor is out of scope for Stage 2.
+    pub fn publish_with_policy(self, _ctx: &Context, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<Snapshot> {
         let epoch = self.epoch + 1;
         let mut structural = HashMap::with_capacity(self.structural.len());
         for (name, rel) in self.structural {
-            structural.insert(name, rel.publish(epoch, stats)?);
+            structural.insert(name, rel.publish(epoch, stats, policy)?);
         }
         let mut identified = HashMap::with_capacity(self.identified.len());
         for (name, rel) in self.identified {
-            identified.insert(name, rel.publish(epoch, stats)?);
+            identified.insert(name, rel.publish(epoch, stats, policy)?);
         }
         let mut hyper = HashMap::with_capacity(self.hyper.len());
         for (name, rel) in self.hyper {
-            hyper.insert(name, rel.publish(epoch, stats)?);
+            hyper.insert(name, rel.publish(epoch, stats, policy)?);
         }
         Ok(Snapshot {
             vertex_allocator: self.vertex_allocator,
@@ -509,6 +520,12 @@ impl WorkingSnapshot {
 pub struct Database {
     current: Mutex<Arc<Snapshot>>,
     ctx: Context,
+    /// **When to compact** (D-16'): the one policy value, applied to every level list every
+    /// commit publishes. Default [`CompactionPolicy::EveryCommit`] (Stage 1 behaviour: one
+    /// level per relation, nothing observable changes for existing callers). The design gates
+    /// enabling [`CompactionPolicy::SizeTiered`] by default on P-005; until then it is opt-in
+    /// via [`Database::with_policy`].
+    policy: CompactionPolicy,
 }
 
 impl Default for Database {
@@ -518,12 +535,32 @@ impl Default for Database {
 }
 
 impl Database {
-    /// A fresh database, starting from [`Snapshot::empty`].
+    /// A fresh database, starting from [`Snapshot::empty`], compacting after every commit
+    /// ([`CompactionPolicy::EveryCommit`]).
     pub fn new() -> Self {
+        Self::with_policy(CompactionPolicy::EveryCommit)
+    }
+
+    /// A fresh database with an explicit [`CompactionPolicy`].
+    pub fn with_policy(policy: CompactionPolicy) -> Self {
         Self {
             current: Mutex::new(Arc::new(Snapshot::empty())),
             ctx: Context::new(),
+            policy,
         }
+    }
+
+    /// The compaction policy every commit applies.
+    pub fn policy(&self) -> CompactionPolicy {
+        self.policy
+    }
+
+    /// Change the compaction policy for subsequent commits. Switching to `EveryCommit` makes
+    /// the next commit that touches a relation fully compact it (a relation with several
+    /// levels and no changes is compacted too, since `EveryCommit`'s reuse rule requires a
+    /// single level).
+    pub fn set_policy(&mut self, policy: CompactionPolicy) {
+        self.policy = policy;
     }
 
     /// Returns the current snapshot, shared. O(1): a `Mutex`-protected `Arc::clone`, not a
@@ -539,16 +576,19 @@ impl Database {
 
     /// Commits a batch of mutations, publishing a brand-new snapshot atomically.
     ///
-    /// **Cost model (D-15'/D-16' Stage 1, all three relation kinds):** building the
+    /// **Cost model (D-15'/D-16', all three relation kinds):** building the
     /// [`WorkingSnapshot`] is O(#relations · #levels) `Arc` clones (plus a clone of the two
     /// slot allocators and the columns), with no GraphBLAS call. Publishing costs, per
-    /// *touched* relation, a Rust merge of its write-set with its base level -- O(nnz +
-    /// changes) outside the database-wide guard -- and one O(1) container load inside it;
-    /// an untouched relation is O(1) (its `Arc<Level>` is reused). Commit latency is
-    /// therefore still O(nnz of the touched relations) *by Stage 1 policy* (compact after
-    /// every commit); readers' GraphBLAS calls are blocked only for the O(1) loads. Stage 2
-    /// (size-tiered compaction) makes the per-commit cost O(changes); see
-    /// `docs/V0-SCAFFOLD-STATUS.md` §24/§25.
+    /// *touched* relation, building its new level from the write-set -- O(changes + capacity)
+    /// -- plus whatever compaction [`Database::policy`] fires, all outside the database-wide
+    /// guard, and one O(1) container load per new level inside it; an untouched relation is
+    /// O(1) (its `Arc<Level>`s are reused). Under the default
+    /// [`CompactionPolicy::EveryCommit`] compaction is a full merge every commit, so commit
+    /// latency is O(nnz of the touched relations); under
+    /// [`CompactionPolicy::SizeTiered`] it is O(changes) except when a run of comparable
+    /// levels merges (amortised O(changes)), at the price of reads probing several levels.
+    /// Readers' GraphBLAS calls are blocked only for the O(1) loads either way. See
+    /// `docs/V0-SCAFFOLD-STATUS.md` §24-§26.
     ///
     /// Single-writer is assumed, exactly as D-14 specifies ("single writer, many readers") --
     /// this method does not itself serialize concurrent callers against each other for
@@ -583,7 +623,7 @@ impl Database {
         let mut working = current.to_working();
         drop(current);
         mutate(&mut working)?;
-        let published = working.publish_with_stats(&self.ctx, &mut stats)?;
+        let published = working.publish_with_policy(&self.ctx, &mut stats, self.policy)?;
         let mut guard = self.current.lock().expect("snapshot lock poisoned");
         *guard = Arc::new(published);
         Ok(stats)

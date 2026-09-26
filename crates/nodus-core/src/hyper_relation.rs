@@ -90,11 +90,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use graphblas::container::PublishedMatrix;
 use graphblas::{ops, Context, GraphBlasError, Matrix, Vector};
 
 use crate::id::{EdgeId, EdgeSlotAllocator, Slot, StaleId, VertexId, VertexSlotAllocator};
-use crate::level::{published_column, published_row, CommitStats, Level, WorkingLevels};
+use crate::level::{levels_col, levels_row, CommitStats, CompactionPolicy, Level, WorkingLevels};
 use crate::relation::RelationError;
 
 /// Errors from hyper-relation operations.
@@ -487,9 +486,12 @@ impl HyperRelation {
 /// and the hyperedge id space (D-12, the shared `EdgeSlotAllocator`): `delete_hyperedge`
 /// records one tombstone per role for the hyperedge's column (one entry per present member),
 /// `remove_member` a single tombstone in one role. A role untouched by a commit reuses its
-/// `Arc<Level>` even when sibling roles merged. Stage 1 policy = compact after every commit,
-/// so every role holds exactly one level with no tombstones after every commit
-/// (`compacted()`, debug-asserted).
+/// `Arc<Level>` even when sibling roles merged. Under `EveryCommit` every role holds exactly
+/// one tombstone-free level after every commit; under `SizeTiered` several coexist per role
+/// and every read below is the newest-wins rule over `role_levels(role)`: `is_member` probes
+/// newest -> oldest (first mention decides), `incident` is [`levels_row`] (one-row Rust
+/// merge-join over the arenas), `members` is [`levels_col`] (`mxv` per level under the shared
+/// guard, decided-set masked).
 ///
 /// `Sync` for free (`HashMap<String, Vec<Arc<Level<bool>>>>`, `Vec<String>`, `u64`,
 /// `Arc<RwLock<()>>`); `guard` is the database-wide `Arc<RwLock<()>>` every relation shares --
@@ -525,29 +527,60 @@ impl PublishedHyperRelation {
         self.role_levels.get(role).map(Vec::as_slice)
     }
 
-    /// The single compacted level of `role` Stage 1's read path reads (debug-asserts the
-    /// Stage 1 invariant).
-    fn compacted(&self, role: &str) -> Result<&Level<bool>> {
-        let levels = self
-            .role_levels
+    fn levels(&self, role: &str) -> Result<&[Arc<Level<bool>>]> {
+        self.role_levels
             .get(role)
-            .ok_or_else(|| HyperRelationError::UnknownRole(role.to_string()))?;
-        debug_assert_eq!(levels.len(), 1, "Stage 1: exactly one level per role after every commit");
-        debug_assert!(levels[0].tombstones().is_none(), "Stage 1: the compacted level has no tombstones");
-        Ok(&levels[0])
+            .map(Vec::as_slice)
+            .ok_or_else(|| HyperRelationError::UnknownRole(role.to_string()))
     }
 
-    /// The published incidence matrix for `role` (its compacted level's adds), or `None` if
-    /// `role` isn't declared here. Added for D-24 (checkpoint save, `nodus-store`'s
-    /// `checkpoint` module): the checkpoint writer streams each role's on-disk CSR image
-    /// directly from its `PublishedMatrix::arena()` (per `docs/design/05-persistence.md` §1's
-    /// `inc/<T>/<r>` files). Kept with the same shape under levels because, at Stage 1, "the
-    /// matrix" is exactly one level's adds -- so the on-disk format is unchanged.
-    pub fn role_matrix(&self, role: &str) -> Option<&PublishedMatrix<bool>> {
-        self.compacted(role).ok().map(Level::adds)
+    /// The complete `(vertex_idx, hyperedge_idx)` incidence set of `role`, newest-wins across
+    /// its levels (pure Rust: a full merge into a Rust CSR, or a walk of the one level's
+    /// arena), or `None` if `role` isn't declared here. This is what D-24's checkpoint writer
+    /// (`nodus-store`'s `checkpoint` module) streams into its `inc/<T>/<r>` files -- a
+    /// checkpoint is a full compaction -- replacing the Stage 1 `role_matrix()` accessor,
+    /// which only made sense while a role had exactly one level.
+    pub fn role_entries(&self, role: &str) -> Option<Vec<(u64, u64)>> {
+        self.role_levels
+            .get(role)
+            .map(|levels| crate::level::levels_entries(levels, self.vertex_capacity, self.edge_capacity))
     }
 
-    /// Whether `vertex` plays `role` in `hyperedge`.
+    /// An **owned**, mutable copy of `role`'s incidence matrix as it stands newest-wins
+    /// across its levels, `vertex_capacity x edge_capacity`, or `None` if `role` isn't
+    /// declared here. A **read-side** helper for query operators that need a whole matrix as
+    /// an `mxm` operand (`nodus-algo`'s D-13'' matrix-form co-membership); no commit path
+    /// uses it. For one tombstone-free level this is a `GrB_Matrix_dup` of the published
+    /// matrix; otherwise the levels are merged in Rust and the result built into a fresh
+    /// matrix (`GrB_Matrix_build`). Either way the GraphBLAS work runs under the shared
+    /// `guard` (see the struct doc comment for why `dup` needs it).
+    pub fn role_matrix_owned(&self, ctx: &Context, role: &str) -> Result<Option<Matrix<bool>>> {
+        let Some(levels) = self.role_levels.get(role) else {
+            return Ok(None);
+        };
+        let _read_guard = self.guard.read().expect("relation guard poisoned");
+        if levels.len() == 1
+            && levels[0].tombstones().is_none()
+            && levels[0].nrows() == self.vertex_capacity
+            && levels[0].ncols() == self.edge_capacity
+        {
+            return Ok(Some(levels[0].adds().dup_to_owned(ctx)?));
+        }
+        let entries = crate::level::levels_entries(levels, self.vertex_capacity, self.edge_capacity);
+        let mut m = Matrix::<bool>::new(ctx, self.vertex_capacity, self.edge_capacity)?;
+        if !entries.is_empty() {
+            let rows: Vec<u64> = entries.iter().map(|&(r, _)| r).collect();
+            let cols: Vec<u64> = entries.iter().map(|&(_, c)| c).collect();
+            let vals = vec![true; entries.len()];
+            m.build(&rows, &cols, &vals)?;
+        }
+        m.wait()?;
+        Ok(Some(m))
+    }
+
+    /// Whether `vertex` plays `role` in `hyperedge`: probe `role`'s levels newest -> oldest,
+    /// the first level mentioning the cell decides (tombstone -> `false`, add -> `true`).
+    /// Each probe is a `PublishedMatrix::extract_element` under the shared `guard`.
     pub fn is_member(
         &self,
         verts: &VertexSlotAllocator,
@@ -558,16 +591,27 @@ impl PublishedHyperRelation {
     ) -> Result<bool> {
         let v_idx = resolve_vertex(verts, vertex)?;
         let e_idx = resolve_edge(edges, hyperedge)?;
-        let level = self.compacted(role)?;
-        if v_idx >= level.nrows() || e_idx >= level.ncols() {
-            return Ok(false);
-        }
+        let levels = self.levels(role)?;
         let _read_guard = self.guard.read().expect("relation guard poisoned");
-        Ok(level.adds().extract_element(v_idx, e_idx)?.is_some())
+        for level in levels {
+            if v_idx >= level.nrows() || e_idx >= level.ncols() {
+                continue;
+            }
+            if let Some(tombs) = level.tombstones() {
+                if tombs.extract_element(v_idx, e_idx)?.is_some() {
+                    return Ok(false);
+                }
+            }
+            if level.adds().extract_element(v_idx, e_idx)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// `incident(v, T, r) = vxm(v, H_{T,r})`: the hyperedges (of this type) in which `v` plays
-    /// `role`, via `graphblas::ops::vxm_published` against the published role matrix.
+    /// `incident(v, T, r)`: the hyperedges (of this type) in which `v` plays `role` -- row
+    /// `v` of `H_{T,r}`, newest-wins across the role's levels ([`levels_row`], the one-row
+    /// Rust merge-join over the published arenas, D-33'').
     pub fn incident(
         &self,
         verts: &VertexSlotAllocator,
@@ -576,20 +620,17 @@ impl PublishedHyperRelation {
         role: &str,
     ) -> Result<Vec<EdgeId>> {
         let v_idx = resolve_vertex(verts, vertex)?;
-        let level = self.compacted(role)?;
-        if v_idx >= level.nrows() {
+        let levels = self.levels(role)?;
+        if v_idx >= self.vertex_capacity {
             return Ok(Vec::new());
         }
-        // Held for the entire GraphBLAS-touching sequence, not just `vxm_published` -- see
-        // the struct doc comment (private `Vector::new`/`set_element`/`wait` calls need
-        // covering too).
-        let _read_guard = self.guard.read().expect("relation guard poisoned");
-        let idx = published_row(level.adds(), level.nrows(), level.ncols(), v_idx)?;
+        let idx = levels_row(levels, v_idx);
         Ok(idx.into_iter().map(|i| edges.id(Slot::from_index(i))).collect())
     }
 
-    /// `members(e, T, r) = mxv(H_{T,r}, e)`: the vertices playing `role` in hyperedge `e`, via
-    /// `graphblas::ops::mxv_published` against the published role matrix.
+    /// `members(e, T, r) = mxv(H_{T,r}, e)`: the vertices playing `role` in hyperedge `e` --
+    /// column `e`, newest-wins across the role's levels ([`levels_col`]: one-hot
+    /// `graphblas::ops::mxv_published` per level under the shared guard, decided-set masked).
     pub fn members(
         &self,
         verts: &VertexSlotAllocator,
@@ -598,13 +639,11 @@ impl PublishedHyperRelation {
         role: &str,
     ) -> Result<Vec<VertexId>> {
         let e_idx = resolve_edge(edges, hyperedge)?;
-        let level = self.compacted(role)?;
-        if e_idx >= level.ncols() {
+        let levels = self.levels(role)?;
+        if e_idx >= self.edge_capacity {
             return Ok(Vec::new());
         }
-        // See `incident`'s comment: held for the whole GraphBLAS-touching sequence.
-        let _read_guard = self.guard.read().expect("relation guard poisoned");
-        let idx = published_column(level.adds(), level.nrows(), level.ncols(), e_idx)?;
+        let idx = levels_col(levels, e_idx, &self.guard)?;
         Ok(idx.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
     }
 
@@ -939,15 +978,15 @@ impl WorkingHyperRelation {
         Ok(())
     }
 
-    /// The Stage 1 commit path for one hyper-relation: every role goes through
-    /// [`WorkingLevels::publish`] independently (reuse its base `Arc<Level>` if untouched and
-    /// at the current dimensions; else Rust merge outside the guard, O(1) container load
+    /// The commit path for one hyper-relation: every role goes through
+    /// [`WorkingLevels::publish`] independently under `policy` (reuse its base `Arc<Level>`s
+    /// if untouched; else build + merge by policy outside the guard, O(1) container load
     /// inside it). The relation counts as merged in `stats` if any role merged.
-    pub fn publish(self, epoch: u64, stats: &mut CommitStats) -> Result<PublishedHyperRelation> {
+    pub fn publish(self, epoch: u64, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<PublishedHyperRelation> {
         let mut role_levels = HashMap::with_capacity(self.roles.len());
         let mut any_merged = false;
         for (role, levels) in self.roles {
-            let published = levels.publish(epoch, &self.guard, stats)?;
+            let published = levels.publish(epoch, &self.guard, stats, policy)?;
             any_merged |= published.merged;
             role_levels.insert(role, published.levels);
         }

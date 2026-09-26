@@ -84,8 +84,11 @@ pub fn comembership_matrix_set(
     let verts = snapshot.vertex_allocator();
 
     let ctx = Context::new();
-    let matrix_a = hyper.role_matrix(role_a).expect("role checked above").dup_to_owned(&ctx)?;
-    let matrix_b = hyper.role_matrix(role_b).expect("role checked above").dup_to_owned(&ctx)?;
+    // Owned copies of each role matrix as it stands newest-wins across its levels (D-15'/
+    // D-16' Stage 2: a role may hold several levels; `role_matrix_owned` merges them, or dups
+    // the one level, under the shared guard). Read side only -- the copies are query operands.
+    let matrix_a = hyper.role_matrix_owned(&ctx, role_a)?.expect("role checked above");
+    let matrix_b = hyper.role_matrix_owned(&ctx, role_b)?.expect("role checked above");
 
     // Cardinality guard: Σ_e |e|_a * |e|_b, computed from each role matrix's per-column nnz
     // (the number of members playing that role in each hyperedge) via extract_tuples -- the

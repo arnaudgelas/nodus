@@ -73,12 +73,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
-use graphblas::container::PublishedMatrix;
 use graphblas::{ops, Context, GraphBlasError, GraphBlasType, Matrix, Vector};
 use graphblas_sys as ffi;
 
 use crate::id::{EdgeId, EdgeSlotAllocator, Slot, StaleId, VertexId, VertexSlotAllocator};
-use crate::level::{published_column, published_row, Level, LevelValue, WorkingLevels};
+use crate::level::{levels_col, levels_row, CompactionPolicy, Level, LevelValue, WorkingLevels};
 
 pub use crate::level::CommitStats;
 
@@ -307,13 +306,16 @@ impl StructuralRelation {
 /// stores; **D-15'/D-16' Stage 1 (§24) re-based it on an ordered list of immutable
 /// [`Level`]s**, newest first, instead of a single `PublishedMatrix<bool>` field.
 ///
-/// **Stage 1 policy = compact after every commit**, so after every commit the list holds
-/// *exactly one* level and that level has no tombstones -- semantically today's D-14 single
-/// matrix. It is nonetheless a `Vec<Arc<Level>>`, not a field, so that Stage 2 (size-tiered
-/// compaction + the newest-wins read loop) is a policy change in
-/// [`WorkingStructuralRelation::publish`] and a read-path change here, not a refactor of
-/// every holder. **The read path below reads the single compacted level only** (asserted in
-/// debug builds); the newest-wins multi-level read is Stage 2 and deliberately not built.
+/// Under the default [`CompactionPolicy::EveryCommit`] the list holds *exactly one*
+/// tombstone-free level after every commit -- semantically today's D-14 single matrix. Under
+/// [`CompactionPolicy::SizeTiered`] several levels coexist and **every read below is the
+/// design's newest-wins rule over `levels()`**: point lookups probe newest -> oldest and the
+/// first level mentioning the pair decides (tombstone -> absent, add -> present); row reads
+/// are [`crate::level::levels_row`] (the one-row Rust merge-join, `merge_row`, over the
+/// levels' arenas -- D-33'', no FFI); column reads are [`crate::level::levels_col`] (one-hot
+/// `mxv` per level under the shared guard, masked by the *decided* set so an older add
+/// shadowed by a newer tombstone is excluded). For one tombstone-free level every one of
+/// these short-circuits to the single-level read Stage 1 had.
 ///
 /// `Arc<Level>` is what makes a commit O(changes) for readers: a reader's `Arc<Snapshot>`
 /// keeps exactly the levels it was handed alive; a later commit publishes a *new* level and
@@ -337,8 +339,7 @@ impl StructuralRelation {
 /// (`Level::from_arenas`) -- the merge and the array copies run outside it. That is the
 /// entire point of Stage 1: readers are blocked for the O(1) load, not for the O(nnz) work.
 pub struct PublishedStructuralRelation {
-    /// Newest first. Stage 1 invariant after every commit: `levels.len() == 1` and
-    /// `levels[0].tombstones().is_none()`.
+    /// Newest first. Under `EveryCommit`: exactly one tombstone-free level after every commit.
     levels: Vec<Arc<Level>>,
     capacity: u64,
     guard: std::sync::Arc<std::sync::RwLock<()>>,
@@ -355,35 +356,37 @@ impl PublishedStructuralRelation {
         &self.levels
     }
 
-    /// The single compacted level Stage 1's read path reads. Debug-asserts the Stage 1
-    /// invariant; a Stage 2 read path replaces every call site of this with a newest-wins
-    /// loop over [`Self::levels`].
-    fn compacted(&self) -> &Level {
-        debug_assert_eq!(self.levels.len(), 1, "Stage 1: exactly one level after every commit");
-        debug_assert!(self.levels[0].tombstones().is_none(), "Stage 1: the compacted level has no tombstones");
-        &self.levels[0]
+    /// The relation's complete `(s_idx, t_idx)` entry set, newest-wins across every level
+    /// (pure Rust: a full merge of the levels into a Rust CSR, or a walk of the one level's
+    /// arena). This is what D-24's checkpoint writer (`nodus-store`) streams -- a checkpoint
+    /// is a full compaction -- replacing the Stage 1 `matrix()` accessor, which only made
+    /// sense while there was exactly one level. O(Σ nnz(levels) + #levels · capacity).
+    pub fn entries(&self) -> Vec<(u64, u64)> {
+        crate::level::levels_entries(&self.levels, self.capacity, self.capacity)
     }
 
-    /// The published matrix backing this relation: the compacted level's adds. Added for
-    /// D-24 (checkpoint save, `nodus-store`'s `checkpoint` module), which streams a
-    /// relation's on-disk CSR image directly from `PublishedMatrix::arena()`; kept with the
-    /// same shape under levels because, at Stage 1, "the matrix" is exactly one level's adds
-    /// -- so the on-disk format is unchanged.
-    pub fn matrix(&self) -> &PublishedMatrix<bool> {
-        self.compacted().adds()
-    }
-
-    /// Whether edge `s -> t` exists. Reads through `PublishedMatrix::extract_element`
-    /// (T-015-P's tested `extractElement`) under the shared `guard`.
+    /// Whether edge `s -> t` exists: probe the levels newest -> oldest, the first level
+    /// mentioning the pair decides. Each probe is a `PublishedMatrix::extract_element`
+    /// (T-015-P's tested `extractElement`) on that level's tombstones then adds, under the
+    /// shared `guard` for the whole loop. O(#levels).
     pub fn has_edge(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
-        let level = self.compacted();
-        if s_idx >= level.dim() || t_idx >= level.dim() {
-            return Ok(false);
-        }
         let _read_guard = self.guard.read().expect("relation guard poisoned");
-        Ok(level.adds().extract_element(s_idx, t_idx)?.is_some())
+        for level in &self.levels {
+            if s_idx >= level.nrows() || t_idx >= level.ncols() {
+                continue;
+            }
+            if let Some(tombs) = level.tombstones() {
+                if tombs.extract_element(s_idx, t_idx)?.is_some() {
+                    return Ok(false);
+                }
+            }
+            if level.adds().extract_element(s_idx, t_idx)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Vertices reachable from `v` by one outgoing edge.
@@ -406,19 +409,16 @@ impl PublishedStructuralRelation {
         Ok(self.neighbours_in(verts, v)?.len() as u64)
     }
 
+    /// Newest-wins row (`Out`: [`levels_row`], pure Rust over the arenas) or column (`In`:
+    /// [`levels_col`], `mxv` per level under the shared guard, decided-set masked).
     fn neighbours(&self, verts: &VertexSlotAllocator, v: VertexId, dir: Direction) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
-        let level = self.compacted();
-        let dim = level.dim();
-        if v_idx >= dim {
+        if v_idx >= self.capacity {
             return Ok(Vec::new());
         }
-        // Held for the *entire* GraphBLAS-touching sequence, including the private
-        // `Vector::new`/`set_element`/`wait` calls -- see the struct doc comment.
-        let _read_guard = self.guard.read().expect("relation guard poisoned");
         let idx = match dir {
-            Direction::Out => published_row(level.adds(), dim, dim, v_idx)?,
-            Direction::In => published_column(level.adds(), dim, dim, v_idx)?,
+            Direction::Out => levels_row(&self.levels, v_idx),
+            Direction::In => levels_col(&self.levels, v_idx, &self.guard)?,
         };
         Ok(idx.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
     }
@@ -446,8 +446,7 @@ impl StructuralRelation {
     ///
     /// Added for D-24 (checkpoint load, `nodus-store`'s `checkpoint` module): a checkpoint's
     /// on-disk matrix image already records the exact entries a relation had at save time
-    /// (decoded from the same `PublishedMatrix::arena()` arrays [`PublishedStructuralRelation
-    /// ::matrix`] exposes for save) -- replaying them through `add_edge` would additionally
+    /// (the newest-wins entry set [`PublishedStructuralRelation::entries`] yields for save) -- replaying them through `add_edge` would additionally
     /// require a live, already-restored `VertexSlotAllocator` whose ids resolve to these
     /// exact slots, which is circular during a fresh load. `capacity` is grown to at least
     /// [`INITIAL_CAPACITY`] and up to the next power of two >= `capacity` via the same
@@ -614,12 +613,13 @@ impl WorkingStructuralRelation {
         Ok(())
     }
 
-    /// The Stage 1 commit path for one relation: [`WorkingLevels::publish`] (reuse the base
-    /// `Arc<Level>` if untouched; else Rust merge outside the guard, O(1) container load
-    /// inside it). Updates `stats.relations_merged`/`relations_reused`.
-    pub fn publish(self, epoch: u64, stats: &mut CommitStats) -> Result<PublishedStructuralRelation> {
+    /// The commit path for one relation: [`WorkingLevels::publish`] under `policy` (reuse the
+    /// base `Arc<Level>`s if untouched; else build this commit's level, merge by policy, all
+    /// outside the guard, O(1) container load inside it). Updates
+    /// `stats.relations_merged`/`stats.relations_reused`.
+    pub fn publish(self, epoch: u64, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<PublishedStructuralRelation> {
         let capacity = self.capacity();
-        let published = self.levels.publish(epoch, &self.guard, stats)?;
+        let published = self.levels.publish(epoch, &self.guard, stats, policy)?;
         if published.merged {
             stats.relations_merged += 1;
         } else {
@@ -1063,8 +1063,9 @@ impl IdentifiedRelation {
 ///   `(s, t)` is `EdgeId::to_raw()` of the pair's representative edge (the last of
 ///   `by_st[s][t]`), stored non-iso (one value per entry). A commit that changes a pair's
 ///   representative writes the pair with the new value into its level; the merge lets the
-///   newest value win. Stage 1 policy = compact after every commit, so the list holds exactly
-///   one level with no tombstones after every commit (`compacted()`, debug-asserted), as for
+///   newest value win. Under `EveryCommit` the list holds exactly one tombstone-free level;
+///   under `SizeTiered` several coexist and the matrix reads ([`Self::representative`],
+///   [`Self::matrix_representative`]) probe them newest -> oldest, as for
 ///   [`PublishedStructuralRelation`].
 /// - `tables`: **the side tables are plain Rust maps, not a second matrix** (guardrail 1,
 ///   see `SideTables`). They are `Arc`-shared: an untouched relation's commit reuses the
@@ -1105,22 +1106,10 @@ impl PublishedIdentifiedRelation {
         &self.levels
     }
 
-    /// The single compacted level Stage 1 holds (debug-asserts the Stage 1 invariant).
-    fn compacted(&self) -> &Level<EdgeIdRaw> {
-        debug_assert_eq!(self.levels.len(), 1, "Stage 1: exactly one level after every commit");
-        debug_assert!(self.levels[0].tombstones().is_none(), "Stage 1: the compacted level has no tombstones");
-        &self.levels[0]
-    }
-
-    /// The published representative matrix backing this relation: the compacted level's
-    /// adds (`UINT64`, one `EdgeId::to_raw()` per present pair).
-    pub fn matrix(&self) -> &PublishedMatrix<EdgeIdRaw> {
-        self.compacted().adds()
-    }
-
-    /// The representative edge the **matrix** holds for `s -> t` (pure-Rust arena read of the
-    /// compacted level, no GraphBLAS call), or `None` if the pair is absent. Always equal to
-    /// the last entry of `edges_between(s, t)`; exposed so tests can check the two agree.
+    /// The representative edge the **matrix** holds for `s -> t` (pure-Rust arena read,
+    /// newest-wins across the levels, no GraphBLAS call), or `None` if the pair is absent.
+    /// Always equal to the last entry of `edges_between(s, t)`; exposed so tests can check
+    /// the two agree.
     pub fn representative(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Option<EdgeId>> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
@@ -1128,22 +1117,28 @@ impl PublishedIdentifiedRelation {
     }
 
     /// The same as [`Self::representative`], but read through GraphBLAS
-    /// (`PublishedMatrix::extract_element` on the compacted level's `UINT64` matrix, under the
-    /// shared `guard`) rather than the arena: exercises the container-loaded matrix itself.
-    /// Tests use it to confirm the published matrix agrees with the side tables; no query
-    /// path needs it.
+    /// (`PublishedMatrix::extract_element` on each level's tombstones then `UINT64` adds,
+    /// newest -> oldest, first mention decides; under the shared `guard`) rather than the
+    /// arena: exercises the container-loaded matrices themselves. Tests use it to confirm the
+    /// published levels agree with the side tables; no query path needs it.
     pub fn matrix_representative(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Option<EdgeId>> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
-        let level = self.compacted();
-        if s_idx >= level.dim() || t_idx >= level.dim() {
-            return Ok(None);
-        }
         let _read_guard = self.guard.read().expect("relation guard poisoned");
-        Ok(level
-            .adds()
-            .extract_element(s_idx, t_idx)?
-            .map(|raw| EdgeId::from_raw(raw.0)))
+        for level in &self.levels {
+            if s_idx >= level.nrows() || t_idx >= level.ncols() {
+                continue;
+            }
+            if let Some(tombs) = level.tombstones() {
+                if tombs.extract_element(s_idx, t_idx)?.is_some() {
+                    return Ok(None);
+                }
+            }
+            if let Some(raw) = level.adds().extract_element(s_idx, t_idx)? {
+                return Ok(Some(EdgeId::from_raw(raw.0)));
+            }
+        }
+        Ok(None)
     }
 
     /// All edges `s -> t` (empty if none).
@@ -1454,17 +1449,18 @@ impl WorkingIdentifiedRelation {
         Ok(())
     }
 
-    /// The Stage 1 commit path for one identified relation: the representative matrix goes
-    /// through [`WorkingLevels::publish`] (reuse the base `Arc<Level>` if untouched; else
-    /// Rust merge outside the guard, O(1) container load inside it), and the side tables are
+    /// The commit path for one identified relation: the representative matrix goes through
+    /// [`WorkingLevels::publish`] under `policy` (reuse the base `Arc<Level>`s if untouched;
+    /// else build + merge by policy outside the guard, O(1) container load inside it), and
+    /// the side tables are
     /// either the base `Arc<SideTables>` reused (untouched) or a **new** `SideTables` built in
     /// Rust from the base plus this commit's per-edge ops (removals first, then adds --
     /// newest wins per edge id). Nothing GraphBLAS touches the side tables; nothing is
     /// cleared or modified in place.
-    pub fn publish(self, epoch: u64, stats: &mut CommitStats) -> Result<PublishedIdentifiedRelation> {
+    pub fn publish(self, epoch: u64, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<PublishedIdentifiedRelation> {
         let capacity = self.capacity();
         let touched = !self.adds.is_empty() || !self.removes.is_empty();
-        let published = self.levels.publish(epoch, &self.guard, stats)?;
+        let published = self.levels.publish(epoch, &self.guard, stats, policy)?;
         // A removal that leaves the representative unchanged changes the tables but not the
         // matrix: the level is reused, the tables are rebuilt, the relation counts as merged.
         if published.merged || touched {

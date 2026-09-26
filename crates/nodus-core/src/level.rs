@@ -2,8 +2,12 @@
 //! compacts them. `docs/design/06-concurrency-v1.md` §2 is the governing design; this module
 //! is the *structure* half of it (the level type, the Rust-side CSR a commit builds, the
 //! k-way merge, and the transaction-scoped write-set every relation kind's working form
-//! wraps). Policy -- when to merge -- lives in [`WorkingLevels::publish`] and is, at Stage 1,
-//! "compact after every commit".
+//! wraps). Policy -- when to merge -- is a value, [`CompactionPolicy`], owned by
+//! `Database` and applied in [`WorkingLevels::publish`]. The default is
+//! [`CompactionPolicy::EveryCommit`] (Stage 1: one level after every commit);
+//! [`CompactionPolicy::SizeTiered`] (Stage 2) lets several levels coexist and merges runs of
+//! levels of comparable *size* (entries held), with the newest-wins read path
+//! ([`levels_contain`]/[`levels_row`]/[`levels_col`]) answering reads across them.
 //!
 //! 1. A [`Level`] is complete, first-class data for the commits it covers. It is not a
 //!    "pending changes to a base" structure; there is no privileged base. A level list is a
@@ -11,8 +15,12 @@
 //!    one per-pair map in this module -- `WorkingLevels::writes` -- is a **single
 //!    transaction's uncommitted write-set** (see that type's doc comment), consumed once by
 //!    [`WorkingLevels::publish`] to build a peer level and then dropped.
-//! 2. Nothing in this module (or its callers) triggers on a count of pending changes. The
-//!    only policy knob is *how many levels* a relation carries after a commit (Stage 1: one).
+//! 2. Nothing in this module (or its callers) triggers on a count of pending changes.
+//!    [`CompactionPolicy`] is expressed over the *sizes of the levels a relation holds* (the
+//!    entries each peer level stores, compared with each other) and *how many* such levels
+//!    are of comparable size -- the LSM size-tiering rule. There is no knob whose meaning is
+//!    "how many changes before we fold": a single level, whatever its size, never triggers a
+//!    merge by itself (`min_levels >= 2` is enforced).
 //! 3. [`merge_levels`] is a **Rust merge-join over sorted CSR rows**. It never calls
 //!    GraphBLAS; there is no `eWiseAdd`/`eWiseMult`/`mxm`/accumulate anywhere on this path.
 //!    The output is a *new* CSR ([`LevelCsr`]), which becomes a *new* [`Level`] via
@@ -73,10 +81,11 @@ impl LevelValue for bool {
 /// moment). Square (`nrows == ncols`, the vertex dimension) for binary relations;
 /// `vertices x hyperedges` for a hyper-relation role.
 ///
-/// `tombstones` is an `Option` purely to avoid paying a container load for the overwhelmingly
-/// common "no tombstones" case (at Stage 1 every stored level has none, because compaction
-/// resolves every deletion at merge and there is never an older level left to shadow);
-/// `None` means exactly "an empty tombstone matrix". Semantically this is the design doc's
+/// `tombstones` is an `Option` purely to avoid paying a container load for the common "no
+/// tombstones" case (under [`CompactionPolicy::EveryCommit`] every stored level has none,
+/// because compaction resolves every deletion at merge and there is never an older level left
+/// to shadow; under `SizeTiered` a level carries tombstones exactly while an older level it
+/// shadows is still un-merged); `None` means exactly "an empty tombstone matrix". Semantically this is the design doc's
 /// `Level { adds, tombstones (may be empty), epoch, dim }`.
 pub struct Level<V: LevelValue = bool> {
     adds: PublishedMatrix<V>,
@@ -133,6 +142,18 @@ impl<V: LevelValue> Level<V> {
     /// Number of added entries stored in this level.
     pub fn adds_nnz(&self) -> u64 {
         self.adds.arena().nvals()
+    }
+
+    /// Number of tombstones stored in this level (0 if none).
+    pub fn tomb_nnz(&self) -> u64 {
+        self.tombstones.as_ref().map_or(0, |t| t.arena().nvals())
+    }
+
+    /// The level's **size**: entries it holds, adds + tombstones. This is what
+    /// [`CompactionPolicy::SizeTiered`] compares between levels -- a property of a peer data
+    /// structure, not a count of anything pending.
+    pub fn size(&self) -> u64 {
+        self.adds_nnz() + self.tomb_nnz()
     }
 
     /// Adopt an already-published matrix as a tombstone-free level (tests and tooling; no
@@ -313,6 +334,11 @@ impl<V: LevelValue> LevelCsr<V> {
     /// Number of tombstones.
     pub fn tomb_nnz(&self) -> usize {
         self.tomb_ai.len()
+    }
+
+    /// Entries held (adds + tombstones), the same measure as [`Level::size`].
+    pub fn size(&self) -> u64 {
+        (self.adds_ai.len() + self.tomb_ai.len()) as u64
     }
 
     fn adds_source(&self) -> RowSource<'_, V> {
@@ -667,8 +693,8 @@ pub fn merge_levels<V: LevelValue>(
     }
 }
 
-/// Newest-wins point lookup over a level list (pure Rust, no FFI). At Stage 1 the list has
-/// exactly one level and no tombstones, but the loop is the general rule.
+/// Newest-wins point lookup over a level list (pure Rust, no FFI): probe newest -> oldest,
+/// the first level mentioning `(r, c)` decides (tombstone -> absent, add -> present).
 pub fn levels_contain<V: LevelValue>(levels: &[Arc<Level<V>>], r: u64, c: u64) -> bool {
     levels_value(levels, r, c).is_some()
 }
@@ -703,6 +729,174 @@ pub fn levels_row<V: LevelValue>(levels: &[Arc<Level<V>>], r: u64) -> Vec<u64> {
     cols
 }
 
+/// Newest-wins **column** read over a `bool` level list: the sorted set of rows present in
+/// column `c`. Levels are read newest -> oldest, each by one-hot `mxv` on its adds and (if
+/// any) its tombstones under the shared `guard` (the caller must *not* already hold it);
+/// a row decided by a newer level -- as an add or as a tombstone -- is not revisited by an
+/// older one (the *decided* set), so an older add shadowed by a newer tombstone is excluded.
+/// This is the column-direction counterpart of [`levels_row`]; GraphBLAS has no cheap
+/// column read off a row-major arena, so the per-level read is the `mxv` every published
+/// column read already used.
+pub fn levels_col(levels: &[Arc<Level<bool>>], c: u64, guard: &RwLock<()>) -> Result<Vec<u64>> {
+    let mut rows: BTreeSet<u64> = BTreeSet::new();
+    if levels.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _read_guard = guard.read().expect("relation guard poisoned");
+    if levels.len() == 1 && levels[0].tombstones.is_none() {
+        let level = &levels[0];
+        if c >= level.ncols() {
+            return Ok(Vec::new());
+        }
+        return published_column(level.adds(), level.nrows(), level.ncols(), c);
+    }
+    let mut decided: BTreeSet<u64> = BTreeSet::new();
+    for level in levels {
+        if c >= level.ncols() {
+            continue;
+        }
+        let adds = published_column(level.adds(), level.nrows(), level.ncols(), c)?;
+        let tombs = match level.tombstones() {
+            Some(t) => published_column(t, level.nrows(), level.ncols(), c)?,
+            None => Vec::new(),
+        };
+        for r in tombs {
+            decided.insert(r);
+        }
+        for r in adds {
+            if decided.insert(r) {
+                rows.insert(r);
+            }
+        }
+    }
+    Ok(rows.into_iter().collect())
+}
+
+/// Newest-wins merged view of a whole level list as sorted `(row, col)` pairs (pure Rust):
+/// a full compaction (`older_levels_remain = false`) run into a Rust CSR and read back. For
+/// one tombstone-free level this is a plain walk of its arena. Used where a *complete* image
+/// of the relation is needed -- the checkpoint writer (a checkpoint is a full compaction)
+/// and read-side operators that need one matrix (`nodus-algo`'s matrix-form co-membership).
+pub fn levels_entries<V: LevelValue>(levels: &[Arc<Level<V>>], nrows: u64, ncols: u64) -> Vec<(u64, u64)> {
+    if levels.len() == 1 && levels[0].tombstones.is_none() {
+        return RowSource::Arena(levels[0].adds.arena()).pairs(levels[0].nrows);
+    }
+    let inputs: Vec<LevelInput<'_, V>> = levels.iter().map(|l| LevelInput::from_level(l)).collect();
+    merge_levels(&inputs, nrows, ncols, 0, false).adds_pairs()
+}
+
+/// **When to compact (D-16')** -- the one policy value in the engine, owned by
+/// [`crate::snapshot::Database`] and applied to every level list a commit publishes
+/// ([`WorkingLevels::publish`]). Compaction itself is always the same operation,
+/// [`merge_levels`]: a Rust merge-join producing a *new* peer level that replaces its inputs
+/// (which drop when unreferenced). The policy only decides **which run of adjacent levels**,
+/// if any, to merge after a commit has built its new level.
+///
+/// **Guardrail 2 ():** the policy is expressed over *the sizes of the
+/// levels a relation holds* -- [`Level::size`], the entries a peer level stores -- compared
+/// with each other, and over *how many* levels are of comparable size. It is the LSM
+/// size-tiering rule (O'Neil et al. 1996; Bigtable; RocksDB "universal" compaction). There is
+/// no parameter whose meaning is "how many changes before we fold": a level never triggers a
+/// merge on its own size (`min_levels >= 2` is enforced), and no field here is compared
+/// against a change count. The design doc also names a reader-drain trigger (`Arc` refcount);
+/// it is not implemented here and would be a third variant, not a change to these two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionPolicy {
+    /// Merge every level into one after every commit -- Stage 1 behaviour, the default. A
+    /// relation always holds exactly one tombstone-free level; commit cost is O(nnz) of the
+    /// touched relations (the merge), readers are blocked only for the O(1) container load.
+    EveryCommit,
+    /// LSM size-tiering: after a commit has added its level, any **run of `>= min_levels`
+    /// adjacent levels whose sizes lie within a `fanout`x band of each other** (largest `<=
+    /// fanout x smallest`, the smallest clamped to 1) is merged into one level; the check
+    /// repeats on the result until no run qualifies (a merged run may itself now band with
+    /// its older neighbour -- the cascade that keeps the level count logarithmic in the
+    /// relation size). A run that does not reach the oldest level is a *partial* compaction:
+    /// its tombstones are kept (`older_levels_remain = true`), because the levels below it
+    /// may still hold the entries they shadow. Commit cost is O(changes) most of the time and
+    /// O(size of the merged run) when a merge fires -- amortised O(changes) per commit.
+    ///
+    /// `fanout >= 1` and `min_levels >= 2` (see [`Self::size_tiered`]). Small `fanout` and
+    /// large `min_levels` mean more levels coexist (narrow bands, long runs required);
+    /// `SizeTiered { fanout: 1, min_levels: 2 }` merges only exactly-equal-sized neighbours.
+    SizeTiered {
+        /// The size band: levels whose sizes differ by at most this factor are "comparable".
+        fanout: u64,
+        /// How many comparable adjacent levels must coexist before they are merged. At least 2.
+        min_levels: usize,
+    },
+}
+
+impl Default for CompactionPolicy {
+    fn default() -> Self {
+        CompactionPolicy::EveryCommit
+    }
+}
+
+impl CompactionPolicy {
+    /// A validated [`CompactionPolicy::SizeTiered`]. Panics if `fanout < 1` or
+    /// `min_levels < 2` -- a `min_levels` of 1 would let a level's own size decide a merge,
+    /// which is exactly the shape guardrail 2 forbids.
+    pub fn size_tiered(fanout: u64, min_levels: usize) -> Self {
+        assert!(fanout >= 1, "SizeTiered: fanout must be >= 1");
+        assert!(min_levels >= 2, "SizeTiered: min_levels must be >= 2 (a level never triggers a merge by itself)");
+        CompactionPolicy::SizeTiered { fanout, min_levels }
+    }
+
+    /// Given the sizes of a relation's levels, **newest first**, the index range of the run
+    /// to merge next, or `None` if the list is stable under this policy. Pure function of the
+    /// sizes; the caller loops until `None` (see [`WorkingLevels::publish`]).
+    pub fn next_merge(&self, sizes: &[u64]) -> Option<std::ops::Range<usize>> {
+        match *self {
+            CompactionPolicy::EveryCommit => (sizes.len() >= 2).then(|| 0..sizes.len()),
+            CompactionPolicy::SizeTiered { fanout, min_levels } => {
+                let min_levels = min_levels.max(2);
+                for i in 0..sizes.len() {
+                    let (mut lo, mut hi) = (sizes[i], sizes[i]);
+                    let mut j = i + 1;
+                    while j < sizes.len() {
+                        let (nlo, nhi) = (lo.min(sizes[j]), hi.max(sizes[j]));
+                        if nhi > fanout.saturating_mul(nlo.max(1)) {
+                            break;
+                        }
+                        lo = nlo;
+                        hi = nhi;
+                        j += 1;
+                    }
+                    if j - i >= min_levels {
+                        return Some(i..j);
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// A level on its way through [`WorkingLevels::publish`]: either still a Rust CSR (this
+/// commit's incoming level, or a merge output not yet container-loaded) or an already
+/// published, `Arc`-shared base level.
+enum Pending<V: LevelValue> {
+    Csr(LevelCsr<V>),
+    Published(Arc<Level<V>>),
+}
+
+impl<V: LevelValue> Pending<V> {
+    fn size(&self) -> u64 {
+        match self {
+            Pending::Csr(c) => c.size(),
+            Pending::Published(l) => l.size(),
+        }
+    }
+
+    fn input(&self) -> LevelInput<'_, V> {
+        match self {
+            Pending::Csr(c) => LevelInput::from_csr(c),
+            Pending::Published(l) => LevelInput::from_level(l),
+        }
+    }
+}
+
 /// Where a commit's time went, per `Database::commit` (informational; the timing tests
 /// report these). `guarded` is time spent holding the database-wide exclusive guard --
 /// i.e. time during which every reader's GraphBLAS-backed accessor is blocked -- and at
@@ -723,7 +917,12 @@ pub struct CommitStats {
     /// Total entries in the merged level(s) produced this commit.
     pub merged_nnz: u64,
     /// Total net adds + deletes this commit recorded across every level list.
+    /// Informational only -- **read by no policy** (guardrail 2).
     pub changes: u64,
+    /// Merges ([`merge_levels`] runs) performed this commit, across every level list.
+    pub compactions: u32,
+    /// New levels container-loaded this commit (normally one per touched level list).
+    pub levels_loaded: u32,
 }
 
 /// **A transaction's write-set over one level list, and the Stage 1 commit path for it.**
@@ -766,7 +965,7 @@ pub struct WorkingLevels<V: LevelValue = bool> {
 /// What [`WorkingLevels::publish`] produced: the new level list and whether it was merged
 /// (a new level) or reused (the base `Arc`s, untouched).
 pub struct PublishedLevels<V: LevelValue = bool> {
-    /// The level list, newest first (exactly one level at Stage 1).
+    /// The level list, newest first (exactly one level under `EveryCommit`).
     pub levels: Vec<Arc<Level<V>>>,
     /// `true` if a merge ran and a new level was loaded; `false` if the base was reused.
     pub merged: bool,
@@ -897,46 +1096,66 @@ impl<V: LevelValue> WorkingLevels<V> {
         }
     }
 
-    /// **The Stage 1 commit path for one level list** -- policy: compact after every commit.
+    /// **The commit path for one level list**, under `policy`.
     ///
-    /// 1. If nothing changed and the base is already a single level at the current
-    ///    dimensions, return it **as is**: O(1), the base `Arc<Level>` is shared with the new
-    ///    snapshot (the design's "old levels are `Arc`-shared; O(#levels) pointer copies").
-    ///    A commit that touches one relation costs the others nothing.
+    /// 1. If nothing changed, return the base **as is**: O(1), every base `Arc<Level>` is
+    ///    shared with the new snapshot (the design's "old levels are `Arc`-shared; O(#levels)
+    ///    pointer copies"). A commit that touches one relation costs the others nothing.
+    ///    (Under `EveryCommit` this additionally requires the base to be one level at the
+    ///    current dimensions, so an untouched relation whose capacity grew is re-emitted at
+    ///    the new dimensions -- Stage 1 behaviour, unchanged.)
     /// 2. Otherwise build this commit's level as a Rust CSR from the write-set
-    ///    ([`LevelCsr::from_sorted_writes`], O(changes + nrows)), then **merge** it with the
-    ///    base level(s) via [`merge_levels`] -- a k-way Rust merge-join over the base's owned
-    ///    `Ap/Ai/Ax` arrays (`PublishedMatrix::arena()`, D-33'', read directly, no FFI) and
-    ///    the new CSR, newest first, tombstones deleting matching entries and newer values
-    ///    overriding older ones -- into a *new* CSR at the current dimensions
-    ///    (O(nnz + changes + nrows)); copy it into GraphBLAS-allocated arenas
-    ///    ([`Level::arenas_from_csr`], O(nnz), a `memcpy`). **All of this runs outside the
+    ///    ([`LevelCsr::from_sorted_writes`], O(changes + nrows)) and put it at the head of the
+    ///    list `[incoming] ++ base`.
+    /// 3. **Compaction, by policy:** while [`CompactionPolicy::next_merge`] names a run of
+    ///    adjacent levels (by their *sizes*), replace that run by [`merge_levels`] of it -- a
+    ///    k-way Rust merge-join over the inputs' owned `Ap/Ai/Ax` arrays (`PublishedMatrix::
+    ///    arena()`, D-33'', read directly, no FFI) and/or Rust CSRs, newest first, tombstones
+    ///    deleting matching entries and newer values overriding older ones -- into a *new*
+    ///    CSR at the current dimensions. `older_levels_remain` is `true` iff the run does not
+    ///    reach the oldest level (then the run's winning tombstones are carried, because
+    ///    they still shadow the un-merged levels below); `false` for a full compaction (no
+    ///    tombstones out). Under `EveryCommit` the run is always the whole list, so this is
+    ///    exactly Stage 1's "merge with every base level".
+    /// 4. Copy every still-Rust CSR in the list (normally exactly one: the incoming level or
+    ///    the merge that absorbed it) into GraphBLAS-allocated arenas
+    ///    ([`Level::arenas_from_csr`], O(nnz), a `memcpy`). **All of 2-4 runs outside the
     ///    guard.**
-    /// 3. Take the database-wide **exclusive** `guard` for **only** [`Level::from_arenas`] --
-    ///    the O(1) container load (`PublishedMatrix::from_arena`), the sole GraphBLAS work on
-    ///    this path. `stats.guarded` accumulates exactly the time spent holding it.
-    /// 4. Return a list of `[merged]`. The base levels are not freed or cleared here: they
-    ///    are dropped when the last `Arc` referencing them (a reader's old `Arc<Snapshot>`,
-    ///    or the previous current snapshot) goes away.
+    /// 5. Take the database-wide **exclusive** `guard` for **only** [`Level::from_arenas`] --
+    ///    the O(1) container load(s) (`PublishedMatrix::from_arena`), the sole GraphBLAS work
+    ///    on this path. `stats.guarded` accumulates exactly the time spent holding it.
+    /// 6. Return the list, newest first. Base levels that were merged are not freed or
+    ///    cleared here: they drop when the last `Arc` referencing them (a reader's old
+    ///    `Arc<Snapshot>`, or the previous current snapshot) goes away; base levels not
+    ///    merged are returned as the same `Arc`s.
     ///
     /// Not in this method, by design: `eWiseAdd`/`eWiseMult`/`mxm`/any accumulate on an
-    /// existing matrix; any resize; any clear; any count-of-changes threshold. Stage 2 would
-    /// replace step 2's "merge with every base level" with "push `[new] ++ base` and merge
-    /// only when the tiering policy says so" -- same [`merge_levels`], `older_levels_remain =
-    /// true` for a partial merge -- and keep steps 3-4.
-    pub fn publish(self, epoch: u64, guard: &RwLock<()>, stats: &mut CommitStats) -> Result<PublishedLevels<V>> {
-        if self.writes.is_empty()
-            && self.base.len() == 1
-            && self.base[0].nrows == self.nrows
-            && self.base[0].ncols == self.ncols
-        {
-            return Ok(PublishedLevels {
-                levels: self.base,
-                merged: false,
-            });
+    /// existing matrix; any resize; any clear; any count-of-changes threshold (the only
+    /// numbers the policy sees are the level sizes -- see [`CompactionPolicy`]). Compaction
+    /// runs here, on the committing thread; a background compactor is out of scope.
+    pub fn publish(
+        self,
+        epoch: u64,
+        guard: &RwLock<()>,
+        stats: &mut CommitStats,
+        policy: CompactionPolicy,
+    ) -> Result<PublishedLevels<V>> {
+        if self.writes.is_empty() && !self.base.is_empty() {
+            let reusable = match policy {
+                CompactionPolicy::EveryCommit => {
+                    self.base.len() == 1 && self.base[0].nrows == self.nrows && self.base[0].ncols == self.ncols
+                }
+                CompactionPolicy::SizeTiered { .. } => true,
+            };
+            if reusable {
+                return Ok(PublishedLevels {
+                    levels: self.base,
+                    merged: false,
+                });
+            }
         }
 
-        // --- outside the guard: O(changes) CSR build, O(nnz) merge, O(nnz) memcpy ---
+        // --- outside the guard: O(changes) CSR build, merges by policy, O(nnz) memcpy ---
         let t0 = std::time::Instant::now();
         let incoming = LevelCsr::from_sorted_writes(
             self.nrows,
@@ -944,63 +1163,71 @@ impl<V: LevelValue> WorkingLevels<V> {
             epoch,
             self.writes.iter().map(|(&k, &w)| (k, w)),
         );
-        let mut inputs: Vec<LevelInput<'_, V>> = Vec::with_capacity(self.base.len() + 1);
-        inputs.push(LevelInput::from_csr(&incoming));
-        inputs.extend(self.base.iter().map(|l| LevelInput::from_level(l)));
-        let merged = merge_levels(&inputs, self.nrows, self.ncols, epoch, false);
-        debug_assert_eq!(merged.tomb_nnz(), 0, "full compaction leaves no tombstones");
-        stats.merged_nnz += merged.adds_nnz() as u64;
-        stats.changes += incoming.adds_nnz() as u64 + incoming.tomb_nnz() as u64;
-        let arenas = Level::arenas_from_csr(&merged)?;
-        drop(inputs);
+        stats.changes += incoming.size();
+        let mut list: Vec<Pending<V>> = Vec::with_capacity(self.base.len() + 1);
+        list.push(Pending::Csr(incoming));
+        list.extend(self.base.into_iter().map(Pending::Published));
+
+        loop {
+            let sizes: Vec<u64> = list.iter().map(Pending::size).collect();
+            let Some(run) = policy.next_merge(&sizes) else {
+                break;
+            };
+            let older_levels_remain = run.end < list.len();
+            let merged = {
+                let inputs: Vec<LevelInput<'_, V>> = list[run.clone()].iter().map(Pending::input).collect();
+                merge_levels(&inputs, self.nrows, self.ncols, epoch, older_levels_remain)
+            };
+            debug_assert!(older_levels_remain || merged.tomb_nnz() == 0, "full compaction leaves no tombstones");
+            stats.compactions += 1;
+            stats.merged_nnz += merged.adds_nnz() as u64;
+            // The run's inputs are dropped here (Rust CSRs freed; published levels only lose
+            // this list's `Arc` -- they live on for any reader still holding them).
+            list.splice(run, std::iter::once(Pending::Csr(merged)));
+        }
+
+        enum Staged<V: LevelValue> {
+            Arenas(LevelArenas<V>),
+            Published(Arc<Level<V>>),
+        }
+        let mut staged: Vec<Staged<V>> = Vec::with_capacity(list.len());
+        for pending in list {
+            staged.push(match pending {
+                Pending::Csr(csr) => Staged::Arenas(Level::arenas_from_csr(&csr)?),
+                Pending::Published(level) => Staged::Published(level),
+            });
+        }
         stats.unguarded += t0.elapsed();
 
-        // --- inside the guard: the O(1) container load, nothing else ---
-        let level = {
+        // --- inside the guard: the O(1) container load(s), nothing else ---
+        let levels = {
             let t1 = std::time::Instant::now();
             let _write_guard = guard.write().expect("relation guard poisoned");
-            let level = Level::from_arenas(arenas)?;
+            let mut levels = Vec::with_capacity(staged.len());
+            for st in staged {
+                levels.push(match st {
+                    Staged::Arenas(arenas) => {
+                        stats.levels_loaded += 1;
+                        Arc::new(Level::from_arenas(arenas)?)
+                    }
+                    Staged::Published(level) => level,
+                });
+            }
             stats.guarded += t1.elapsed();
-            level
+            levels
         };
 
-        Ok(PublishedLevels {
-            levels: vec![Arc::new(level)],
-            merged: true,
-        })
+        Ok(PublishedLevels { levels, merged: true })
     }
 }
 
 impl WorkingLevels<bool> {
-    /// Column `c` as it stands now: base column via `mxv` on each base level's matrices
-    /// (newest wins; under the shared `guard`), with this commit's write-set applied.
-    /// Sorted. `bool` only: the one-hot `mxv` reads a BOOL matrix over `LOR_LAND_BOOL`.
+    /// Column `c` as it stands now: base column via [`levels_col`] (`mxv` on each base
+    /// level's matrices, newest wins, under the shared `guard`), with this commit's write-set
+    /// applied. Sorted. `bool` only: the one-hot `mxv` reads a BOOL matrix over
+    /// `LOR_LAND_BOOL`.
     pub fn col(&self, c: u64, guard: &RwLock<()>) -> Result<Vec<u64>> {
-        let mut rows: BTreeSet<u64> = BTreeSet::new();
-        if !self.base.is_empty() {
-            let _read_guard = guard.read().expect("relation guard poisoned");
-            // Newest wins across levels: a row decided by a newer level (as add or tombstone)
-            // is not revisited by an older one.
-            let mut decided: BTreeSet<u64> = BTreeSet::new();
-            for level in &self.base {
-                if c >= level.ncols() {
-                    continue;
-                }
-                let adds = published_column(level.adds(), level.nrows(), level.ncols(), c)?;
-                let tombs = match level.tombstones() {
-                    Some(t) => published_column(t, level.nrows(), level.ncols(), c)?,
-                    None => Vec::new(),
-                };
-                for r in tombs {
-                    decided.insert(r);
-                }
-                for r in adds {
-                    if decided.insert(r) {
-                        rows.insert(r);
-                    }
-                }
-            }
-        }
+        let mut rows: BTreeSet<u64> = levels_col(&self.base, c, guard)?.into_iter().collect();
         self.apply_col_writes(c, &mut rows);
         Ok(rows.into_iter().collect())
     }

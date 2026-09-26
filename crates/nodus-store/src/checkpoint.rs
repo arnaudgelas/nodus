@@ -39,12 +39,13 @@
 //!   (`rel/<R>.{ap,ah,ai,ax}`). Each `.grbmat`/`.idmat`/`.col` file is a single
 //!   self-describing, versioned container for that relation/column's arrays -- functionally
 //!   the same information, packaged more simply. `Ah` (the hypersparse present-vector list)
-//!   is not persisted at all: [`decode_bool_pairs`] resolves it into row ids at *save* time
-//!   (reading it directly off `PublishedMatrix::arena()`, per D-24's "streamed from the
-//!   read-only container arrays" requirement), and [`build_csr`] re-derives a fresh, dense
-//!   `Ap`/`Ai` pair from those ids at save time too -- the on-disk format is always dense
-//!   CSR (`Ap` has exactly `nrows + 1` entries), never hypersparse, regardless of what
-//!   format the live `PublishedMatrix` happened to be in. This avoids needing to persist or
+//!   is not persisted at all: the relation's entry set is taken at *save* time as sorted
+//!   `(row, col)` pairs (`PublishedStructuralRelation::entries` / `PublishedHyperRelation::
+//!   role_entries`, read directly off the levels' `PublishedMatrix::arena()` arrays in Rust,
+//!   per D-24's "streamed from the read-only container arrays" requirement), and
+//!   [`build_csr`] re-derives a fresh, dense `Ap`/`Ai` pair from those pairs -- the on-disk
+//!   format is always dense CSR (`Ap` has exactly `nrows + 1` entries), never hypersparse,
+//!   regardless of what format the live `PublishedMatrix` happened to be in. This avoids needing to persist or
 //!   reconstruct GraphBLAS's own hypersparse/iso/jumbled bookkeeping (`CsrArena`'s private
 //!   `iso`/`jumbled` fields), which would otherwise require new public API in
 //!   `graphblas::container` beyond the small, justified accessors this task actually added
@@ -52,6 +53,17 @@
 //!   (hypersparse) relation stores a dense `Ap` sized to its full row capacity rather than a
 //!   compact present-vector list -- acceptable for v0's stated scope (a first, honest save/
 //!   load implementation), not optimized for that case.
+//! - **A checkpoint is a full compaction (D-15'/D-16' Stage 2).** Under
+//!   `CompactionPolicy::SizeTiered` a live relation may hold several immutable levels
+//!   (adds + tombstones each); the checkpoint stores the *merged*, newest-wins view -- the
+//!   same `merge_levels(.., older_levels_remain = false)` Rust merge-join a full compaction
+//!   runs, into the one dense CSR per relation/role this format always had. So
+//!   [`FORMAT_VERSION`] is unchanged, a checkpoint never contains a tombstone, and a loaded
+//!   snapshot starts with exactly one level per relation whatever policy produced it (its
+//!   levels' epochs restart at 1 -- nothing depends on them yet). The alternative --
+//!   serialising levels individually with a version bump -- would preserve the level
+//!   structure across restarts at the cost of a new format; not needed while nothing reads
+//!   level boundaries back.
 //! - **No `labels/` directory.** The design doc's layout includes `labels/<name>` (BOOL
 //!   vector index arrays for vertex labels), but `nodus-core` has no label concept at all
 //!   yet (confirmed by reading `id.rs`/`relation.rs`/`hyper_relation.rs`/`columns.rs`/
@@ -116,7 +128,6 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use graphblas::container::CsrArena;
 use graphblas::Context;
 
 use nodus_core::columns::{Column, Value};
@@ -336,32 +347,6 @@ mod wire {
 }
 use wire::*;
 
-/// Decodes every `(row, col)` pair out of a BOOL `PublishedMatrix`'s [`CsrArena`], reading
-/// `Ap`/`Ah`/`Ai` directly (D-24's "streamed from the read-only container arrays" -- see the
-/// module doc comment's directory-layout section for why `Ah` itself is not persisted).
-/// `Ax` is deliberately never read: every entry in a structural/hyper-relation's BOOL matrix
-/// is `true` by construction (`StructuralRelation::add_edge`/`HyperRelation::add_member`
-/// never write anything else), so existence in `Ai` already carries all the information a
-/// checkpoint needs.
-fn decode_bool_pairs(arena: &CsrArena<bool>) -> Vec<(u64, u64)> {
-    let ap = arena.ap();
-    let ai = arena.ai();
-    let nvec = ap.len() - 1;
-    let mut out = Vec::new();
-    for slot in 0..nvec {
-        let row_id = match arena.ah() {
-            Some(ah) => ah.get_u64(slot),
-            None => slot as u64,
-        };
-        let start = ap.get_u64(slot) as usize;
-        let end = ap.get_u64(slot + 1) as usize;
-        for k in start..end {
-            out.push((row_id, ai.get_u64(k)));
-        }
-    }
-    out
-}
-
 /// Builds a dense CSR `(Ap, Ai)` pair (`Ap.len() == nrows + 1`) from an unordered `(row,
 /// col)` pair list -- the canonical on-disk representation [`write_bool_matrix`] writes.
 fn build_csr(nrows: u64, mut pairs: Vec<(u64, u64)>) -> (Vec<u64>, Vec<u64>) {
@@ -390,8 +375,9 @@ fn decode_csr(ap: &[u64], ai: &[u64]) -> Vec<(u64, u64)> {
     out
 }
 
-fn write_bool_matrix(path: &Path, nrows: u64, arena: &CsrArena<bool>) -> Result<()> {
-    let pairs = decode_bool_pairs(arena);
+/// Writes a BOOL matrix image from its complete, newest-wins `(row, col)` entry set (what
+/// `PublishedStructuralRelation::entries` / `PublishedHyperRelation::role_entries` yield).
+fn write_bool_matrix(path: &Path, nrows: u64, pairs: Vec<(u64, u64)>) -> Result<()> {
     let (ap, ai) = build_csr(nrows, pairs);
     let mut w = BufWriter::new(File::create(path)?);
     write_header(&mut w, MAGIC_BOOL_MATRIX, FORMAT_VERSION)?;
@@ -835,11 +821,7 @@ impl CheckpointStore {
 
         for (name, rel) in snapshot.structural_iter() {
             let capacity = rel.capacity();
-            write_bool_matrix(
-                &dir.join("rel").join(format!("{name}.grbmat")),
-                capacity,
-                rel.matrix().arena(),
-            )?;
+            write_bool_matrix(&dir.join("rel").join(format!("{name}.grbmat")), capacity, rel.entries())?;
             catalog.structural.push(StructuralEntry {
                 name: name.to_string(),
                 capacity,
@@ -857,13 +839,13 @@ impl CheckpointStore {
         for (name, rel) in snapshot.hyper_iter() {
             let roles: Vec<String> = rel.roles().map(String::from).collect();
             for role in &roles {
-                let matrix = rel
-                    .role_matrix(role)
-                    .expect("role_matrix must exist for every name rel.roles() yields");
+                let entries = rel
+                    .role_entries(role)
+                    .expect("role_entries must exist for every name rel.roles() yields");
                 write_bool_matrix(
                     &dir.join("inc").join(format!("{name}__{role}.grbmat")),
                     rel.vertex_capacity(),
-                    matrix.arena(),
+                    entries,
                 )?;
             }
             catalog.hyper.push(HyperEntry {

@@ -23,7 +23,7 @@ pub use id::{
     EdgeId, EdgeKind, EdgeSlotAllocator, Id, IdError, Slot, SlotAllocator, StaleId, VertexId,
     VertexKind, VertexSlotAllocator, MAX_GEN, MAX_SLOT,
 };
-pub use level::{Level, LevelCsr, LevelValue, WorkingLevels};
+pub use level::{CompactionPolicy, Level, LevelCsr, LevelValue, WorkingLevels};
 pub use relation::{
     CommitStats, EdgeIdRaw, IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation,
     RelationError, StructuralRelation, WorkingIdentifiedRelation, WorkingStructuralRelation,
