@@ -17,36 +17,114 @@ before v0 ships and Phase P's workload answer (Q-02) is known.
   relation serialised, per relation, not per database. Long analytics are unaffected
   because they run on a live-induced copy and release the snapshot after the extract.
 
-## 2. `Base + Δ` per relation (D-15, D-16) — v1 design
+## 2. Immutable levels per relation (D-15', D-16') — v1 design, ****
+
+The v5 design tracked that shape closely. The replacement below is the log-structured-merge (LSM)
+pattern — O'Neil et al. 1996, Bigtable 2006, LevelDB/RocksDB — applied to published matrices.
+
+### The structure
 
 ```
-Relation state in a snapshot:   Base (published, read-only)  +  Δ⁺  +  Δ⁻   (writer side)
+Relation state in a snapshot:   [ L_0 (newest) , L_1 , … , L_k (oldest) ]
+
+Level = { adds: PublishedMatrix<bool>, tombstones: PublishedMatrix<bool>, epoch, dim }
 ```
 
-- `Δ⁺` composes for idempotent ⊕ (structural/positional semirings): a reader computes
-  over `Base` and `Δ⁺` and ORs the results.
-- `Δ⁻` needs a **column-restricted recheck** or an eager fold — deletions do not
-  compose. This is the part that touches every set operator's inner loop through
-  `TopologyRead` (D-34); ≈ 3–4 weeks budgeted honestly.
-- Non-idempotent semirings run only on a folded `Base`.
-- **Fold policy — measure first (S-04).** `GrB_wait`'s merge cost (O(nnz) vs O(touched
-  vectors)) is undocumented; S-04-lite in Phase P measures `wait` cost vs pending count
-  `k` and `nnz` for sparse and hypersparse to decide whether the fold policy is viable
-  at all.
-- **Fold in place when unreferenced, else into a copy.** With D-33'' this is unload →
-  owned reload → mutate → republish, all O(1) moves plus the mutation's own `wait`. The
-  published `Base` is never mutated while any snapshot references it.
-- **Blocked relations** (column blocks; `vxm` concatenates, `mxv` reduces) only if folds
-  prove O(nnz) and become the bottleneck.
+Every level is a first-class, immutable, read-only `PublishedMatrix` (D-33''/T-019''). A
+level is *the data* for the commits it covers — it is not a pending accumulator waiting to be
+applied to a privileged base, because there is no privileged base: levels are peers.
+
+### Write path
+
+1. Append the transaction to the log (D-23) — the durability boundary.
+2. Build **one new small level** from just this commit's adds and deletes: a CSR assembled
+   in Rust from the batch (O(changes)), loaded read-only via the container path (O(1),
+   under the T-034 database-wide guard).
+3. Publish a new `Snapshot` whose level list is `[new] ++ old` — old levels are `Arc`-shared,
+   so this is O(#levels) pointer copies, never O(state).
+4. Pointer swap. Readers holding the previous `Arc<Snapshot>` keep exactly their levels.
+
+Commit cost: O(changes + #levels). **No published matrix is ever modified.**
+
+### Read path — newest wins
+
+For a pair `(i, j)`, the newest level mentioning it decides: a tombstone in `L_0` shadows
+an add in `L_3`.
+
+- `has_edge`: probe levels newest→oldest; first hit decides. O(#levels).
+- `neighbours(v)`: iterate newest→oldest maintaining a *decided* set; adds not shadowed by a
+  newer tombstone survive. This is T-024's existing per-vertex path, looped over levels.
+- Batched frontier `vxm`: process levels newest→oldest, using the accumulated decided
+  pattern as a complement mask on older levels — masked `vxm` is GraphBLAS's home turf.
+- `mxm`-heavy analytics run on the latest fully-compacted level or a live-induced view
+  (T-072); they never see the level machinery.
+
+Read amplification is bounded by the level count, which compaction keeps at ≈ 4–6.
+
+### Compaction
+
+Fires on a **size-tiering policy** (e.g. ≥ 4 levels within a 2× size band of each other),
+or when a level's readers have drained (the `Arc` refcount — this *is* the "fold when
+unreferenced" idea of D-16, obtained for free). The compactor:
+
+1. Reads the input levels' Rust-owned `Ap/Ai/Ax` arrays directly (D-33'' — no FFI).
+2. Runs a **k-way merge-join over sorted CSR rows in Rust**, newest→oldest: an add survives
+   unless a newer tombstone covers it; a tombstone is kept only while an older,
+   not-yet-compacted level might still hold the edge it shadows (the standard LSM rule),
+   otherwise dropped. Deletions are therefore resolved *here*, at merge — this is where the
+   v5 design's Δ⁻ "column recheck" went.
+3. Produces a **new** `PublishedMatrix` level (container load, O(1) under the guard).
+4. Publishes a snapshot with the merged level replacing its inputs. Inputs stay alive
+   exactly as long as some reader's `Arc<Snapshot>` references them, then are freed.
+
+Compaction is O(size of inputs), amortized O(changes) per commit under tiering. **No
+GraphBLAS arithmetic runs on the write path** — the only GraphBLAS calls are O(1) container
+loads.
+
+### Hard guardrails (requirements, not preferences)
+
+An implementation that needs to break one must stop and raise it, not work around it.
+
+1. **No structure whose sole content is "pending changes to a base."** Levels are peers and
+   complete data; nothing is a delta *to* something.
+2. **No trigger expressed as a configurable count of pending changes.** Compaction policy is
+   over level sizes/count (tiering) or reader drain (refcount) — never a "changes" knob.
+3. **No matrix-matrix addition or subtraction applied to an existing matrix on the write
+   path.** Compaction is a Rust merge-join producing a new object. `eWiseAdd`/`eWiseMult`
+   are read-side query operators only.
+4. **Nothing is "cleared after sync."** Inputs to a compaction are immutable and are dropped
+   when unreferenced; no object is emptied and reused.
+5. **No "resize an existing matrix to add a node."** A level is sized to its own contents at
+   creation (D-10' capacity at that moment); older, smaller levels stay valid because their
+   indices remain in range; the merged level is emitted at current capacity.
+
+### Staging (policy is a knob, not a redesign)
+
+- **Stage 1 (v1 now):** level-list snapshot with policy = *compact after every commit*. This
+  degenerates to a single-level relation — semantically today's D-14 — but with the O(nnz)
+  copy done as a Rust merge *outside* the guard, so readers' GraphBLAS calls are blocked only
+  for the O(1) container load. Measure commit latency at 10⁷–10⁸ edges.
+- **Stage 2 (if P-005 shows OLTP-like writes):** enable size-tiered compaction and the
+  tombstone read path. No redesign; a policy change plus the newest-wins read loop.
+
+### Costs this design does not hide
+
+Bounded but real read amplification for point lookups; tombstone semantics subtle enough
+that oracle-differential testing of the merge (T-080 style, 50+ seeds) is mandatory;
+transient memory duplication during a compaction; and — inherited from this environment —
+every container load still takes the T-034 database-wide guard on the OpenMP-less build.
 
 ## 3. Slot retirement (D-05 v1) — v1 design
 
 Slots are **retired with the commit epoch** and reused only when the oldest live
-snapshot is newer than the retirement epoch. Because the dimension is fixed at 2³¹−1
-hypersparse (D-10 A), a reader holding an old snapshot delays slot reuse but costs no
-memory — the "ratchet into permanent capacity doubling" objection has no mechanism to
-act on. Long analytics release their snapshot after building the live view (T-072), so
-they never hold an epoch for their runtime.
+snapshot is newer than the retirement epoch. The same `Arc` refcounts that keep old levels
+alive (§2) tell the allocator when that is. Newest-wins level ordering means a reused slot's
+new edges in `L_0` can never be confused with the dead vertex's edges tombstoned in an older
+level. Long analytics release their snapshot after building the live view (T-072), so they
+never hold an epoch for their runtime. (D-10' — doubling capacity — replaced the fixed
+2³¹−1 dimension this section originally assumed; a reader holding an old snapshot delays
+slot reuse and, under doubling, delays reclaiming the pre-growth levels' memory until it
+drains — a bounded cost, not a ratchet.)
 
 ## 4. Commit pipeline
 
@@ -54,10 +132,10 @@ they never hold an epoch for their runtime.
 WriteTxn (writer thread)
   validate constraints                 ← logical failures stop here, never reach the log
   append Begin…Commit to the log, fsync / group commit (F_FULLFSYNC on macOS)
-  apply to writer-side copies:  Δ⁺/Δ⁻ · COW column chunks · generation bumps
-  publish: wait(MATERIALIZE) → unload → read-only reload → new Arc<Snapshot>
+  build this commit's level in Rust (adds + tombstones, O(changes)) · COW column chunks · generation bumps
+  publish: container-load the new level read-only (O(1), under the guard) → new Arc<Snapshot> = [new] ++ old levels
   pointer swap
-  retire slots and old objects with this epoch
+  retire slots with this epoch; compaction (§2) runs when the tiering policy fires, never on the commit path
 ```
 
 - **COW column chunks**: a mutated 2¹⁶-slot chunk is copied once per transaction that
@@ -69,7 +147,7 @@ WriteTxn (writer thread)
 ## 5. Reader lifecycle
 
 ```
-open snapshot (Arc clone) → operators over TopologyRead(Base+Δ) → gather → drop Arc
+open snapshot (Arc clone) → operators over TopologyRead(levels, newest-wins) → gather → drop Arc
 ```
 
 Global analytics: open snapshot → `GrB_extract` live view → **drop the snapshot** → run
@@ -82,5 +160,4 @@ against long-running readers.
 |---|---|
 | Hot row-interleaved store (2–4 hottest properties per label) | T-026/T-085 show gather-bound workloads matter to real users |
 | mmap/arena-backed matrices | someone is willing to own every GraphBLAS allocation via 10.4 arenas |
-| Blocked relations | `GrB_wait` proves O(nnz) (S-04) |
-| Per-relation reader mutex | T-015-P finds the hyper-hash corner and neither knob closes it |
+| Per-relation reader mutex | Superseded: T-034 found the real hazard on the OpenMP-less build is the container publish/unpublish/dup lifecycle vs *any* concurrent GraphBLAS work, so the guard is database-wide, not per-relation (`docs/V0-SCAFFOLD-STATUS.md` §20 and its correction) |

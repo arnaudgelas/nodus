@@ -23,7 +23,7 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 | D-10' | Dimension: **(B) doubling capacity — now the default**, chosen 2026-09-20 for T-020/T-021. (A) fixed 2³¹−1 hypersparse kept only as a documented alternative, not implemented. | Decided by the session owner's implicit delegation (asked twice, unanswered, engineering proceeded on the evidence rather than blocking a third time) after S-02 disconfirmed (A) at every scale tested (5k-2M vertices, 40x range): B wins traversal/memory at every point tested. **This reverses the plan's originally stated default** on the "wins on current traversal" claim; the "A never needs to resize" claim is not disputed but was not, on this evidence, worth the traversal/memory cost at any reachable scale. Reversible: revisit if real production-scale (10⁸+ vertices) data contradicts this, or if the owner overrides. | 02 §2 |
 | D-32'' | Hyper-hash never built lazily on a published object: disable via `GxB_HYPER_HASH` or pre-build at publication | Decided — T-015-P complete, clean TSan, mechanism confirmed as designed | 03 §4 |
 | D-33'' | Rust-owned `Ap/Ah/Ai/Ax` loaded with `GxB_IS_READONLY` via containers; sparsity pinned HYPERSPARSE+SPARSE; publish = wait → unload → read-only reload (O(1)) | Decided — T-015-P confirmed sound; two API-location corrections applied (supersedes D-33 iterator-shim CSR view) | 03 §1–2 |
-| D-34 | All set operators read through `TopologyRead`; v0 = immutable snapshot, v1 = `Base+Δ` | Decided (new in v5) | 03 §3 |
+| D-34 | All set operators read through `TopologyRead`; v0 = one immutable snapshot, v1 = an ordered list of immutable levels read newest-wins (D-15'/D-16') | Decided (new in v5; v1 half re-targeted 2026-09-21 from `Base+Δ` to levels) | 03 §3 |
 
 ## Hypergraph model
 
@@ -69,10 +69,9 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 
 | Id | Decision | Status | Doc |
 |---|---|---|---|
-| D-14 | Single writer, many readers on `Arc<Snapshot>`; commit = pointer swap; snapshot objects immutable and materialised | v1 design | 06 §1 |
-| D-15 | Per relation: immutable `Base` + writer-side `Δ⁺/Δ⁻` | v1 design | 06 §2 |
-| D-16 | Fold policy measured first (S-04); fold in place when unreferenced, else into a copy; Δ⁺ composes for idempotent ⊕; Δ⁻ via column recheck or eager fold; blocked relations only if needed | v1 design | 06 §2 |
-| D-17 | Snapshot objects: wait(MATERIALIZE), hyper-hash per D-32'', `GxB_WILL_WAIT == false`; fallback per-relation reader mutex | v1 design | 06 §1 |
+| D-14 | Single writer, many readers on `Arc<Snapshot>`; commit = pointer swap; snapshot objects immutable and materialised | **Built** (T-034 on `v0-engine`): `Snapshot` holds published, genuinely-`Sync` relations; `Database::read()` is an O(1) `Arc` clone. An unsound `unsafe impl Sync` in the first attempt was caught in review and fixed. Commit is still O(state) pending D-15'/D-16' | 06 §1 |
+| D-16' | **LSM compaction**: size-tiering (or reader-drain) policy; k-way Rust merge-join over owned CSR arrays producing a *new* level, inputs dropped when unreferenced; tombstones resolved at merge, newest-wins at read. Five hard guardrails in 06 §2 (no changes-only structure, no count-of-changes trigger, no matrix-matrix add/sub on the write path, nothing cleared-and-reused, no resize-to-add-node). Stage 1 = compact-every-commit; Stage 2 = tiering if P-005 shows OLTP writes | v1 design, ****. Supersedes D-16 (fold policy). S-04-lite's finding (wait cost sub-linear in nnz; 3-5x jump when k≈nnz) no longer bears on the design since the write path has no `GrB_wait`-heavy fold | 06 §2 |
+| D-17 | Snapshot objects: wait(MATERIALIZE), hyper-hash per D-32'', `GxB_WILL_WAIT == false` — **built** (T-019''/T-034). The per-relation reader-mutex fallback is **superseded**: T-034 found the hazard on the OpenMP-less build is the container publish/unpublish/dup lifecycle vs any concurrent GraphBLAS work, so the guard is database-wide | built / v1 | 06 §1 |
 
 ## Superseded (kept for the audit trail)
 
