@@ -15,6 +15,11 @@
 //! `mxm`/`transpose` calls directly (mirroring `nodus-core::traversal::two_hop_via_mxm`'s
 //! precedent of building a real `Matrix<bool>` from a published relation's public accessors
 //! when the operation genuinely needs two-matrix algebra that no existing method exposes).
+//! Those calls run under the database-wide guard's shared `read()` lock, taken through
+//! [`Snapshot::guard`] -- the same discipline every other read path in the workspace follows.
+//! They did not until §32: `role_matrix_owned` took the guard for itself and then returned,
+//! leaving the `transpose`/`mxm`/`vxm` that followed unguarded. That was an inconsistency,
+//! not a deliberate exception.
 
 use std::collections::{HashMap, HashSet};
 
@@ -84,6 +89,7 @@ pub fn comembership_matrix_set(
     let verts = snapshot.vertex_allocator();
 
     let ctx = Context::new();
+    let guard = std::sync::Arc::clone(snapshot.guard());
     // Owned copies of each role matrix as it stands newest-wins across its levels (D-15'/
     // D-16' Stage 2: a role may hold several levels; `role_matrix_owned` merges them, or dups
     // the one level, under the shared guard). Read side only -- the copies are query operands.
@@ -117,14 +123,18 @@ pub fn comembership_matrix_set(
     let vertex_capacity = hyper.vertex_capacity();
     let edge_capacity = hyper.edge_capacity();
 
-    let mut b_transposed = Matrix::<bool>::new(&ctx, edge_capacity, vertex_capacity)?;
-    ops::transpose(&mut b_transposed, None, None, &matrix_b, None)?;
-    b_transposed.wait()?;
-
-    let mut co_matrix = Matrix::<bool>::new(&ctx, vertex_capacity, vertex_capacity)?;
     let semiring = ops::Semiring::lor_land_bool(&ctx);
-    ops::mxm(&mut co_matrix, None, None, semiring, &matrix_a, &b_transposed, None)?;
-    co_matrix.wait()?;
+    let co_matrix = {
+        let _read = guard.read().expect("database guard poisoned");
+        let mut b_transposed = Matrix::<bool>::new(&ctx, edge_capacity, vertex_capacity)?;
+        ops::transpose(&mut b_transposed, None, None, &matrix_b, None)?;
+        b_transposed.wait()?;
+
+        let mut co_matrix = Matrix::<bool>::new(&ctx, vertex_capacity, vertex_capacity)?;
+        ops::mxm(&mut co_matrix, None, None, semiring, &matrix_a, &b_transposed, None)?;
+        co_matrix.wait()?;
+        co_matrix
+    };
 
     let mut result = HashSet::new();
     for &v in frontier {
@@ -132,6 +142,10 @@ pub fn comembership_matrix_set(
         if v_idx >= vertex_capacity {
             continue;
         }
+        // One bounded stretch per frontier vertex, exactly as `LiveView::with_guard` does:
+        // the lock is released between vertices so a commit is never blocked for the whole
+        // scan.
+        let _read = guard.read().expect("database guard poisoned");
         let mut u = Vector::<bool>::new(&ctx, vertex_capacity)?;
         u.set_element(v_idx, true)?;
         u.wait()?;
