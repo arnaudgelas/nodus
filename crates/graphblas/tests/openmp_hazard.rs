@@ -43,7 +43,10 @@
 //!
 //! What §29 found with these: the crash needs **small** matrices and a
 //! tight loop (`HAZARD_NNZ=200 HAZARD_ROUNDS=5000`); at the 200k default
-//! the per-op work is long enough that the window is rarely hit.
+//! the per-op work is long enough that the window is rarely hit. Its root
+//! cause was a double free of the container's component vectors in
+//! `container::publish` (fixed in the same lane), identical on OpenMP-ON and
+//! OpenMP-OFF builds; after the fix every probe here passes unguarded on both.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};

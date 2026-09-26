@@ -4703,6 +4703,354 @@ on-disk format change (`nodus-store` untouched, 41 tests unchanged).
    direction, but a batched frontier read over the transposed levels is the natural next
    step if profiling ever shows it.
 
+## 29. OpenMP-enabled build (D-03/D-04, T-017 groundwork) — `graphblas-sys`, `graphblas`
+
+Worktree lane on a detached checkout of `v0-engine` (`033bcc3`). Commits, in order:
+`ba970ee` (knob + probe), `e099c52`/`ec5317d` (hazard probes), `d02e346` (design docs),
+`4af3735` (**the fix**, see below), `41044e9` (leak), then this section. Every number below
+was measured in this worktree, on this 14-core machine, with two side-by-side target dirs
+(`target/` = OpenMP ON, `target-off/` = `GRAPHBLAS_OPENMP=off`), so ON/OFF comparisons are
+of the same source at the same commit.
+
+**Headline, stated plainly:** the T-034 concurrency hazard (§20) was **not** a GraphBLAS
+thread-safety property and **not** related to OpenMP. It was a use-after-free in this
+repo's own `graphblas::container::publish` — the four container component vectors were
+freed twice (`GrB_Vector_free` on each, then `GxB_Container_free`, which frees them
+again through the container's stale pointers). Single-threaded the second free read
+`GB_FREED` from the dead header and skipped (benign, which is why every serial run ever
+passed); with another thread allocating concurrently, the dead block could already hold
+that thread's live `GrB_Vector` header, which `publish` then destroyed. This explains
+every observation §20 recorded: the crash needed the publish lifecycle on one side, needed
+*allocation* (not just reads) on the other, hit *unrelated* objects, and was independent
+of the hyper-hash/`WILL_WAIT` invariants. It reproduces identically on the OpenMP-ON and
+OpenMP-OFF builds and disappears on both once the double free is removed.
+
+### 29.1 What's built: the `GRAPHBLAS_OPENMP` knob (`crates/graphblas-sys/build.rs`)
+
+- `GRAPHBLAS_OPENMP=on|off|auto` (default `auto`); `rerun-if-env-changed` on it,
+  `OpenMP_ROOT`, `HOMEBREW_PREFIX`.
+  - `auto`: macOS → ON iff a libomp prefix is found (`$OpenMP_ROOT`,
+    `$HOMEBREW_PREFIX/opt/libomp`, `/opt/homebrew/opt/libomp`, `/usr/local/opt/libomp`;
+    a prefix counts if it has `include/omp.h` and `lib/libomp.{dylib,so,a}`), else OFF with
+    a `cargo:warning`. Other targets → ON, letting CMake's `FindOpenMP` use the compiler's
+    runtime; if it finds none the build is serial and warns.
+  - `on`: as `auto`, but a missing runtime on macOS **panics the build script** with the
+    `brew install libomp` / `OpenMP_ROOT` instructions, and `SUITESPARSE_USE_STRICT=ON` is
+    passed so CMake itself `FATAL_ERROR`s if `FindOpenMP` fails on any platform.
+  - `off`: `GRAPHBLAS_USE_OPENMP=OFF` — the build every section before this one used.
+- CMake defines when ON: `GRAPHBLAS_USE_OPENMP=ON`, `OpenMP_ROOT=<prefix>`,
+  `CMAKE_PREFIX_PATH=<prefix>`. `OpenMP_ROOT` alone is enough for Apple clang + Homebrew
+  libomp: CMake 4.4.3's `FindOpenMP` reported `Found OpenMP_C: -Xclang -fopenmp (found
+  version "5.1")`, `CMAKE OpenMP libraries: /opt/homebrew/opt/libomp/lib/libomp.dylib`,
+  `GraphBLAS has OpenMP: ON`.
+- Success is **read back from `CMakeCache.txt`**, not assumed: `GRAPHBLAS_HAS_OPENMP` and
+  `OpenMP_C_FOUND` are plain CMake variables and never reach the cache (the first version
+  of the detection keyed on them and silently produced `cargo:openmp=off` on a build that
+  *was* OpenMP — caught by reading the emitted lines). The durable markers are
+  `FIND_PACKAGE_MESSAGE_DETAILS_OpenMP_C:INTERNAL=[-Xclang -fopenmp][.../libomp.dylib][v5.1()]`
+  and a non-empty `OpenMP_C_FLAGS:STRING=`.
+- When ON: `cargo:rustc-cfg=graphblas_openmp` (declared with
+  `cargo::rustc-check-cfg=cfg(graphblas_openmp)`), `cargo:openmp=on` (the crate now has
+  `links = "graphblas"`, so dependents' build scripts see `DEP_GRAPHBLAS_OPENMP`),
+  `cargo:openmp_lib_dir=…`, `rustc-link-search` + `-Wl,-rpath,<prefix>/lib`. When OFF:
+  `cargo:openmp=off`; with the `system` feature: `cargo:openmp=unknown`.
+- Bindings: `GrB_Global_get_INT32` added to the allow-list (+7 lines in
+  `bindings_generated.rs`, regenerated with `GRAPHBLAS_SYS_UPDATE_BINDINGS=1`;
+  `bindings_up_to_date` passes).
+- `crates/graphblas-sys/tests/openmp_probe.rs`: `GrB_init`, then
+  `GrB_Global_get_INT32(GrB_GLOBAL, &v, GxB_LIBRARY_OPENMP)` and `GxB_NTHREADS`. Under
+  `cfg(graphblas_openmp)` it asserts `v == 1`; under `cfg(not(graphblas_openmp))` on the
+  vendored build it asserts `v == 0 && nthreads == 1`. So a build whose cfg and library
+  disagree fails here, in `graphblas-sys`, not as a flaky test three crates up.
+
+```
+$ cargo test -p graphblas-sys --test openmp_probe -- --nocapture     (ON)
+GxB_LIBRARY_OPENMP = 1, GxB_NTHREADS = 14
+test library_reports_openmp_present_when_built_with_it ... ok
+
+$ otool -L target/debug/build/graphblas-sys-*/out/build/libgraphblas.10.5.1.dylib   (ON)
+	@rpath/libgraphblas.10.dylib (compatibility version 10.0.0, current version 10.5.1)
+	/opt/homebrew/opt/libomp/lib/libomp.dylib (compatibility version 5.0.0, current version 5.0.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)
+
+$ otool -L target-off/debug/build/graphblas-sys-*/out/build/libgraphblas.10.5.1.dylib   (OFF)
+	@rpath/libgraphblas.10.dylib (compatibility version 10.0.0, current version 10.5.1)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)
+```
+
+libomp's install name is absolute, so the dylib needs no rpath to find it; the `-rpath`
+is emitted anyway for a relocated/`@rpath` libomp. Note for anyone running a test binary
+by hand (as the scripts below do, to get raw signal exit codes): **neither** rpath reaches
+dependents' test binaries — `cargo:rustc-link-arg` only applies to the emitting crate's
+own targets — `cargo test` works because cargo sets `DYLD_FALLBACK_LIBRARY_PATH` to the
+`-L` dirs itself. Running a binary directly needs
+`DYLD_FALLBACK_LIBRARY_PATH=<out>/build:/opt/homebrew/opt/libomp/lib`. This was already
+true of the pre-existing `libgraphblas` rpath line; it is now documented.
+
+Full vendored C build: ~1 min wall (ON or OFF), unchanged.
+
+### 29.2 Hazard probes (`crates/graphblas/tests/openmp_hazard.rs`, all `#[ignore]`)
+
+Four probes, each run **one per process** so a `SIGSEGV`/`SIGTRAP` is counted rather
+than taking the rest of the file down; the exit code is the datum (0 pass, 101 Rust
+panic, 133 `SIGTRAP` = macOS malloc's heap-corruption trap / Rust abort, 134 `SIGABRT`,
+139 `SIGSEGV`). None of them takes the `nodus-core` guard unless named `guarded`.
+
+| probe | writer thread | 8 reader threads |
+|---|---|---|
+| `counter_24000_independent_matrices_no_lifecycle` | — (8 threads × 3,000 `set_element`/`wait`/`extract_element` on private matrices; §20's counter-test) | — |
+| `lifecycle_vs_unrelated_readers_unguarded` | `publish` → `dup_to_owned` → `unpublish` → `set_element`/`wait`, ×`HAZARD_ROUNDS`, on its own matrix | `extract_element` + `Vector::new`/`set_element`/`wait` + `mxv_published`, each on its **own** published matrix built before any thread starts |
+| `lifecycle_vs_readers_of_superseded_generation_unguarded` | `dup_to_owned(gen k)` → `set_element` → `publish` → swap into a `Mutex<Arc<PublishedMatrix>>` (T-034's exact shape) | same reads, against whatever `Arc` generation they cloned |
+| `…_guarded` | same, inside `RwLock::write()` | same, inside `RwLock::read()` |
+
+Knobs: `HAZARD_NNZ` (default 200,000 so `mxv`/`dup`/`wait` really fan out over OpenMP
+threads — GraphBLAS's chunk is 65,536), `HAZARD_ROUNDS` (default 200),
+`HAZARD_WRITER=full|publish|dup|wait`, `HAZARD_READER=full|vector|extract|mxv`.
+
+**The window needs small objects and a tight loop.** At the 200k default (1 s wall,
+~900 reads / 200 cycles) nothing crashed on either build in a smoke run. At
+`HAZARD_NNZ=200 HAZARD_ROUNDS=5000` (n = 50, ~200k–370k reads / 5,000 cycles, still < 1 s)
+it crashed every time. All tables below are at the small setting.
+
+### 29.3 Hazard table — before the fix (`ec5317d`, container.rs as at `033bcc3`)
+
+**Full workspace suite** (`cargo test --workspace`, 3 runs each; per-crate `passed`;
+`graphblas-sys` counts its two integration tests, `openmp_hazard` contributes 0 because
+all its tests are ignored):
+
+| build | harness | run | graphblas | graphblas-sys | nodus-algo | nodus-core | nodus-store | result |
+|---|---|---|---|---|---|---|---|---|
+| ON | `--test-threads=1` | 1,2,3 | 39+1 | 1+1 | 8+13 | 109 | 41 | **3/3 pass** |
+| ON | default (parallel) | 1 | 39+1 | 1+1 | 8+13 | 109 | 41 | pass |
+| ON | default (parallel) | 2 | **SIGTRAP after 4 tests** | not run | not run | not run | not run | **crash** (cargo stops at first failing target) |
+| ON | default (parallel) | 3 | 39+1 | 1+1 | 8+13 | 109 | 41 | pass |
+| OFF | `--test-threads=1` | 1,2,3 | 39+1 | 1+1 | 8+13 | 109 | 41 | **3/3 pass** |
+| OFF | default (parallel) | 1,2,3 | 39+1 | 1+1 | 8+13 | 109 | 41 | **3/3 pass** |
+
+`nodus`/`nodus-py` have 0 tests; doctests 0 everywhere. The ON-parallel crash was in
+`graphblas`'s own lib tests (which never used the `nodus-core` guard): `container::tests`
+publishing on one test thread while other tests allocated. OFF parallel happened to pass
+3/3 — the window is timing-dependent, not absent (see the probes: OFF crashes just as
+readily). Timing aside: nodus-core lib 109 tests serial ON 6.36 s / OFF 6.40 s; parallel
+ON 2.58 s / OFF 1.16 s — the ON build is **slower** under the parallel harness (14 test
+threads × 14 OpenMP threads oversubscribes; D-18's per-thread `GxB_Context` budget is the
+fix, not built here).
+
+**Named T-034 tests** (`readers_share_one_arc_snapshot_concurrent_graphblas_accessors_
+are_correct`, `concurrent_first_column_reads_build_each_transpose_once_with_correct_results`
+in `nodus-core`; `published_matrix_is_sync_concurrent_reads_are_correct_{sparse,
+hypersparse}` in `graphblas`): these run **with** the guard and passed in every suite run
+above on both builds — they cannot see the hazard, by construction.
+
+**Probes, 8 readers, `HAZARD_NNZ=200 HAZARD_ROUNDS=5000`, exit codes per run:**
+
+| probe | ON | OFF |
+|---|---|---|
+| counter 24,000 ops, no lifecycle | 3/3 pass | 2/2 pass |
+| lifecycle vs **unrelated** readers, unguarded | **0/3** (133, 133, 139) | **0/2** (133, 133) |
+| lifecycle vs superseded generation, unguarded | **0/3** (133, 133, 139) | **0/2** (133, 133) |
+| lifecycle vs superseded generation, **guarded** | 3/3 pass | 2/2 pass |
+
+**Bisection matrix** (`lifecycle_vs_unrelated_readers_unguarded`, 3 runs per cell, pass
+count out of 3; ON and OFF gave the *same* matrix, exit codes ∈ {133, 134, 139, 101}):
+
+| reader ↓ / writer → | `wait` (set+wait only) | `dup` (owned `Matrix::dup`) | `publish` (+`unpublish`) | `full` (publish+dup+unpublish) |
+|---|---|---|---|---|
+| `vector` (private `Vector::new`/`set`/`wait`, never touches a published matrix) | 3 | 3 | **0** | **0** |
+| `extract` (`extract_element` on own published matrix only) | 3 | 3 | 3 | 3 |
+| `mxv` (vector build + `mxv_published`) | 3 | 3 | **0** | **0** |
+| `full` | 3 | 3 | **0** | **0** |
+
+Read across: only the **publish/unpublish** path crashes anything (not `wait`, not `dup`);
+read down: it crashes any thread that **allocates** GraphBLAS objects and never one that
+only reads. That is the signature of a heap-corruption bug in the publish path, not of an
+engine-wide lock. (A first cut of this matrix showed `wait`/`dup` crashing too; that was
+the test itself publishing the readers' matrices on the main thread *while* earlier
+readers were already running — i.e. the same bug — fixed by building every matrix before
+spawning. Recorded because it is exactly the kind of false lead §20 warned about.)
+
+**Backtraces** (macOS `.ips` reports, ON build, pre-fix): faulting thread
+`GrB_Vector_setElement_BOOL → GB_setElement → _platform_memmove`, `KERN_INVALID_ADDRESS at
+0xd`, on a reader's **private, freshly created** vector; at the same instant the writer
+was in `GrB_Matrix_dup → GB_dup → GB_cast_int`, other readers in `GB_free_memory ←
+GrB_Vector_free`, `GB_malloc_memory ← GB_convert_any_to_iso ← GB_setElement`, and (ON
+only) `__kmp_get_global_thread_id ← GB_memset ← GB_calloc_memory ← GB_matrix_header_new ←
+GB_mxm`. The `SIGTRAP` variants trap inside `_xzm_xzone_malloc_freelist_outlined` /
+`_xzm_free` — the allocator's own free-list corruption check — under `GrB_Vector_wait`.
+
+**Root cause, pinned deterministically with Guard Malloc, single-threaded:**
+
+```
+$ HAZARD_NNZ=200 HAZARD_ROUNDS=300 MallocScribble=1 MallocPreScribble=1 MallocGuardEdges=1 \
+  DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib \
+  target/debug/deps/openmp_hazard-* --ignored --exact lifecycle_vs_readers_of_superseded_generation_guarded
+rc=139   # SIGSEGV, KERN_INVALID_ADDRESS
+  libgraphblas.10.5.1.dylib   GB_Matrix_free + 28
+  libgraphblas.10.5.1.dylib   GxB_Container_free + 36
+  openmp_hazard               graphblas::container::publish
+```
+
+`container::publish` (as at `033bcc3`) unloaded `p/h/i/x` out of the container's
+component vectors, then did `GrB_Vector_free` on each of its **local copies** of those
+handles, then `GxB_Container_free(&mut container)` — which (`Source/container/
+GxB_Container_free.c`) calls `GB_Matrix_free` on `Container->p/h/b/i/x/Y`, i.e. on the
+same four already-freed headers. `GB_Matrix_free` reads `A->magic` first: on a dead block
+that still says `GB_FREED` it does nothing (why 13/13 serial runs of §20's test passed
+and why this survived every `--test-threads=1` suite since T-019''); on a block another
+thread has since reallocated as a live `GrB_Vector` (`magic == GB_MAGIC`) it frees that
+thread's object. `from_arena`/`unpublish` do not have this pattern (they let
+`GxB_Container_free` do the freeing) — but they overwrite `Container->p/h/i/x` without
+freeing the shells `GxB_Container_new` pre-allocated (`GxB_Container_new_arena.c` creates
+all five), a leak of four empty vector headers per level load; fixed alongside (`41044e9`).
+
+### 29.4 Hazard table — after the fix (`4af3735` + `41044e9`)
+
+| probe (8 readers) | setting | ON | OFF |
+|---|---|---|---|
+| counter 24,000 ops | — | 5/5 | 5/5 |
+| lifecycle vs unrelated readers, **unguarded** | nnz 200 / 5,000 rounds | **5/5** | **5/5** |
+| lifecycle vs superseded generation, **unguarded** | nnz 200 / 5,000 rounds | **5/5** | **5/5** |
+| lifecycle vs superseded generation, guarded | nnz 200 / 5,000 rounds | 5/5 | 5/5 |
+| all four | nnz 200,000 / 200 rounds | 3/3 each | 3/3 each |
+| bisection matrix, all 16 cells | nnz 200 / 5,000 rounds | 48/48 | 48/48 |
+| Guard Malloc, guarded lifecycle ×300, single-threaded | | clean (rc 0) | — |
+
+**Full workspace suite after the fix** (3 runs per cell, same per-crate counts as §29.3:
+graphblas 39+1, graphblas-sys 1+1, nodus-algo 8+13, nodus-core 109, nodus-store 41):
+
+| build | `--test-threads=1` | default (parallel) |
+|---|---|---|
+| ON | 2/3 pass + **1 timing-assertion failure** (see below); 0 crashes | **3/3 pass**, 0 crashes |
+| OFF | 3/3 pass | 3/3 pass |
+
+The one ON-serial failure was `snapshot::tests::timing_size_tiered_commit_latency_and_
+read_amplification_at_scale` (pre-existing, untouched): its assertion `no-merge tiered
+commit < full-merge commit` compares two absolute wall-clock samples, and the *first*
+no-merge commit came in at 16.0 ms (the next three: 2.0/2.1/0.76 ms) against a 12.6 ms
+full merge; that whole `nodus-core` run took 19.5 s where the other five serial runs took
+6.4–6.6 s, so the machine or the process was stalled, not the code. Re-run 3× in isolation
+on the ON build: 3/3 pass. Not a concurrency signal (serial harness, one test at a time),
+but the ON build does carry libomp's default 200 ms post-region spin (`KMP_BLOCKTIME`) on
+13 idle threads, which is the kind of thing that makes a timing assertion flaky — a D-18
+tuning item, noted for whoever owns it.
+
+**Named T-034 tests after the fix**, default harness, 5 runs per build, each run its own
+`cargo test` process: `nodus-core` (`readers_share_one_arc_snapshot…` +
+`concurrent_first_column_reads…`) **5/5 ON, 5/5 OFF**; `graphblas`
+(`published_matrix_is_sync_concurrent_reads_are_correct_{sparse,hypersparse}`) **5/5 ON,
+5/5 OFF**. (Still guarded, so still expected to pass; listed for completeness.)
+
+### 29.5 Recommendation on the T-034 database-wide guard (no guard code changed here)
+
+1. **The guard's stated justification is gone.** §20 ("The real bug") and its Correction
+   attributed the crash to the vendored GraphBLAS build being unsafe for the container
+   lifecycle concurrent with other threads' work. The evidence above shows the lifecycle
+   was unsafe because `publish` double-freed; with that fixed, 160 unguarded process-runs
+   (96 matrix cells + 64 probe runs, both builds, including the exact superseded-generation
+   scenario T-034 found) produced zero crashes, and the parallel harness that crashed
+   `graphblas` pre-fix is clean on both builds. This is consistent with GraphBLAS's own
+   contract (user threads may operate concurrently on *different* objects; concurrent
+   *reads* of one object are fine once it has no pending work) — which D-17's
+   `wait(MATERIALIZE)` + `GxB_WILL_WAIT == false` + D-32'' hyper-hash-off invariants,
+   asserted at every publish (`assert_invariants`), were already designed to satisfy.
+2. **OpenMP is irrelevant to the decision.** ON and OFF behave identically before and
+   after the fix. Nothing about the guard should be conditioned on `cfg(graphblas_openmp)`.
+   Conversely, the §20 fear that the hazard "indicts" D-18's full-OpenMP analytics budget
+   is withdrawn: no engine-level cross-object race was ever demonstrated.
+3. **Narrowing to per-relation would guard nothing.** The only writer-side GraphBLAS work
+   left on the commit path is the O(1) `Level::from_arenas` container load of a *new*
+   object (§24–§26) and the D-08 transpose build (§28), both on objects no reader holds
+   yet. There is no shared mutable `GrB_Matrix` between a reader and the writer at any
+   granularity. So the real choice is keep-as-is or **remove**, not narrow.
+4. **Recommendation: remove it, in a separate lane, behind two gates** — (a) run
+   `openmp_hazard`'s unguarded probes plus the two `nodus-core` concurrency tests under
+   ASan on the C build and TSan on the Rust side (`docs/design/07` §4 already commits to
+   both in CI; neither has run yet — this lane used Guard Malloc, which found the bug but is
+   not a data-race detector); (b) promote the probes from `#[ignore]` to a CI job that runs
+   them process-per-test at the small setting, so a regression is caught the way this one
+   was not. Until then keep the guard as-is: §26 measured its cost at single-digit
+   microseconds per commit and it does no harm; what changes today is its *documentation*
+   — §20's causal account is superseded by this section and `relation.rs`/`snapshot.rs`/
+   `level.rs` doc comments that call the guard a GraphBLAS-engine necessity should be
+   corrected when the guard is removed.
+5. **What the evidence cannot say.** Zero crashes in N runs is not a proof of thread
+   safety; the residual risk is a *same-object* hazard not exercised here (e.g. a reader
+   `mxv` against a level while the writer builds that level's transpose from the same
+   arena — a pure Rust read of immutable arrays today, but worth a TSan pass). D-17's
+   "fallback per-relation reader mutex" remains the right fallback if TSan ever shows one;
+   §20's claim that per-relation is too narrow was a consequence of the double free and
+   no longer stands.
+6. **`--test-threads=1`** is no longer required by a known cause on either build; the
+   `openmp_hazard` file header and design doc 07 say so. Keep it in the documented command
+   until the CI gates in (4) exist, because the ON build's parallel harness is also ~2×
+   slower (oversubscription), which is a D-18 item, not a correctness one.
+
+### 29.6 Verification
+
+```
+$ git checkout --detach v0-engine && git rev-parse --short HEAD
+033bcc3
+$ git submodule update --init --depth 1 vendor/GraphBLAS
+Submodule path 'vendor/GraphBLAS': checked out 'afbe9aaefe5df7632ca82b478d65d0f6c1e14db0'
+
+$ GRAPHBLAS_SYS_UPDATE_BINDINGS=1 cargo build -p graphblas-sys -vv | grep graphblas-sys | grep -E "openmp|rustc-cfg"
+[graphblas-sys 0.0.0] cargo:warning=graphblas-sys: vendored GraphBLAS OpenMP ON (libomp prefix: /opt/homebrew/opt/libomp)
+[graphblas-sys 0.0.0] -- Found OpenMP_C: -Xclang -fopenmp (found version "5.1")
+[graphblas-sys 0.0.0] -- GraphBLAS has OpenMP: ON
+[graphblas-sys 0.0.0] -- CMAKE OpenMP libraries:    /opt/homebrew/opt/libomp/lib/libomp.dylib
+[graphblas-sys 0.0.0] cargo:rustc-cfg=graphblas_openmp
+[graphblas-sys 0.0.0] cargo:openmp=on
+[graphblas-sys 0.0.0] cargo:rustc-link-arg=-Wl,-rpath,/opt/homebrew/opt/libomp/lib
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 00s
+
+$ GRAPHBLAS_OPENMP=off CARGO_TARGET_DIR=target-off cargo build -p graphblas-sys -vv | grep -E "cargo:openmp|warning=graphblas-sys"
+[graphblas-sys 0.0.0] cargo:warning=graphblas-sys: vendored GraphBLAS OpenMP OFF (libomp prefix: none)
+[graphblas-sys 0.0.0] cargo:openmp=off
+
+$ cargo test -p graphblas-sys
+test generated_bindings_match_committed_snapshot ... ok
+test library_reports_openmp_present_when_built_with_it ... ok
+
+$ cargo test --workspace -- --test-threads=1          (ON, post-fix; per-crate)
+graphblas 39 + matrix_ffi_roundtrip 1 + openmp_hazard 0 (4 ignored)
+graphblas-sys bindings_up_to_date 1 + openmp_probe 1
+nodus-algo 8 + golden_queries 13
+nodus-core 109
+nodus-store 41
+$ cargo test --workspace                              (ON, post-fix, parallel harness): same counts, 3/3 runs clean
+$ GRAPHBLAS_OPENMP=off CARGO_TARGET_DIR=target-off cargo test --workspace [-- --test-threads=1]: same counts, 3/3 + 3/3 clean
+
+$ cargo clippy --workspace --all-targets
+    4x `&PathBuf` (graphblas-sys/build.rs:171, 281x3), 1x undocumented-unsafe in generated bindings.rs,
+    4x undocumented-unsafe from impl_graphblas_type! (graphblas/src/lib.rs:290), 1x in
+    graphblas/tests/matrix_ffi_roundtrip.rs:27 -- all pre-existing; the new build.rs code,
+    openmp_probe.rs, openmp_hazard.rs and the container.rs change add zero warnings.
+    (The `cargo:warning=graphblas-sys: vendored GraphBLAS OpenMP ON …` line is the knob's
+    deliberate one-line status report, not a lint.)
+
+$ cargo deny check
+advisories ok, bans ok, licenses ok, sources ok
+```
+
+Scripts used (scratchpad, not committed): one process per probe run, `DYLD_FALLBACK_
+LIBRARY_PATH` set by hand, exit code recorded per run; `cargo test --workspace` logs parsed
+per `Running …`/`test result:` pair. Re-running any cell: see the header of
+`crates/graphblas/tests/openmp_hazard.rs`.
+
+### 29.7 Greps
+
+- `grep -rn "GRAPHBLAS_USE_OPENMP" crates/` → `build.rs` only, both `ON` and `OFF` arms
+  under `resolve_openmp()`; no other crate mentions it.
+- `grep -rn "graphblas_openmp" crates/` → `build.rs` (check-cfg + rustc-cfg) and
+  `tests/openmp_probe.rs` (two `cfg` gates). No `nodus-*` crate branches on it.
+- `grep -rn "GrB_Vector_free" crates/graphblas/src/container.rs` → `IndexArray::reclaim`
+  (owned reload, correct), and the eight new frees of `GxB_Container_new`'s pre-allocated
+  shells in `from_arena`/`unpublish`. The four in `publish` are gone.
+- `grep -rn "GxB_Container_free" crates/` → three call sites (`publish`, `from_arena`,
+  `unpublish`), each now the sole owner of its container's components.
+- `git diff 033bcc3..HEAD --stat -- crates/nodus-core crates/nodus-store crates/nodus-algo`
+  → empty. The guard's code, and every `nodus-*` crate, is byte-identical to `033bcc3`.
+
 ## 30. Analytics on live-induced views (T-070/T-071/T-072) — `nodus-algo`
 
 ****, as §24–§28 state, for the level machinery this *reads*; nothing

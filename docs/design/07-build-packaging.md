@@ -47,9 +47,11 @@
     original fail-loud behaviour. The `no-openmp` Cargo feature this doc used to name was
     never implemented; the env knob replaces it. `system` feature links a distro GraphBLAS
     (OpenMP status unknown to the build script: `cargo:openmp=unknown`).
-- **OpenMP does not remove the T-034 database-wide guard** (§29 hazard table): the
-  container publish/unpublish lifecycle races with *any* other thread's GraphBLAS
-  object creation/mutation/free identically on the ON and OFF builds.
+- **OpenMP is irrelevant to the T-034 database-wide guard** (§29 hazard table): the
+  "engine-wide" race §20 attributed to the vendored build was a use-after-free in
+  `graphblas::container::publish` (component vectors freed twice), reproduced identically
+  on ON and OFF and gone on both once fixed. §29.5 recommends removing the guard behind
+  ASan/TSan gates; nothing about it should be conditioned on `cfg(graphblas_openmp)`.
 - Bindings are committed with a regeneration diff check (T-011); bindgen allow-list
   keeps the surface to what `graphblas` wraps.
 
