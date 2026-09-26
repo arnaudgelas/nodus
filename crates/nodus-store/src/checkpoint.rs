@@ -970,7 +970,10 @@ mod tests {
     /// columns of different types -- enough surface for a real oracle-differential
     /// save/load comparison, not just "it loads without error".
     fn build_sample_database() -> (Database, Vec<VertexId>) {
-        let db = Database::new();
+        build_sample_database_with(Database::new())
+    }
+
+    fn build_sample_database_with(db: Database) -> (Database, Vec<VertexId>) {
         let ctx = Context::new();
 
         db.commit(|snap| {
@@ -1144,6 +1147,127 @@ mod tests {
         assert_eq!(loaded.watermark_txn_id(), 42);
 
         assert_equivalent(&original, loaded.snapshot(), &ids);
+    }
+
+
+    /// **D-15'/D-16' Stage 2: a checkpoint is a full compaction.** The same sample database
+    /// built under `SizeTiered { fanout: 1, min_levels: 8 }` (adjacent levels merge only as a
+    /// run of eight exactly-equal sizes, so nothing merges here), then pushed through several
+    /// more commits that add *and delete* across all three kinds -- so at save time relations
+    /// hold several live levels, some carrying tombstones that shadow entries an older level
+    /// still physically holds. The checkpoint must store the newest-wins merged view: loading
+    /// it yields an equivalent snapshot with exactly one tombstone-free level per relation /
+    /// role, under the unchanged `FORMAT_VERSION`.
+    #[test]
+    fn save_then_load_round_trips_under_size_tiered_with_several_live_levels() {
+        use nodus_core::level::CompactionPolicy;
+        let (db, ids) = build_sample_database_with(Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 }));
+        // More commits: adds and deletes that must be resolved newest-wins at save time.
+        db.commit(|snap| {
+            let verts = snap.vertex_allocator().clone();
+            let knows = snap.structural_mut("knows").unwrap();
+            knows.add_edge(&verts, ids[2], ids[3]).unwrap();
+            knows.add_edge(&verts, ids[3], ids[4]).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        db.commit(|snap| {
+            let verts = snap.vertex_allocator().clone();
+            let edges = snap.edge_allocator().clone();
+            // Delete an edge the oldest level holds (structural), one of the two parallel
+            // edges (identified: representative changes, matrix cell overridden), and a
+            // membership (hyper: a tombstone in the attendee role).
+            assert!(snap.structural_mut("knows").unwrap().remove_edge(&verts, ids[0], ids[2]).unwrap());
+            let sent = snap.identified_mut("sent").unwrap();
+            let both = sent.edges_between(&verts, ids[0], ids[1]).unwrap();
+            assert_eq!(both.len(), 2);
+            assert!(sent.remove_edge(&verts, ids[0], ids[1], both[1]).unwrap());
+            let meeting = snap.hyper_mut("meeting").unwrap();
+            let m = meeting.incident(&verts, &edges, ids[3], "organizer").unwrap()[0];
+            assert!(meeting.remove_member(&verts, &edges, m, "attendee", ids[5]).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        db.commit(|snap| {
+            let verts = snap.vertex_allocator().clone();
+            let edges = snap.edge_allocator().clone();
+            snap.structural_mut("knows").unwrap().add_edge(&verts, ids[4], ids[0]).unwrap();
+            let meeting = snap.hyper_mut("meeting").unwrap();
+            let m = meeting.incident(&verts, &edges, ids[3], "organizer").unwrap()[0];
+            meeting.add_member(&verts, &edges, m, "attendee", ids[2]).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let original = db.read();
+        let knows = original.structural("knows").unwrap();
+        assert!(knows.levels().len() >= 4, "several live levels at save time, got {}", knows.levels().len());
+        assert!(knows.levels().iter().any(|l| l.tombstones().is_some()), "a live level carries a tombstone");
+        assert!(original.identified("sent").unwrap().levels().len() >= 2);
+        assert!(original.hyper("meeting").unwrap().role_levels("attendee").unwrap().len() >= 3);
+        // The shadowed entries are still physically in the oldest levels.
+        let verts = original.vertex_allocator();
+        let (i0, i2) = (verts.resolve(ids[0]).unwrap().index(), verts.resolve(ids[2]).unwrap().index());
+        assert!(knows.levels().last().unwrap().adds_contains(i0, i2));
+        assert!(!knows.has_edge(verts, ids[0], ids[2]).unwrap());
+
+        let dir = temp_dir("roundtrip-tiered");
+        let store = CheckpointStore::open(&dir).unwrap();
+        store.save(&original, 7).unwrap();
+        let ctx = Context::new();
+        let loaded = store.load(&ctx).unwrap().expect("a checkpoint was just saved");
+        let snap = loaded.snapshot();
+
+        // One tombstone-free level per relation/role after load: the checkpoint held the
+        // merged view.
+        assert_eq!(snap.structural("knows").unwrap().levels().len(), 1);
+        assert!(snap.structural("knows").unwrap().levels()[0].tombstones().is_none());
+        assert_eq!(snap.identified("sent").unwrap().levels().len(), 1);
+        for role in ["organizer", "attendee"] {
+            let levels = snap.hyper("meeting").unwrap().role_levels(role).unwrap();
+            assert_eq!(levels.len(), 1, "{role}");
+            assert!(levels[0].tombstones().is_none(), "{role}");
+        }
+
+        // Equivalent to the multi-level original across every accessor the shared oracle
+        // checks, plus the entries this test changed after the shared builder ran.
+        let lv = snap.vertex_allocator();
+        let le = snap.edge_allocator();
+        let lknows = snap.structural("knows").unwrap();
+        for &a in &ids {
+            for &b in &ids {
+                assert_eq!(knows.has_edge(verts, a, b).unwrap(), lknows.has_edge(lv, a, b).unwrap(), "has_edge({a:?},{b:?})");
+            }
+            let mut o = knows.neighbours_in(verts, a).unwrap();
+            let mut l = lknows.neighbours_in(lv, a).unwrap();
+            o.sort();
+            l.sort();
+            assert_eq!(o, l, "neighbours_in({a:?})");
+            assert_eq!(knows.neighbours_out(verts, a).unwrap(), lknows.neighbours_out(lv, a).unwrap(), "neighbours_out({a:?})");
+        }
+        assert!(!lknows.has_edge(lv, ids[0], ids[2]).unwrap(), "the deleted edge stays deleted through the checkpoint");
+        assert!(lknows.has_edge(lv, ids[4], ids[0]).unwrap());
+        assert_eq!(knows.entries(), lknows.entries());
+
+        let sent = original.identified("sent").unwrap();
+        let lsent = snap.identified("sent").unwrap();
+        assert_eq!(sent.edges_between(verts, ids[0], ids[1]).unwrap(), lsent.edges_between(lv, ids[0], ids[1]).unwrap());
+        assert_eq!(lsent.edges_between(lv, ids[0], ids[1]).unwrap().len(), 1);
+        assert_eq!(sent.representative(verts, ids[0], ids[1]).unwrap(), lsent.matrix_representative(lv, ids[0], ids[1]).unwrap());
+
+        let meeting = original.hyper("meeting").unwrap();
+        let lmeeting = snap.hyper("meeting").unwrap();
+        let m = meeting.incident(verts, original.edge_allocator(), ids[3], "organizer").unwrap()[0];
+        assert_eq!(lmeeting.incident(lv, le, ids[3], "organizer").unwrap(), vec![m]);
+        let mut att = meeting.members(verts, original.edge_allocator(), m, "attendee").unwrap();
+        let mut latt = lmeeting.members(lv, le, m, "attendee").unwrap();
+        att.sort();
+        latt.sort();
+        assert_eq!(att, latt);
+        assert_eq!(latt, vec![ids[2], ids[4]], "ids[5] removed, ids[2] added, across levels");
+        for role in ["organizer", "attendee"] {
+            assert_eq!(meeting.role_entries(role), lmeeting.role_entries(role), "{role} entries");
+        }
     }
 
     #[test]

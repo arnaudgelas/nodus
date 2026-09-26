@@ -800,11 +800,12 @@ pub fn levels_entries<V: LevelValue>(levels: &[Arc<Level<V>>], nrows: u64, ncols
 /// merge on its own size (`min_levels >= 2` is enforced), and no field here is compared
 /// against a change count. The design doc also names a reader-drain trigger (`Arc` refcount);
 /// it is not implemented here and would be a third variant, not a change to these two.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompactionPolicy {
     /// Merge every level into one after every commit -- Stage 1 behaviour, the default. A
     /// relation always holds exactly one tombstone-free level; commit cost is O(nnz) of the
     /// touched relations (the merge), readers are blocked only for the O(1) container load.
+    #[default]
     EveryCommit,
     /// LSM size-tiering: after a commit has added its level, any **run of `>= min_levels`
     /// adjacent levels whose sizes lie within a `fanout`x band of each other** (largest `<=
@@ -827,12 +828,6 @@ pub enum CompactionPolicy {
     },
 }
 
-impl Default for CompactionPolicy {
-    fn default() -> Self {
-        CompactionPolicy::EveryCommit
-    }
-}
-
 impl CompactionPolicy {
     /// A validated [`CompactionPolicy::SizeTiered`]. Panics if `fanout < 1` or
     /// `min_levels < 2` -- a `min_levels` of 1 would let a level's own size decide a merge,
@@ -848,7 +843,7 @@ impl CompactionPolicy {
     /// sizes; the caller loops until `None` (see [`WorkingLevels::publish`]).
     pub fn next_merge(&self, sizes: &[u64]) -> Option<std::ops::Range<usize>> {
         match *self {
-            CompactionPolicy::EveryCommit => (sizes.len() >= 2).then(|| 0..sizes.len()),
+            CompactionPolicy::EveryCommit => (sizes.len() >= 2).then_some(0..sizes.len()),
             CompactionPolicy::SizeTiered { fanout, min_levels } => {
                 let min_levels = min_levels.max(2);
                 for i in 0..sizes.len() {
@@ -1140,7 +1135,13 @@ impl<V: LevelValue> WorkingLevels<V> {
         stats: &mut CommitStats,
         policy: CompactionPolicy,
     ) -> Result<PublishedLevels<V>> {
-        if self.writes.is_empty() && !self.base.is_empty() {
+        if self.writes.is_empty() {
+            // Under `SizeTiered` an unchanged list is always reused as is -- including the
+            // empty list of a relation declared without entries (it gets its first level
+            // from its first real change; a size-0 peer would only distort the size bands).
+            // Under `EveryCommit` the Stage 1 rule stands: reuse only a single level at the
+            // current dimensions, otherwise re-emit (a relation declared without entries gets
+            // one empty level, as it always has).
             let reusable = match policy {
                 CompactionPolicy::EveryCommit => {
                     self.base.len() == 1 && self.base[0].nrows == self.nrows && self.base[0].ncols == self.ncols
@@ -1187,13 +1188,13 @@ impl<V: LevelValue> WorkingLevels<V> {
         }
 
         enum Staged<V: LevelValue> {
-            Arenas(LevelArenas<V>),
+            Arenas(Box<LevelArenas<V>>),
             Published(Arc<Level<V>>),
         }
         let mut staged: Vec<Staged<V>> = Vec::with_capacity(list.len());
         for pending in list {
             staged.push(match pending {
-                Pending::Csr(csr) => Staged::Arenas(Level::arenas_from_csr(&csr)?),
+                Pending::Csr(csr) => Staged::Arenas(Box::new(Level::arenas_from_csr(&csr)?)),
                 Pending::Published(level) => Staged::Published(level),
             });
         }
@@ -1208,7 +1209,7 @@ impl<V: LevelValue> WorkingLevels<V> {
                 levels.push(match st {
                     Staged::Arenas(arenas) => {
                         stats.levels_loaded += 1;
-                        Arc::new(Level::from_arenas(arenas)?)
+                        Arc::new(Level::from_arenas(*arenas)?)
                     }
                     Staged::Published(level) => level,
                 });
@@ -1465,5 +1466,110 @@ mod tests {
             assert_eq!(merged.adds_entries(), expected, "seed {seed}");
             assert_eq!(merged.tomb_nnz(), 0, "seed {seed}");
         }
+    }
+
+    // ---- CompactionPolicy (Stage 2): a pure function of level sizes, newest first ----
+
+    #[test]
+    fn every_commit_merges_the_whole_list_and_never_a_single_level() {
+        let p = CompactionPolicy::EveryCommit;
+        assert_eq!(p.next_merge(&[]), None);
+        assert_eq!(p.next_merge(&[7]), None, "one level: nothing to merge, whatever its size");
+        assert_eq!(p.next_merge(&[1, 100_000]), Some(0..2));
+        assert_eq!(p.next_merge(&[3, 3, 3, 3]), Some(0..4));
+        assert_eq!(CompactionPolicy::default(), CompactionPolicy::EveryCommit);
+    }
+
+    #[test]
+    fn size_tiered_merges_only_runs_of_comparable_sizes_of_the_required_length() {
+        let p = CompactionPolicy::size_tiered(2, 3);
+        assert_eq!(p.next_merge(&[]), None);
+        assert_eq!(p.next_merge(&[1]), None, "a level never triggers a merge by itself");
+        assert_eq!(p.next_merge(&[1_000_000]), None, "however large");
+        assert_eq!(p.next_merge(&[1, 1]), None, "two comparable levels < min_levels");
+        assert_eq!(p.next_merge(&[1, 1, 1]), Some(0..3));
+        assert_eq!(p.next_merge(&[1, 1, 1, 100]), Some(0..3), "the big old level is out of band and stays");
+        assert_eq!(p.next_merge(&[1, 2, 4, 100]), None, "4 > 2 x 1: the run [1, 2] is too short");
+        assert_eq!(p.next_merge(&[2, 4, 4, 100]), Some(0..3), "max 4 <= 2 x min 2");
+        assert_eq!(p.next_merge(&[0, 0, 1]), Some(0..3), "size 0 is clamped to 1 for the band");
+    }
+
+    #[test]
+    fn size_tiered_finds_a_qualifying_run_that_does_not_start_at_the_newest_level() {
+        let p = CompactionPolicy::size_tiered(2, 3);
+        // [8, 4] is a run of two; [4, 2, 2] is a run of three starting at index 1.
+        assert_eq!(p.next_merge(&[8, 4, 2, 2]), Some(1..4));
+        // A qualifying run hidden behind a large newest level.
+        assert_eq!(p.next_merge(&[100, 1, 1, 1]), Some(1..4));
+        // Nothing qualifies: alternating sizes never band.
+        assert_eq!(p.next_merge(&[1, 10, 1, 10, 1]), None);
+    }
+
+    #[test]
+    fn size_tiered_cascades_until_stable_when_applied_repeatedly() {
+        // Simulate `WorkingLevels::publish`'s loop with sizes only (merged size = sum).
+        let p = CompactionPolicy::size_tiered(4, 4);
+        let mut sizes = vec![1u64, 1, 1, 1, 4, 4, 4, 16, 64];
+        let mut merges = 0;
+        while let Some(run) = p.next_merge(&sizes) {
+            let merged: u64 = sizes[run.clone()].iter().sum();
+            sizes.splice(run, std::iter::once(merged));
+            merges += 1;
+        }
+        // The 1s and 4s are one band (4 <= 4 x 1): the run of seven merges to 16 in one step;
+        // [16, 16] is then a run of two (< min_levels): stable. 64 is out of band throughout.
+        assert_eq!(sizes, vec![16, 16, 64]);
+        assert_eq!(merges, 1);
+        // A narrower band does it in two steps.
+        let p = CompactionPolicy::size_tiered(2, 4);
+        let mut sizes = vec![1u64, 1, 1, 1, 4, 4, 4, 16, 64];
+        let mut merges = 0;
+        while let Some(run) = p.next_merge(&sizes) {
+            let merged: u64 = sizes[run.clone()].iter().sum();
+            sizes.splice(run, std::iter::once(merged));
+            merges += 1;
+        }
+        // [1,1,1,1] -> 4 (4 out of band with 1 under x2); then [4,4,4,4] -> 16; [16,16]: stops.
+        assert_eq!(sizes, vec![16, 16, 64]);
+        assert_eq!(merges, 2);
+        assert_eq!(p.next_merge(&sizes), None);
+    }
+
+    #[test]
+    fn exact_band_merges_only_equal_sizes() {
+        let p = CompactionPolicy::size_tiered(1, 2);
+        assert_eq!(p.next_merge(&[1, 3]), None);
+        assert_eq!(p.next_merge(&[1, 1, 3]), Some(0..2));
+        assert_eq!(p.next_merge(&[3, 3]), Some(0..2));
+    }
+
+    #[test]
+    #[should_panic(expected = "min_levels must be >= 2")]
+    fn size_tiered_rejects_min_levels_below_two() {
+        let _ = CompactionPolicy::size_tiered(2, 1);
+    }
+
+    #[test]
+    fn levels_col_and_levels_row_agree_with_the_merge_across_real_published_levels() {
+        // Two real published levels: the older adds (0,1),(0,2),(1,2),(2,0); the newer
+        // tombstones (0,1),(2,0) and adds (1,0). Newest-wins: {(0,2),(1,0),(1,2)}.
+        let older = Arc::new(Level::from_csr(&csr(4, 1, &[(0, 1), (0, 2), (1, 2), (2, 0)], &[])).unwrap());
+        let newer = Arc::new(Level::from_csr(&csr(4, 2, &[(1, 0)], &[(0, 1), (2, 0)])).unwrap());
+        let levels = vec![newer, older];
+        let guard = RwLock::new(());
+        assert_eq!(levels_row(&levels, 0), vec![2]);
+        assert_eq!(levels_row(&levels, 1), vec![0, 2]);
+        assert_eq!(levels_row(&levels, 2), Vec::<u64>::new());
+        assert_eq!(levels_col(&levels, 0, &guard).unwrap(), vec![1], "(2,0) shadowed, (1,0) present");
+        assert_eq!(levels_col(&levels, 1, &guard).unwrap(), Vec::<u64>::new(), "(0,1) shadowed");
+        assert_eq!(levels_col(&levels, 2, &guard).unwrap(), vec![0, 1]);
+        assert!(!levels_contain(&levels, 0, 1));
+        assert!(levels_contain(&levels, 1, 0));
+        assert_eq!(levels_entries(&levels, 4, 4), vec![(0, 2), (1, 0), (1, 2)]);
+        // Same answers off a full compaction of the two.
+        let inputs: Vec<LevelInput<'_, bool>> = levels.iter().map(|l| LevelInput::from_level(l)).collect();
+        let merged = merge_levels(&inputs, 4, 4, 3, false);
+        assert_eq!(merged.adds_pairs(), levels_entries(&levels, 4, 4));
+        assert_eq!(merged.tomb_nnz(), 0);
     }
 }
