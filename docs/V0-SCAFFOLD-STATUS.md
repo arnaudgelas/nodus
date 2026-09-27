@@ -6687,7 +6687,7 @@ crate and no new licence**.
 Swept `|I| ∈ {1, 2, 4, 8, 16, 64, 256, 512, 1 024, 1 536, 2 048, 3 072, 4 096, 8 192, 16 384,
 65 536}` at both scales. Extract from the 10⁶-edge sweep:
 
-| `|I|` | out pairs | Rust | `GrB_extract` | winner |
+| `\|I\|` | out pairs | Rust | `GrB_extract` | winner |
 |---:|---:|---:|---:|---|
 | 1 | 4 | 33 ns | 3.07 µs | Rust, 93× |
 | 64 | 636 | 350 ns | 6.27 µs | Rust, 18× |
@@ -6709,7 +6709,7 @@ published level (`ops::vxm_published`, the call `relation.rs`'s pre-D-33'' neigh
 used) plus `extractTuples`; the Rust arm reads the arrays through `CsrView` into a bitset.
 "Small frontiers skip vector construction entirely" is exactly what is being priced.
 
-| `|I|` | 10⁵ edges, Rust | 10⁵ edges, `vxm` | 10⁶ edges, Rust | 10⁶ edges, `vxm` |
+| `\|I\|` | 10⁵ edges, Rust | 10⁵ edges, `vxm` | 10⁶ edges, Rust | 10⁶ edges, `vxm` |
 |---:|---:|---:|---:|---:|
 | 1 | 1.24 µs | 3.38 µs | 399 ns | 3.96 µs |
 | 256 | 17.4 µs | 30.1 µs | 20.8 µs | 59.3 µs |
@@ -6772,8 +6772,8 @@ isolated/edge-free):
 | deleted vertices | `deleted_vertices_agree_on_both_paths` — both paths succeed with the same answer, or both fail |
 | tombstones across ≥ 2 levels under `SizeTiered { fanout: 3, min_levels: 3 }` | `tombstones_across_two_levels_under_size_tiered_agree` (a delete commit whose level shadows older adds, including tombstone-over-nothing) |
 | hyper-relations | `csr_view_agrees_over_a_hyper_relations_incidence_levels` |
-| both `ExpandRows` arms | pair for pair, `|I| ∈ {0,1,3,17,40}` |
-| both small-frontier arms | union for union, same `|I|` sweep |
+| both `ExpandRows` arms | pair for pair, `\|I\| ∈ {0,1,3,17,40}` |
+| both small-frontier arms | union for union, same `\|I\|` sweep |
 | builder, fast path on vs off | `label_scan`, `filter_mask`, `expand`, bounded/unbounded `reach`, `gather` at 1 and 3 columns |
 | compiled vs interpreted predicate | 7 value types × 16 predicates × 8 samples, exhaustively |
 
@@ -6783,12 +6783,19 @@ output size, both small-frontier arms agree, a traversal pair is measured and no
 ### 37.9 Gate results
 
 ```text
-$ cargo test --workspace -- --test-threads=1               all pass (see the run below)
+$ cargo test --workspace -- --test-threads=1               314 passed, 0 failed, 4 ignored
+                                                           across 27 test binaries
 $ cargo clippy --workspace --all-targets                   10 warnings, all pre-existing
-                                                           (graphblas / graphblas-sys)
+                                                           (6 undocumented-unsafe-blocks +
+                                                           4 ptr-arg, graphblas/graphblas-sys)
 $ cargo deny check                                         advisories ok, bans ok,
                                                            licenses ok, sources ok
 ```
+
+Of those 314, **16 are new**: the 13 oracle-differential tests in
+`nodus-algo/tests/read_path_oracle.rs` and 3 harness tests in `nodus-bench`'s `readpath`
+module. The 65 pre-existing `nodus-algo`/`nodus` tests all pass **with the fast read path on
+by default**, which is the first check that the swap is transparent.
 
 No new third-party dependency was added. `graphblas-sys` was added to `nodus-algo`'s manifest
 (§37.5) and is a workspace path crate already in that crate's dependency graph, so
