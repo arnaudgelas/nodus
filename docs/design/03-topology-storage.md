@@ -195,3 +195,31 @@ read-only flag. Fork safety (`GxB_atfork_*`, Python `multiprocessing` `spawn`) i
 - `GxB_SPARSITY_STATUS ∈ {HYPERSPARSE, SPARSE}`.
 - Hyper-hash state matches the D-32'' policy.
 - Publication cost benchmarked and expected O(1) (pointer moves only).
+
+**All four assertions are now also re-checkable after the fact, non-fatally** (T-082,
+2026-09-27). `PublishedMatrix::assert_invariants` uses `assert_eq!`, which is right at
+publication and wrong for an auditor, so `nodus_core::check` re-queries the same three
+`GrB_Matrix_get_INT32` fields for every published matrix reachable from a `Snapshot` and
+*reports* rather than aborts, plus the global `GxB_HYPER_HASH` for the D-32'' policy. See
+`V0-SCAFFOLD-STATUS.md` §38 for what `Database::check()` covers and what it cannot.
+
+**One limit of the D-32'' half, from that work:** only the **global** `GxB_HYPER_HASH`
+setting is observable. Whether an individual published matrix has picked up a hyper-hash `Y`
+cannot be queried, because `GxB_unpack_HyperHash` — the one call that would say — is itself
+refused as a mutation on a read-only object (§4). So "the hyper-hash state matches the policy"
+is verified as "the process-wide setting that would cause a lazy build is off", not as "no
+published object holds a hash". §4 already says the policy exists precisely because that
+internal state is unverifiable; §8's bullet should be read in that light.
+
+## 9. `unsafe` at this boundary (T-087)
+
+The container boundary is where the interesting `unsafe` lives, and the pairing invariant it
+rests on — memory loaded with `GxB_IS_READONLY` stays Rust-owned and is freed through
+`GxB_Vector_load(GrB_DEFAULT)` + `GrB_Vector_free`, never through a mismatched allocator — is
+audited site by site in [`docs/unsafe-audit.md`](../unsafe-audit.md) §C3. That document also
+records the one open soundness question at this boundary: `unsafe impl Sync for
+PublishedMatrix<T>` is justified by T-015-P's "no race observed", but §32 of
+`V0-SCAFFOLD-STATUS.md` later found a real TSan-reported reader-vs-reader race
+(`GB_nvec_nonempty_update` writing the shared matrix header) that is non-atomic on an
+**OpenMP-OFF** build. The `Sync` impl should be documented as conditional on an OpenMP-enabled
+build, or the field materialised at publication.

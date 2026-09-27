@@ -7099,3 +7099,391 @@ No new third-party dependency was added. `graphblas-sys` was added to `nodus-alg
   say the serial Rust arm beats the OpenMP GraphBLAS arm at both scales tried, which raises
   the question of whether a morsel-parallel Rust arm would beat it further; that was not
   attempted and is not claimed.
+## 38. Invariant checker (T-082), oracle framework (T-080), checkpoint fuzz (T-083), unsafe audit (T-087)
+
+Worktree lane on a detached checkout of `v0-engine` (`2499ffe`). Four verification tasks, and
+they are reported together because each one found the next one's bugs: the checker's first two
+rules were **falsified by the oracle sweep** within seconds; the checker then became the
+strongest assertion in the fuzz harness and is now a mandatory step in the checkpoint loader;
+and the fuzz harness found two real process aborts in that loader.
+
+**Headline: no divergence was found between the engine and a naive reference implementation
+over 420 op sequences and 4 compaction policies. Six real hazards were found in the checkpoint
+loader, two of them `SIGABRT` from a single flipped byte, and all six are fixed. Two of this
+lane's own invariant rules were wrong and are documented as wrong. One open soundness question
+is recorded against `crates/graphblas` for that lane's owner.**
+
+### 38.1 T-082 — `Database::check()` (`crates/nodus-core/src/check.rs`, new file)
+
+`Snapshot::check()` and `Database::check()` return a `CheckReport` listing **every** violation
+found, in discovery order — not a `bool`, not the first failure. Read-only and non-panicking:
+it makes no mutating call and never aborts on a violation, which is why it re-implements the
+three `GrB_Matrix_get_INT32` queries `PublishedMatrix::assert_invariants` already makes
+(`assert_invariants` uses `assert_eq!`, which is right at publication and wrong for an
+auditor).
+
+`Violation { kind: ViolationKind, object: String, detail: String }`; `object` is a dotted path
+like `identified["bought"].level[2].tombstones` or `vertex_allocator.slot[7]`.
+`CheckReport::{violations, of_kind, is_clean, len, assert_clean}` and a `Display` that prints
+the lot.
+
+**What it covers.**
+
+1. **Identity / generation parity (§11, §32.6).** For both allocators: the even = live /
+   odd = free-or-retired rule; agreement between that parity and the free list (a live slot is
+   never on it; an odd slot is on it unless retired at `MAX_GEN`, which is odd); no duplicate
+   free-list entries; no free-list entry past `gens.len()`; and agreement with
+   `is_live_slot(idx)` and with `resolve(Id::new_unchecked(gens[idx], idx))`.
+2. **Every level's CSR.** `Ap[0] == 0`, `Ap[last] == Ai.len() == nvals()`, per-vector
+   monotonicity, `Ap.len() == nrows + 1` when sparse and `== Ah.len() + 1` when hypersparse,
+   `Ah` strictly increasing and `< nrows`, each row's `Ai` slice **strictly** increasing
+   (so: sorted *and* duplicate-free) and `< ncols`, and `Ax.len() == Ai.len()` when non-iso.
+   Read straight off `PublishedMatrix::arena()` as Rust slices — no FFI (D-33'').
+3. **Adds and tombstones are disjoint within one level**, and the oldest level of a list
+   carries no tombstones.
+4. **No live entry references a dead slot.** Walking each level list newest-first with a
+   decided set (the same newest-wins rule `merge_levels` uses), every surviving entry's row
+   and column index must be a live slot of the relevant allocator — vertex/vertex for
+   structural and identified, vertex/hyperedge for a hyper role. Entries shadowed by a newer
+   tombstone are deliberately *not* reported: a tombstone is exactly how a vertex delete is
+   recorded, so the older add legitimately still names a dead slot until compaction drops it.
+5. **Capacity ≥ every index**: every level's `nrows`/`ncols` ≤ the relation's capacity, and
+   every level epoch ≤ the snapshot's.
+6. **Identified: matrix ↔ side tables ↔ id maps.** Every `(s, t)` cell of the merged valued
+   levels holds exactly the *representative* (last) `EdgeId` of `by_st[s][t]`; every
+   side-table pair has a live matrix cell and vice versa; `by_st` and `by_ts` hold the same
+   `(s, t, EdgeId)` multiset; every `EdgeId` in the tables resolves live against the edge
+   allocator; no pair holds an empty list.
+7. **Hyper roles mutually consistent**: every declared role has a level list, every role's
+   levels share the relation's vertex/edge dimensions, at least one role is declared.
+8. **Property columns**: every entry's slot is live and in range, and every stored `Value`
+   matches the column's committed `ColumnKind` (`Any` accepts anything by definition; `Unset`
+   accepts only `Null`).
+9. **Publication invariants (03 §8) and D-32''**: for every published matrix reachable from
+   the snapshot — including an *already-built* transpose cache — `GxB_IS_READONLY == 1`,
+   **`GxB_WILL_WAIT == 0`**, `GxB_SPARSITY_STATUS ∈ {HYPERSPARSE, SPARSE}`; and once per
+   report, the global `GxB_HYPER_HASH` must read back as `0` (disabled), via
+   `GrB_Global_get_Scalar` + `GrB_Scalar_extractElement_INT64`.
+
+**What it cannot cover — each of these is a real limit, not a to-do.**
+
+- **Nothing uncommitted.** A `WorkingSnapshot` is not a published object; `check()` only ever
+  looks at a published `Snapshot`.
+- **Whether a transpose cache is *correct*.** It checks a transpose's *shape* if one has
+  already been built (`Level::transpose_if_built`) but never forces a build — a build takes
+  the database-wide exclusive guard and does real work, which a checker must not do. So a
+  level whose column direction has never been read is checked in the row direction only.
+  (`level.rs`'s own `levels_col_via_transpose_matches_levels_col_via_mxv_across_60_seeds`
+  covers correctness; that is the right place for it.)
+- **Per-matrix hyper-hash state.** Only the *global* `GxB_HYPER_HASH` is observable. Whether
+  an individual published object has picked up a `Y` cannot be queried at all, because
+  `GxB_unpack_HyperHash` is refused as a mutation on a read-only object (03 §4). So D-32'' is
+  verified as "the setting that would cause a lazy build is off", not as "no object holds a
+  hash". 03 §8 is updated to say so.
+- **Cross-relation cascade as an obligation.** That a vertex deleted from one relation was
+  cascaded out of *every* relation is a caller obligation (`on_vertex_deleted`), not an engine
+  invariant. `check()` catches the observable consequence (rule 4) but cannot distinguish
+  "the caller forgot" from "the caller meant it".
+- **Value-level corruption.** `check()` is structural. A column holding `41` where it should
+  hold `42` is clean to it. Nothing short of a checksum catches that — see §38.3.
+- **Log and checkpoint state.** `nodus-store` owns those; `check()` is snapshot-local.
+
+**Two additive accessors in `relation.rs`**, listed here for that file's owner:
+`SideTables::edges_by_target` (private helper) and
+`PublishedIdentifiedRelation::edges_by_target` (`pub(crate)`) — the forward direction was
+already public as `edges()`, but confirming `by_st`/`by_ts` agree needs the reverse. Plus
+`pub mod check;` and one `pub use` in `lib.rs`. Nothing existing changed.
+
+13 new tests (`nodus-core` 115 → 128), including the deliberately-broken cases: a live (even)
+slot on the free list, an odd slot neither listed nor retired, a retired slot left on the free
+list, a duplicated and an out-of-range free-list entry, a vertex freed without cascading, and
+a property entry left on a freed slot. Plus 5 000 real allocate/free cycles checked clean, and
+one test asserting the report lists *every* violation rather than the first.
+
+**The `--check` pass, wired where databases are built:** the T-080 harness runs `check()` after
+**every** commit of **every** sequence; `CheckpointStore::load` runs it on every reconstructed
+snapshot; the T-083 harness runs it on every mutated checkpoint that loads.
+
+### 38.2 T-080 — one shared oracle-differential framework (`crates/nodus-oracle`, new crate)
+
+**What was consolidated, and what honestly was not.** Before this, the workspace held **nine**
+copies of a hand-rolled LCG, **five** of `alloc_vertices`, **three** of a `CommitAndReturn`
+trait, and **six** partial reference models: `Ref`/`IdRef`/`HyRef` plus three comparators in
+`nodus-core/src/snapshot.rs`'s test module (§24–§26), `RefGraph`/`RefHyper` plus
+`random_db`/`random_hyper_db` in `nodus-algo/tests/analytics.rs` (§30), round-trip
+canonicalisers in `nodus/tests/interchange.rs` (§34), `assert_equivalent` in
+`nodus-store/src/checkpoint.rs`, and private `HashMap` shadows in `relation.rs`,
+`hyper_relation.rs`, `traversal.rs`, `columns.rs` and `id.rs`. Nothing was exported; no crate
+has a `testing` feature.
+
+`crates/nodus-oracle` is now the one implementation:
+
+- **`Model`** — a naive Rust graph with the engine's semantics: live vertex slots, live
+  hyperedge slots, a structural edge `BTreeSet`, an identified parallel-edge `BTreeMap<(s,t),
+  Vec<EdgeId>>` in insertion order, per-role hyper memberships, one property column. Plain
+  `std` collections; no GraphBLAS, no levels, no tombstones, no side tables.
+- **`Rng`** — one SplitMix64, replacing the nine LCGs.
+- **`Op`/`Transaction`/`gen_transaction`** — the vocabulary T-080 asks for: add/remove vertex,
+  add/remove edge, add/remove identified edge, create/delete hyperedge, add/remove member,
+  property write/clear, commit, abort, compaction-policy change. Operands are *indices* into
+  the harness's ever-allocated lists, so a generated sequence is a printable value.
+- **`Harness`** — applies each transaction to the real `Database` and the model in lockstep
+  (the two halves sit side by side in one `apply_op` on purpose), then compares the **whole**
+  read API and runs `check()`.
+- **`Divergence`** — seed, policy, commit index, what disagreed, both answers, and the full
+  transaction list.
+
+**The pre-existing oracles were not deleted.** `snapshot.rs`, `relation.rs`,
+`hyper_relation.rs` and every `nodus-algo`/`nodus` file belong to other lanes on this branch
+and are out of this lane's edit scope. What exists now is one implementation any of those lanes
+can switch to; the duplication is still there until they do. Stated rather than claimed as
+done.
+
+**The sweep, and what it found.** `crates/nodus-oracle/tests/differential.rs`:
+
+- **100 sequences × 4 policies** (`EveryCommit`, `SizeTiered{1,2}`, `{2,3}`, `{4,4}`) × up to
+  14 transactions × up to 10 ops, verifying after every commit = **400 sequences**;
+- plus **20 deep sequences** of 40 transactions × up to 14 ops, 5 seeds × 4 policies;
+- plus coverage assertions on the same seeds, because "100 clean sequences" says nothing
+  unless the shapes were actually reached: vertex deletion, a real parallel identified edge,
+  hyperedge deletion, an aborting transaction, a property write, >1 live level, and a level
+  carrying a tombstone are each asserted to have occurred;
+- plus three targeted tests: an abort moves nothing (same epoch, byte-identical `gens`) and
+  leaves `check()` clean; slot reuse across an abort stays clean (§32.6's own case); and the
+  generator is deterministic (without which a "reproducing sequence" would not reproduce).
+
+**Engine divergences found: none.** Every comparison of `has_edge`, `neighbours_out/in`,
+`degree_out/in`, `edges_between`, `representative`, `matrix_representative`, `is_member`,
+`members`, `incident`, the live-slot set and the property column agreed with the model on
+every commit of every sequence.
+
+**Checker divergences found: two, both in this lane's own T-082 rules, both now narrowed and
+documented at the `ViolationKind`:**
+
+1. **"Every tombstone shadows an add in an older level" is false.** Falsified at seed 7 under
+   `SizeTiered{1,2}` on a hyper role. `merge_levels(.., older_levels_remain = true)` carries a
+   *winning* tombstone into the merged output while dropping the add it shadowed from the
+   merged inputs — the standard LSM rule — so the merged level legitimately holds a tombstone
+   whose add no longer exists anywhere below it. Narrowed to **"the oldest level of a list
+   carries no tombstones"**, which *is* a real invariant (a commit's own level nets its
+   write-set against the base, so a level built against an empty base has no tombstones; and
+   a full compaction drops every tombstone).
+2. **"A level list is ordered newest-first by epoch" is false.** Falsified at seed 42 under
+   `SizeTiered{1,2}` on an identified relation whose `level[1]` was epoch 8 and `level[2]`
+   epoch 11. `CompactionPolicy::next_merge` may select a run that does not start at the newest
+   level (§26), and the merged output is stamped with the *current* commit's epoch, so a
+   lower-positioned (older) level can carry a higher epoch. Narrowed to **"every level epoch ≤
+   the snapshot's epoch"**. Level order is by recency; epoch does not track it.
+
+Recording these as findings rather than quietly editing them, because the second one in
+particular is a fact about the design that is not written down anywhere else: **`Level::epoch`
+is a stamp, not an ordering key.** Anyone building on epochs (§24's "Stage 2 that depends on
+epoch values will need to persist them") should know that.
+
+### 38.3 T-083 — checkpoint-loader fuzz (`crates/nodus-store/tests/checkpoint_fuzz.rs`)
+
+**Tool: a deterministic seeded mutation harness. `cargo-fuzz` was installed and not used.**
+`cargo install cargo-fuzz` succeeds (0.13.2, `nightly-aarch64-apple-darwin`), so the choice is
+a judgement, not a failure. Four reasons, in order of weight:
+
+1. **Licence.** A `cargo-fuzz` target needs `libfuzzer-sys`, which vendors LLVM's libFuzzer;
+   that C++ source is **NCSA / Apache-2.0-with-LLVM-exception, and NCSA is not on `deny.toml`'s
+   D-01 allow-list** (Apache-2.0, MIT, BSD, Zlib, ISC, MPL-2.0, Unicode, Unlicense). Adding it
+   is a licence decision this lane was told to stop and report rather than take. **Reported
+   here.**
+2. **The loader's input is a directory tree, not a byte string.** libFuzzer mutates one
+   `&[u8]`. Both bugs actually found were *cross-file* inconsistencies, which cannot be
+   expressed as bit flips in a single buffer.
+3. **Reproducibility.** Every case is a printable `(corpus, seed, mutation)` triple.
+4. **It runs as an ordinary `cargo test`** — no nightly, no `-Zbuild-std`, alongside the other
+   `nodus-store` tests.
+
+**Corpora (4):** an empty database; a rich one (structural + identified with real parallel
+edges + a two-role hyper-relation + two typed columns + tombstones from a real vertex delete +
+a freed slot) under `EveryCommit` and under `SizeTiered{1,3}`; and a twice-saved store (so a
+supersede + GC cycle has happened).
+
+**Mutation classes (12):** bit flip, byte splat, truncation, length-field corruption
+(`u64::MAX`, 2^60, 2^48, 2^34 written over an 8-byte-aligned window), duplicated byte range
+appended, wrong 4-byte magic, wrong `FORMAT_VERSION` (0, 2, `u32::MAX`), deleted file, extra
+file, `MANIFEST` naming a missing `snap/<N>`, an extra unreferenced `snap/<N>` present, the
+whole `snap/` tree removed.
+
+**Every case must:** not panic (`catch_unwind`), finish inside 5 s, stay inside an explicit
+`MemoryLimit`, and return `Ok(None)` / `Ok(Some(_))` / a **typed** `CheckpointError` — and, the
+T-082 strengthening, **if it loads at all the snapshot must pass `check()`**.
+
+**Run: 100 000 cases** (4 corpora × 25 000; release, `--ignored`, 285 s). Plus 3 000 cases in
+the default suite. **Result: 0 panics, 0 hangs, 0 unbounded allocations, 0 silently-invalid
+loads.** Slowest case 318 ms.
+
+| outcome | count |
+|---|---:|
+| loaded, snapshot passes `check()` | 18 676 |
+| no checkpoint present | 453 |
+| `CheckpointError::Corrupt` | 41 366 |
+| `CheckpointError::Io` | 15 748 |
+| `CheckpointError::BadMagic` | 12 370 |
+| `CheckpointError::UnsupportedVersion` | 11 387 |
+
+**Six hazards found and fixed in `nodus-store`.** Four were found by reading the loader before
+running the harness; two were found by the harness and were reachable from a *single flipped
+byte*:
+
+1. `read_bytes` did `vec![0u8; len]` straight off a `u64` read from the file — a corrupted
+   length prefix was a multi-exabyte allocation, i.e. an abort, not an error.
+2. `read_u64_vec`/`read_u32_vec`/`read_identified_matrix`/`read_column`/`read_catalog` did
+   `Vec::with_capacity(len)` from the same unbounded `u64`.
+3. `decode_csr` indexed `ai[start..end]` with `Ap` values straight off disk — a slice-index
+   panic.
+4. `read_column` called `Column::set_at_index` with an index off disk, so the column allocated
+   chunks out to an arbitrary slot.
+5. **Found by the harness:** a one-byte flip in `generations` produced a generation of 2^32-1;
+   `SlotAllocator::id` → `Id::new_unchecked`'s range assert fired *inside a GraphBLAS `Drop`*
+   during unwind — a non-unwinding double panic, i.e. `SIGABRT`, not even catchable by
+   `catch_unwind`. (`load`'s catalog/image capacity agreement was also only a `debug_assert!`,
+   i.e. a panic in exactly the build the tests run in.)
+6. **Found by the harness:** a one-byte splat in `generations` killed the edge slot an
+   identified relation's side tables still named. Every file individually well-formed, the
+   whole mutually inconsistent, and the loader returned it **silently**.
+
+**The fixes**, all in `crates/nodus-store/src/checkpoint.rs`:
+
+- A new `Rd<'a>` reader: every checkpoint file is read into memory through `read_file_bounded`
+  (bounded by a `MemoryLimit`) and decoded through a cursor that knows how many bytes remain.
+  `Rd::checked_count(count, elem_size)` is the **single choke point** every length prefix now
+  passes through; it rejects a claim the file cannot back *before* any allocation.
+- `decode_csr` validates `Ap[0]`, `Ap[last]`, per-row monotonicity and every column index.
+- `checked_capacity` rejects a declared capacity outside `1..=2*max(16, slot_count)` — capacity
+  only ever doubles from 16 to cover a slot index, so that bound is a real engine invariant,
+  not a guess. Without it a corrupted capacity became a `Level`-sized `Ap` of that many words
+  at publish time.
+- `read_generations` validates `gen ≤ MAX_GEN`, free-list range and duplicates, **and §32.6's
+  even = live / odd = free parity** — the same rule `check()` enforces, now enforced at the
+  trust boundary too.
+- `read_column` rejects an entry past the restored allocator's slot count.
+- **`load` now ends in `Snapshot::check()`** and returns `Corrupt` if it is not clean. This is
+  exactly the load pipeline `05-persistence.md` §1 and the recovery pipeline §4 already
+  specify (`… → index rebuild → Database::check()`); T-082 made it real, and finding 6 made it
+  mandatory rather than advisory. Cost is O(state), on a path that is already O(state).
+- New typed error `CheckpointError::TooLarge { bytes, limit }`; new
+  `CheckpointStore::load_with_limit(ctx, MemoryLimit)`, with `load()` delegating at
+  `MemoryLimit::default()` (1 GiB).
+
+**`MemoryLimit` and `RecoveryMode::ReadOnly`, asserted:** a 32-byte limit refuses the rich
+corpus with `TooLarge` reporting the real size, and the same store loads under 64 MiB and
+checks clean; a corrupted `u64::MAX`/2^60/2^48/2^40 length field errors in **under 500 µs**
+rather than allocating; `RecoveryPlan::from_checkpoint(watermark, log, limit)` on top of a real
+loaded checkpoint replays only the post-watermark transaction, `RecoveryMode::ReadOnly` never
+invokes the apply callback (asserted on a counter, not on absence of output), and a 1-byte
+limit refuses the plan with `LogTooLarge`.
+
+**The gap this makes visible, stated plainly: the checkpoint format has no checksums.**
+`record.rs` puts CRC32C on every log record; checkpoint files carry only a 4-byte magic and a
+`u32` version. A bit flip inside a *value* payload — a column's `i64`, a matrix `Ai` entry that
+happens to stay in range — is **undetectable by construction**. The 18 676 "loaded and clean"
+cases above include such cases, and the loader is *correct* to accept them, because it has no
+way to know. This is why the harness's success path asserts `check()` cleanliness rather than
+equality with the original: silent corruption of *structure* is catchable; silent corruption of
+a *value* is not. Adding per-file CRC32C (the code already exists in this crate) is a
+`FORMAT_VERSION` bump and is **open work, not done here**. Crash injection at the real
+`fsync`/`rename` syscalls is likewise still not done (unchanged from §17/§18).
+
+### 38.4 T-087 — `unsafe` audit (`docs/unsafe-audit.md`)
+
+Full artefact: **`docs/unsafe-audit.md`**. Tally, over real code only (comment lines excluded,
+bindgen mirror counted separately):
+
+| crate | blocks | `unsafe fn` | `unsafe impl` |
+|---|---:|---:|---:|
+| `graphblas-sys` (hand-written) | 1 | 0 | 0 |
+| `graphblas` | 146 | 28 | 7 |
+| `nodus-core` | 14 | 12 | 0 |
+| `nodus-store` | 1 | 0 | 0 |
+| `nodus-algo` | 0 | 0 | 0 |
+| `nodus` | 0 (`#![forbid(unsafe_code)]`) | 0 | 0 |
+| `nodus-py` | 1 | 0 | 0 |
+| `nodus-bench` | 5 | 4 | 1 |
+| `nodus-oracle` | 0 | 0 | 0 |
+| **total** | **168** | **44** | **8** |
+
+Plus 299 `unsafe extern "C"` declarations in `graphblas-sys/src/bindings_generated.rs` (the
+committed bindgen mirror). The 8 `unsafe impl` are 6 × `Send` (`Matrix`, `Vector`, `Scalar`,
+`Descriptor`, `GxbContext`, `PublishedMatrix`), 1 × `Sync` (`PublishedMatrix`, the only one in
+the workspace) and 1 × `GlobalAlloc` (`nodus-bench`'s allocation meter).
+
+The document is organised as **eight soundness classes** — each with the invariant that makes
+it sound and *what would break it* — plus individual audits of the eight sites that belong to
+no class (the two `transmute`s, the `ptr::read` out of a `ManuallyDrop`, the
+`slice::from_raw_parts`, the GraphBLAS-`malloc` + `copy_nonoverlapping` pair, `EdgeIdRaw`'s
+null `dup_op`, this lane's own 5 blocks in `check.rs`, and bindgen's `Default` impl). Auditing
+168 blocks one at a time produces a document nobody reads; the class structure is the point.
+
+**Findings (6).** One is a real soundness issue, five are minor:
+
+- **F1 — the one real one.** `unsafe impl Sync for PublishedMatrix<T>`
+  (`container.rs:780`, comment at 692–779) justifies itself from T-015-P's "no race observed".
+  §32.2 subsequently found a real TSan-reported **reader-vs-reader** race:
+  `GB_nvec_nonempty_update` (reached from `GrB_mxv` and `GrB_Matrix_dup`) lazily computes and
+  **writes back** `A->nvec_nonempty` into the shared matrix header, and the `GB_ATOMIC_*`
+  wrappers around it expand to *nothing* when GraphBLAS is built without OpenMP. This audit's
+  position: **the `Sync` impl is sound on an OpenMP-ON build and is not sound on an OpenMP-OFF
+  build**, and the safety comment should say so (or `container::publish`/`Level::from_arenas`
+  should materialise the field once, single-threaded, before the object is shared — §32.4's
+  cheapest fix). `crates/graphblas` belongs to another lane, so this is reported, not changed.
+- **F2** — `container.rs:505–524` transmutes the `GxB_ARENA_MALLOC` out-parameter to a
+  fn-pointer without checking it is non-zero; the "option unsupported, out-param untouched"
+  case would call address 0.
+- **F3** — `container.rs:1161`'s `transmute::<i32, GrB_Info>` could be a `match`; the `unsafe`
+  would disappear. Cosmetic.
+- **F4** — `unpublish`'s `ManuallyDrop` → `ptr::read` window must contain no `?`. True today,
+  not stated.
+- **F5** — `nodus-core/src/relation.rs:701`: `EdgeIdRaw::dup_op` returns a **null
+  `GrB_BinaryOp`**, sound only because nothing calls it, while both sibling methods
+  (`matrix_build`, `vector_build`) are `unreachable!()`. `EdgeIdRaw` and `GraphBlasType` are
+  both public, so a call added in another crate would hand a null op into
+  `GrB_Matrix_build_UINT64`. Make it `unreachable!()` too. Reported for `relation.rs`'s owner.
+- **F6** — `07-build-packaging.md` §4's "FFI and the read-only container boundary are the
+  only `unsafe` regions" omits `nodus-bench`'s `#[global_allocator]` + `getrusage` (neither is
+  GraphBLAS FFI nor the container boundary) and `nodus-store`'s libc `fcntl` (FFI, but into
+  libc, with a completely different soundness argument). Corrected in that doc by this lane.
+
+**Missing `// SAFETY:` comments — 5 clippy instances across 3 sites, all in another lane's
+crates**, listed for that owner rather than edited:
+
+| site | why |
+|---|---|
+| `graphblas-sys` bindings, `bindings_generated.rs:1975` (compiled copy `$OUT_DIR/bindings.rs:1975`) — `impl Default for GxB_Container_struct` | bindgen emits no comment; warns once for the lib and once for the lib-test target |
+| `graphblas/src/lib.rs:301` — `unsafe { paste_vec_extractelement!($suffix)(..) }` | a `// SAFETY:` comment **does** exist at 298–299 but sits above the `let info =` line, and clippy's span lookup inside a macro body does not attribute it; warns twice for the same reason |
+| `graphblas/tests/matrix_ffi_roundtrip.rs:27` — `GrB_Matrix_nvals` | genuinely absent |
+
+**Fixing any of these changes the documented 10-warning clippy baseline** (4 × `&PathBuf`
+in `graphblas-sys/build.rs` + those 5 + the `matrix_ffi_roundtrip` instance, all in
+`graphblas`/`graphblas-sys`). Fixing the two `graphblas` sites takes it to 6; fixing bindgen's
+as well takes it to 4. Every "clippy identical to baseline" claim in this file would need
+re-stating. Outside those crates, **no `unsafe` block lacks a `// SAFETY:` comment** and no
+`unsafe fn` lacks either a `/// # Safety` section or a trait-level contract. One comment is
+*wrong* rather than missing: F1's.
+
+**Miri — what it ran, and what it cannot cover and why.** Miri interprets MIR and cannot
+execute a foreign function; `-Zmiri-disable-isolation` does not change that. So **every one of
+the 168 blocks in `graphblas`/`graphblas-sys`, the 9 in `relation.rs`, the 5 in `check.rs`, the
+1 in `fsync.rs` and the 1 in `nodus-py` is outside Miri's reach by construction — they *are*
+the FFI.** Miri cannot validate this workspace's `unsafe`; it can validate the pure-Rust code
+those blocks hand data to and from, which is where the index arithmetic lives. (This machine's
+default `cargo` is Homebrew's, so `cargo +nightly` does not work; the nightly toolchain's own
+`cargo-miri` is invoked directly.) Results are in `docs/unsafe-audit.md` §8.2. Not covered:
+every FFI call; `PublishedMatrix`'s `Sync` (real library + real threads — that is TSan's job,
+§32); `fsync.rs`; `nodus-py`; and every `nodus-core`/`nodus-algo`/`nodus`/`nodus-oracle` test
+that touches a relation, since all of those reach GraphBLAS transitively.
+
+**`cargo geiger` 0.13.0** installs cleanly and runs (it needs a real package, not the virtual
+workspace manifest — `cd crates/nodus && cargo geiger`). Its metric is `unsafe`
+expressions/items per crate *including transitive dependencies*, which is coarser than the
+table above and makes no soundness claim; its value is the dependency half. Full output in
+`docs/unsafe-audit.md` §8.3. Summary: the `nodus` facade itself is `:)` (0/0, with
+`#![forbid(unsafe_code)]`), `nodus-algo` 0/0, `nodus-store` 2 expressions, `nodus-core` 66
+expressions + 12 methods, `graphblas` 713 expressions + 7 impls, `graphblas-sys` 0/14 used;
+of the external dependency graph the largest contributors are `memchr` (1712/2440 expressions),
+`libc` (11/738 used) and `zmij` (612/620) via `serde_json`. Whole-graph total **3359/6538
+expressions used/found**.

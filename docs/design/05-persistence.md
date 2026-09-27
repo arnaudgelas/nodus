@@ -41,11 +41,93 @@ Rules:
 - **Orphan GC on open.** Any `snap/*` not referenced from `MANIFEST` (a crash between
   writing a checkpoint and renaming `MANIFEST`) is deleted on the next open.
 - Load (T-052) = container load of the arrays → read-only matrices → column chunks →
-  index rebuild → `Database::check()`. Timed at 10⁷ and 10⁸ edges. **Measured at 10⁶ and
-  10⁷ (section 1a); 10⁸ not attempted. `Database::check()` does not exist -- a full
-  structural comparison stands in.**
+  index rebuild → `Database::check()`. Timed at 10⁷ and 10⁸ edges. **Measured at 10⁶ and 10⁷
+  (§1a); 10⁸ not attempted.** **`Database::check()` at the end of load is built and is
+  mandatory** (T-082/T-083, 2026-09-27): `CheckpointStore::load` runs it on the reconstructed
+  snapshot and returns `CheckpointError::Corrupt` if it is not clean. It is not an optional
+  debug step — it is the only thing that catches a checkpoint whose files are each well-formed
+  but mutually inconsistent (§1c). (§1a's throughput figures were measured before `check()`
+  existed and used a full structural comparison instead, so they do not include its cost.)
 - The loader is **fuzzed** (T-083): a mutated file must error, never crash or load
-  silently wrong data.
+  silently wrong data. **Built and run** -- see §1c.
+
+## 1c. Loader fuzzing and the recovery guarantees actually demonstrated (T-083) -- built
+
+`crates/nodus-store/tests/checkpoint_fuzz.rs`. **Tool: a deterministic seeded mutation
+harness, not `cargo-fuzz`.** `cargo-fuzz` 0.13.2 installs cleanly on this machine and was
+considered; it was not used because (a) a `cargo-fuzz` target needs `libfuzzer-sys`, which
+vendors LLVM libFuzzer under NCSA / Apache-2.0-with-LLVM-exception, and **NCSA is not on
+`deny.toml`'s D-01 allow-list** -- that is a licence decision, not a test decision; (b) the
+loader's input is a *directory tree*, and the mutations that matter (a `MANIFEST` naming a
+missing `snap/<N>`, a `catalog` that disagrees with a matrix image) cannot be expressed as bit
+flips in one `&[u8]`; (c) every case here is a printable `(corpus, seed, mutation)` triple, so
+a failure reproduces; (d) it runs as an ordinary `cargo test`, no nightly, no `-Zbuild-std`.
+
+**Run: 100 000 cases** (4 corpora x 25 000 mutations; `--ignored`, release, ~285 s), plus a
+3 000-case version resident in the default suite. Corpora: an empty database; a rich one
+(structural + identified with real parallel edges + a two-role hyper-relation + two typed
+columns + tombstones + a freed slot) under `EveryCommit` and under `SizeTiered`; and a
+twice-saved store. Mutation classes: bit flip, byte splat, truncation, length-field corruption
+(`u64::MAX`, 2^60, 2^48, 2^34), duplicated record range, wrong magic, wrong `FORMAT_VERSION`,
+deleted file, extra file, `MANIFEST` naming a missing segment, `MANIFEST` with an extra
+segment present, whole `snap/` removed.
+
+**Result: 0 panics, 0 hangs, 0 unbounded allocations, 0 silently-invalid loads.** Slowest case
+318 ms (against a 5 s per-case bound). Outcome distribution over the 100 000:
+
+| outcome | count |
+|---|---:|
+| loaded, and the snapshot passes `Database::check()` | 18 676 |
+| no checkpoint present (the `MANIFEST` or `snap/` was the thing mutated away) | 453 |
+| `CheckpointError::Corrupt` | 41 366 |
+| `CheckpointError::Io` | 15 748 |
+| `CheckpointError::BadMagic` | 12 370 |
+| `CheckpointError::UnsupportedVersion` | 11 387 |
+
+**Six hazards the harness found, all fixed in `nodus-store`** (details in
+`V0-SCAFFOLD-STATUS.md` §38). Two were reachable from a *single flipped byte* and were real
+process aborts, not errors:
+
+1. A generation of 2^32-1 in `generations` made `Id::new_unchecked`'s range assert fire inside
+   a GraphBLAS `Drop` -- a non-unwinding double panic, i.e. `SIGABRT`, not even catchable.
+2. A one-byte splat in `generations` killed the edge slot an identified relation's side tables
+   still named: every file individually well-formed, the whole mutually inconsistent, and the
+   loader returned it silently. This is what made the `Database::check()` step in §1 above
+   mandatory rather than advisory.
+
+The other four were unbounded allocation from an attacker-controlled length prefix
+(`read_bytes`, `read_u64_vec`/`read_u32_vec`), a slice-index panic in `decode_csr` from
+unvalidated `Ap` values, a `Column::set_at_index` at an arbitrary index, and a
+`debug_assert!` where a typed error belonged.
+
+### Recovery guarantees actually demonstrated, and the one that is not
+
+Demonstrated, with tests:
+
+- **A mutated checkpoint always yields a typed error or a structurally valid snapshot** --
+  the 100 000-case run above.
+- **A memory bound is enforced before allocation, not after.** `CheckpointStore::load_with_limit`
+  refuses any checkpoint file over the limit with `CheckpointError::TooLarge`, and every length
+  prefix inside a file is bounded by that file's remaining bytes. A corrupted 2^60 length field
+  errors in under 500 µs instead of allocating.
+- **`RecoveryMode::ReadOnly` on top of a checkpoint's watermark never invokes the apply
+  callback**, and `RecoveryPlan::from_checkpoint` replays only post-watermark transactions
+  (`the_read_only_recovery_path_behaves_on_top_of_a_checkpoint`).
+- **`MANIFEST` by atomic rename plus orphan GC** survives a `MANIFEST` pointing at a missing
+  segment (typed `Io` error, previous state untouched) and an unreferenced extra `snap/<N>`
+  (GC'd; the real checkpoint still loads).
+
+**Not demonstrated, stated plainly:**
+
+- **The format has no checksums.** `record.rs` puts CRC32C on every log record; checkpoint
+  files carry only a 4-byte magic and a `u32` version. A bit flip inside a *value* payload
+  (a column's `i64`, a matrix's `Ai` entry that stays in range) is undetectable by
+  construction -- the 18 676 "loaded and check()-clean" cases above include such cases, and
+  the loader is correct to accept them because it has no way to know. Adding per-file CRC32C
+  (the code already exists in this crate) is a `FORMAT_VERSION` bump and is **open work**.
+- **Crash injection at the real `fsync`/`rename` syscalls** is still not done (unchanged from
+  §17/§18's own statement). The harness simulates the *result* of a crash, not the crash.
+- **Load timing at 10⁷/10⁸ edges** (T-052) is still not measured.
 
 ## 1a. What was actually built, and what T-051/T-052 measured
 
@@ -194,10 +276,10 @@ Failure handling:
   database enter `NeedsReopen` (reads continue on the last snapshot; writes refused).
   This is the fix for the livelock objection (review 4, C-11).
 - **Reopen** replays with a memory check and offers a **read-only recovery mode**, so an
-  apply-time OOM cannot loop forever on replay.
+  apply-time OOM cannot loop forever on replay. Both are built and tested (§1c).
 - **Orphan GC** as in v0.
 - Crash injection at every `fsync` and rename, plus loader fuzzing, are the WS5
-  verification items.
+  verification items. **Loader fuzzing is done (§1c); crash injection is not.**
 
 ## 5. Options recorded, not adopted
 

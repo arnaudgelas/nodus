@@ -211,8 +211,18 @@ Linux x86-64 (gcc and clang), Linux aarch64, macOS arm64. Windows deferred. Whee
 built by `scripts/build-wheel.sh`, which fails the job if the wheel is not self-contained
 (§3.1); the Linux half of that script has never run (§3.4). CI runs
 ASan/UBSan on the C build, Miri on pure-Rust crates, TSan for the shared-read test, and
-`cargo geiger` for the `unsafe` audit (T-087: FFI and the read-only container boundary
-are the only `unsafe` regions).
+`cargo geiger` for the `unsafe` audit.
+
+**T-087 is done; two corrections to the sentence this paragraph used to make.** It said "FFI
+and the read-only container boundary are the only `unsafe` regions". That is incomplete:
+`nodus-bench/src/meter.rs` is a third region (a `#[global_allocator]` and `libc::getrusage`,
+neither of which is GraphBLAS FFI nor the container boundary), and `nodus-store/src/fsync.rs`
+is FFI into **libc**, not GraphBLAS, with a completely different soundness argument (a file
+descriptor's validity rather than a `GrB_*` handle's). The full audit -- 168 hand-written
+`unsafe` blocks, 44 `unsafe fn`, 8 `unsafe impl`, each with the invariant that makes it sound
+and what would break it -- is [`docs/unsafe-audit.md`](../unsafe-audit.md). **Miri cannot
+cover any of the FFI**, which is by construction most of it; what Miri does and does not reach
+is stated there, not implied.
 
 **Sanitizers in CI, as built (`V0-SCAFFOLD-STATUS.md` §32).**
 `.github/workflows/concurrency.yml` has two jobs, both thin wrappers around shell scripts

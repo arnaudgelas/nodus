@@ -5,21 +5,23 @@
 //!
 //! # Which tool, and why
 //!
-//! **A deterministic seeded mutation harness, not `cargo-fuzz`** — although `cargo-fuzz`
-//! 0.13.2 *does* install cleanly here (`cargo install cargo-fuzz` on
-//! `nightly-aarch64-apple-darwin`), and a libFuzzer target is provided alongside this file
-//! (`fuzz/fuzz_targets/checkpoint_load.rs`) for coverage-guided byte-level exploration.
-//! This harness is the primary one because:
+//! **A deterministic seeded mutation harness, not `cargo-fuzz`.** `cargo-fuzz` 0.13.2 *does*
+//! install cleanly here (`cargo install cargo-fuzz`, `nightly-aarch64-apple-darwin`), and it
+//! was installed and considered. It was not used, for four reasons, in order of weight:
 //!
-//! 1. **The loader's input is a directory tree, not a byte string.** libFuzzer mutates one
+//! 1. **Licence.** A `cargo-fuzz` target needs `libfuzzer-sys`, which vendors LLVM's
+//!    libFuzzer; that C++ source is NCSA / Apache-2.0-with-LLVM-exception, and **NCSA is not
+//!    on `deny.toml`'s D-01 allow-list** (Apache-2.0, MIT, BSD, Zlib, ISC, MPL-2.0, Unicode,
+//!    Unlicense). Adding it is a licence decision, not a test decision, so it was not taken
+//!    unilaterally. Recorded here for whoever owns that list.
+//! 2. **The loader's input is a directory tree, not a byte string.** libFuzzer mutates one
 //!    `&[u8]`. The mutations that matter most here — a `MANIFEST` pointing at a missing or
-//!    an extra `snap/<N>`, a deleted `catalog`, a duplicated record, a `catalog` and a
-//!    matrix image that disagree — are *structural* and cannot be expressed as bit flips in
-//!    a single buffer.
-//! 2. **Reproducibility.** Every case here is `(corpus, seed, mutation)`; a failure prints
-//!    exactly that triple and `replay_case` re-runs it. A libFuzzer crash is an opaque input
-//!    file.
-//! 3. **It runs in CI as an ordinary `cargo test`**, with no nightly toolchain and no
+//!    an extra `snap/<N>`, a deleted `catalog`, a `catalog` and a matrix image that disagree
+//!    — are *structural* and cannot be expressed as bit flips in a single buffer. (Both
+//!    crashes this harness actually found were of that kind: cross-file inconsistency.)
+//! 3. **Reproducibility.** Every case here is a printable `(corpus, seed, mutation)` triple,
+//!    and a failure prints it. A libFuzzer crash is an opaque input file.
+//! 4. **It runs in CI as an ordinary `cargo test`**, with no nightly toolchain and no
 //!    `-Zbuild-std`, next to the other 41 `nodus-store` tests.
 //!
 //! # What every case must satisfy
@@ -306,12 +308,12 @@ fn gen_mutation(rng: &mut Rng, tree: &Tree) -> Mutation {
         files[0].clone()
     };
     match rng.below(12) {
-        0 | 1 | 2 => {
+        0..=2 => {
             let file = nonempty(rng, tree);
             let n = tree[&file].len();
             Mutation::BitFlip { byte: rng.below(n), bit: (rng.below(8)) as u8, file }
         }
-        3 | 4 => {
+        3..=4 => {
             let file = nonempty(rng, tree);
             let n = tree[&file].len();
             Mutation::ByteSplat {
@@ -511,7 +513,9 @@ fn typed_name(e: &CheckpointError) -> String {
 /// including when the surrounding code panics, so a genuine failure's message is never
 /// swallowed. (The first draft restored the hook by hand on each failure path and a panic
 /// from *outside* `catch_unwind` -- `materialise`'s own `expect`s -- printed nothing at all.)
-struct QuietPanics(Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>>);
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+struct QuietPanics(Option<PanicHook>);
 
 impl QuietPanics {
     fn new() -> Self {
