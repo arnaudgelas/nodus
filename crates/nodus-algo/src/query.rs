@@ -30,6 +30,7 @@
 
 use std::collections::HashSet;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nodus_core::columns::Value;
 use nodus_core::id::VertexId;
@@ -38,7 +39,35 @@ use nodus_core::traversal::{self, Direction, MaxHops, StructuralExpand};
 
 use crate::comembership;
 use crate::error::{QueryError, Result};
+use crate::frontier::{self, Expander, Scratch};
+use crate::gather;
 use crate::ir::{ComembershipForm, PlanOp, Predicate};
+
+/// **The T-026/T-027/T-029/T-031 read-path switch.**
+///
+/// `true` (the default) runs `.expand`/`.reach`/`.gather`/`.label_scan`/`.filter_mask`
+/// through the slot-indexed frontier ([`crate::frontier`]), the CSR view
+/// ([`crate::topology`]) and the batched gather ([`crate::gather`]). `false` restores the
+/// pre-existing path: `nodus_core::traversal`'s `HashSet<VertexId>` frontier and the
+/// row-at-a-time gather.
+///
+/// This exists so the oracle-differential tests are a *real* comparison of two live code
+/// paths over the same snapshot rather than a re-implementation of the old one, and so a
+/// regression can be bisected against the slow path in the field. It is process-global and
+/// deliberately coarse: the two paths are required to agree, so which one runs is never
+/// semantically observable (see [`crate::frontier`]'s module doc for the one difference, an
+/// error *wrapper*, that is).
+static FAST_READ_PATH: AtomicBool = AtomicBool::new(true);
+
+/// Enable (default) or disable the fast read path. Returns the previous setting.
+pub fn set_fast_read_path(enabled: bool) -> bool {
+    FAST_READ_PATH.swap(enabled, Ordering::Relaxed)
+}
+
+/// Whether the fast read path is currently enabled.
+pub fn fast_read_path() -> bool {
+    FAST_READ_PATH.load(Ordering::Relaxed)
+}
 
 /// Marker: the query's current result is a vertex set.
 #[derive(Debug)]
@@ -127,9 +156,16 @@ impl<'s> Query<'s, VertexSet> {
         let col = snapshot.column(column).ok_or_else(|| QueryError::UnknownColumn(column.to_string()))?;
         let verts = snapshot.vertex_allocator();
         let mut vertices = HashSet::new();
-        for (idx, value) in col.iter_entries() {
-            if predicate.matches(Some(&value)) {
+        if fast_read_path() {
+            // T-031: the predicate is compiled once, then one typed comparison per entry.
+            for idx in gather::label_scan_slots(col, &predicate) {
                 vertices.insert(verts.id_from_index(idx));
+            }
+        } else {
+            for (idx, value) in col.iter_entries() {
+                if predicate.matches(Some(&value)) {
+                    vertices.insert(verts.id_from_index(idx));
+                }
             }
         }
         Ok(Query {
@@ -165,20 +201,41 @@ impl<'s> Query<'s, VertexSet> {
     /// Set expand: one hop over `relation` (a structural or identified relation, looked up by
     /// name) in `dir`.
     pub fn expand(mut self, relation: &str, dir: Direction) -> Result<Self> {
-        let rel = lookup_expandable(self.snapshot, relation)?;
-        self.vertices = traversal::expand_frontier(rel, self.snapshot.vertex_allocator(), &self.vertices, dir)?;
+        if fast_read_path() {
+            let verts = self.snapshot.vertex_allocator();
+            let exp = Expander::lookup(self.snapshot, relation, dir)?;
+            let src = frontier::slots_of(verts, self.vertices.iter().copied())?;
+            let mut scratch = Scratch::new();
+            let out = frontier::expand_slots(std::slice::from_ref(&exp), verts, &src, &mut scratch)?;
+            self.vertices = frontier::ids_of(verts, &out).into_iter().collect();
+        } else {
+            let rel = lookup_expandable(self.snapshot, relation)?;
+            self.vertices = traversal::expand_frontier(rel, self.snapshot.vertex_allocator(), &self.vertices, dir)?;
+        }
         self.plan.push(PlanOp::Expand { relation: relation.to_string(), dir });
         Ok(self)
     }
 
     /// `Reach(current, relations, min, max)`, D-29''.
     pub fn reach(mut self, relations: &[&str], min: usize, max: MaxHops, dir: Direction) -> Result<Self> {
-        let mut refs: Vec<&dyn StructuralExpand> = Vec::with_capacity(relations.len());
-        for &name in relations {
-            refs.push(lookup_expandable(self.snapshot, name)?);
+        if fast_read_path() {
+            let verts = self.snapshot.vertex_allocator();
+            let mut exps = Vec::with_capacity(relations.len());
+            for &name in relations {
+                exps.push(Expander::lookup(self.snapshot, name, dir)?);
+            }
+            let src = frontier::slots_of(verts, self.vertices.iter().copied())?;
+            let mut scratch = Scratch::new();
+            let out = frontier::reach_slots(&exps, verts, &src, min, max, &mut scratch)?;
+            self.vertices = frontier::ids_of(verts, &out).into_iter().collect();
+        } else {
+            let mut refs: Vec<&dyn StructuralExpand> = Vec::with_capacity(relations.len());
+            for &name in relations {
+                refs.push(lookup_expandable(self.snapshot, name)?);
+            }
+            let sources: Vec<VertexId> = self.vertices.iter().copied().collect();
+            self.vertices = traversal::reach(&refs, self.snapshot.vertex_allocator(), &sources, min, max, dir)?;
         }
-        let sources: Vec<VertexId> = self.vertices.iter().copied().collect();
-        self.vertices = traversal::reach(&refs, self.snapshot.vertex_allocator(), &sources, min, max, dir)?;
         self.plan.push(PlanOp::Reach {
             relations: relations.iter().map(|s| s.to_string()).collect(),
             min,
@@ -225,13 +282,26 @@ impl<'s> Query<'s, VertexSet> {
     pub fn filter_mask(mut self, column: &str, predicate: Predicate) -> Result<Self> {
         let col = self.snapshot.column(column).ok_or_else(|| QueryError::UnknownColumn(column.to_string()))?;
         let verts = self.snapshot.vertex_allocator();
-        self.vertices.retain(|&v| {
-            let slot = match verts.resolve(v) {
-                Ok(s) => s,
-                Err(_) => return false,
-            };
-            predicate.matches(col.get(slot).as_ref())
-        });
+        if fast_read_path() {
+            // T-031: one compiled comparison per row instead of a `Predicate::matches`
+            // dispatch inside the `retain` closure.
+            let compiled = gather::CompiledPredicate::compile(&predicate);
+            self.vertices.retain(|&v| {
+                let slot = match verts.resolve(v) {
+                    Ok(s) => s,
+                    Err(_) => return false,
+                };
+                compiled.matches(col.get(slot).as_ref())
+            });
+        } else {
+            self.vertices.retain(|&v| {
+                let slot = match verts.resolve(v) {
+                    Ok(s) => s,
+                    Err(_) => return false,
+                };
+                predicate.matches(col.get(slot).as_ref())
+            });
+        }
         self.plan.push(PlanOp::FilterMask { column: column.to_string(), predicate });
         Ok(self)
     }
@@ -265,20 +335,27 @@ impl<'s> Query<'s, VertexSet> {
     /// vertex slot index for determinism (a `HashSet` has none of its own).
     pub fn gather(self, columns: &[&str]) -> Result<Query<'s, RowSet>> {
         let verts = self.snapshot.vertex_allocator();
-        let mut cols = Vec::with_capacity(columns.len());
-        for &name in columns {
-            let col = self.snapshot.column(name).ok_or_else(|| QueryError::UnknownColumn(name.to_string()))?;
-            cols.push((name, col));
-        }
-        let mut ordered: Vec<VertexId> = self.vertices.iter().copied().collect();
-        ordered.sort_by_key(|&v| verts.resolve(v).map(|s| s.index()).unwrap_or(u64::MAX));
+        let rows = if fast_read_path() {
+            // T-026: slots -> ids by shift -> one batched pass per column -> typed rows.
+            let slots = frontier::slots_of(verts, self.vertices.iter().copied())?;
+            gather::gather_batch(self.snapshot, &slots, columns)?.into_rows()
+        } else {
+            let mut cols = Vec::with_capacity(columns.len());
+            for &name in columns {
+                let col = self.snapshot.column(name).ok_or_else(|| QueryError::UnknownColumn(name.to_string()))?;
+                cols.push((name, col));
+            }
+            let mut ordered: Vec<VertexId> = self.vertices.iter().copied().collect();
+            ordered.sort_by_key(|&v| verts.resolve(v).map(|s| s.index()).unwrap_or(u64::MAX));
 
-        let mut rows = Vec::with_capacity(ordered.len());
-        for v in ordered {
-            let slot = verts.resolve(v)?;
-            let values = cols.iter().map(|(name, col)| ((*name).to_string(), col.get(slot))).collect();
-            rows.push(Row { vertex: v, values });
-        }
+            let mut rows = Vec::with_capacity(ordered.len());
+            for v in ordered {
+                let slot = verts.resolve(v)?;
+                let values = cols.iter().map(|(name, col)| ((*name).to_string(), col.get(slot))).collect();
+                rows.push(Row { vertex: v, values });
+            }
+            rows
+        };
 
         let mut plan = self.plan;
         let column_names: Vec<String> = columns.iter().map(|s| s.to_string()).collect();

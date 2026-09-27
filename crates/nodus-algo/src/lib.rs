@@ -28,6 +28,13 @@
 //!   (06 §5: analytics never pin an epoch).
 //! - [`analytics`] (T-070): native GraphBLAS BFS, connected components, PageRank, triangle
 //!   count and degree statistics on a view; weighted SSSP deferred (no weight matrices).
+//! - [`topology`] (T-027/T-029): [`topology::CsrView`], a borrowed, allocation-free,
+//!   newest-wins CSR view over a published level list, with `row_slice` (zero-copy row read)
+//!   and `expand_rows` (`(row, nbr)` morsel unroll).
+//! - [`frontier`] (T-085 §7): slot-indexed frontiers -- `k_hop`/`Reach`/expand over
+//!   `Vec<u64>` slot lists and bitset masks instead of `HashSet<VertexId>`.
+//! - [`gather`] (T-026/T-031): the batched, column-major gather pipeline and the compiled
+//!   predicate mask.
 //! - [`hyper_analytics`] (T-071): hyperdegree, s-connected components (guarded `H·Hᵀ` /
 //!   `Hᵀ·H`) and a 2-section clustering coefficient on a hyper view.
 //!
@@ -50,6 +57,8 @@
 pub mod analytics;
 pub mod comembership;
 pub mod error;
+pub mod frontier;
+pub mod gather;
 pub mod hyper_analytics;
 pub mod hyperedge;
 pub mod ir;
@@ -57,12 +66,16 @@ pub mod join;
 pub mod live_view;
 pub mod plan;
 pub mod query;
+pub mod topology;
 
 pub use analytics::{
     bfs, connected_components, degree_stats, pagerank, triangle_count, BfsResult, DegreeStats, DegreeSummary,
     PageRankOptions, PageRankResult,
 };
 pub use error::{QueryError, Result};
+pub use frontier::{expand_slots, ids_of, k_hop_slots, reach_slots, Expander, Scratch, SlotMask};
+pub use gather::{gather_batch, label_scan_slots, predicate_mask, CompiledPredicate, RowBatch};
+pub use topology::CsrView;
 pub use hyper_analytics::{hyper_clustering, hyperdegree, s_components, HyperClustering, HyperDegrees, Side};
 pub use live_view::{LiveView, SlotMap, ViewKind};
 pub use hyperedge::HyperEdgeQuery;

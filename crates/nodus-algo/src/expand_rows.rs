@@ -1,0 +1,182 @@
+//! **`ExpandRows` (T-029) and the small-frontier fast path (T-027).**
+//!
+//! `04-query-and-operators.md` §6: for binding-preserving 1–2-hop patterns the set algebra
+//! loses the pairing, so `ExpandRows` unrolls `(row, nbr)` pairs directly out of the CSR —
+//! "a Rust slice per morsel, no FFI per row" — and **above a measured crossover in `|I|`**
+//! switches to `GrB_extract A(I,:)` so OpenMP pays. Small frontiers skip vector construction
+//! entirely and read the arrays (T-027).
+//!
+//! Both arms are implemented here, both are measured by `nodus-bench readpath`, and the
+//! chosen thresholds are constants below with the measurement that set them recorded next to
+//! them. Nothing is assumed: [`ROW_EXTRACT_CROSSOVER`] and [`VXM_FRONTIER_THRESHOLD`] are the
+//! numbers this machine produced.
+//!
+//! ## The two comparisons, and why they are different questions
+//!
+//! - **T-029, `ExpandRows`**: the output is `(row, nbr)` *pairs*. The GraphBLAS arm is
+//!   `GrB_Matrix_extract(C, A, I, GrB_ALL)` into a `|I| x n` matrix followed by
+//!   `extractTuples`, which gives `(i, nbr)` with `i` an index into `I` — the pairing
+//!   survives. The Rust arm is [`crate::topology::CsrView::expand_rows`].
+//! - **T-027, small-frontier set expand**: the output is the *union* of the rows, no pairing.
+//!   The GraphBLAS arm is one `vxm` of a multi-hot frontier vector against the published
+//!   level (`ops::vxm_published`, the call `relation.rs`'s pre-D-33'' neighbour read used)
+//!   followed by `extractTuples`; the Rust arm is a loop of CSR row reads into a bitset.
+//!
+//! Both GraphBLAS arms require a **single-level** relation: `GrB_extract`/`vxm` see one
+//! matrix and know nothing about newest-wins tombstone shadowing across levels, so a
+//! multi-level relation has no correct GraphBLAS arm short of compacting first. Both
+//! functions below therefore refuse (returning `None`) unless the relation is one level, and
+//! the dispatchers fall back to Rust — which is not a limitation of this module so much as a
+//! restatement of why D-33''`s Rust merge exists at all.
+
+use graphblas::container::PublishedMatrix;
+use graphblas::{ops, Context, Matrix, Vector};
+use nodus_core::level::Level;
+
+use crate::error::Result;
+use crate::topology::CsrView;
+
+/// **T-029's measured crossover**: the frontier size `|I|` at or above which
+/// `GrB_extract A(I,:)` beats Rust CSR slicing for `(row, nbr)` unrolling.
+///
+/// `u64::MAX` means **no crossover was found**: see `docs/design/04-query-and-operators.md`
+/// §6 and `docs/V0-SCAFFOLD-STATUS.md` §37 for the sweep this machine produced. The constant
+/// is kept (rather than the GraphBLAS arm deleted) because the arm is real, tested and
+/// measured — a machine where OpenMP pays would only need this number changed.
+pub const ROW_EXTRACT_CROSSOVER: u64 = u64::MAX;
+
+/// **T-027's measured threshold**: the frontier size below which a set expand reads the
+/// Rust-owned arrays directly instead of building a `GrB_Vector` and calling `vxm`.
+///
+/// Set from the sweep in `docs/V0-SCAFFOLD-STATUS.md` §37.
+pub const VXM_FRONTIER_THRESHOLD: u64 = u64::MAX;
+
+/// `(row, nbr)` pairs for `rows`, choosing the arm by `|rows|` against
+/// [`ROW_EXTRACT_CROSSOVER`]. `level` is the relation's single level when it has exactly one
+/// (enabling the GraphBLAS arm) and `None` otherwise.
+pub fn expand_rows(
+    view: &CsrView<'_>,
+    level: Option<&Level<bool>>,
+    rows: &[u64],
+    out: &mut Vec<(u64, u64)>,
+) -> Result<()> {
+    if (rows.len() as u64) >= ROW_EXTRACT_CROSSOVER {
+        if let Some(l) = level {
+            return expand_rows_extract(l, rows, out);
+        }
+    }
+    view.expand_rows(rows, out);
+    Ok(())
+}
+
+/// **The GraphBLAS arm of T-029**: `C = A(I, :)` then `extractTuples`, remapping `C`'s row
+/// index back through `I`. Correct only for a single level (see the module doc).
+pub fn expand_rows_extract(level: &Level<bool>, rows: &[u64], out: &mut Vec<(u64, u64)>) -> Result<()> {
+    let ctx = Context::new();
+    let ncols = level.ncols();
+    let mut c = Matrix::<bool>::new(&ctx, rows.len().max(1) as u64, ncols.max(1))?;
+    extract_rows_raw(&mut c, level.adds(), rows, ncols)?;
+    c.wait()?;
+    let (i, j, _) = c.extract_tuples()?;
+    out.reserve(i.len());
+    for (a, b) in i.into_iter().zip(j) {
+        out.push((rows[a as usize], b));
+    }
+    Ok(())
+}
+
+/// `C = A(I, :)` with `A` a **published** (read-only) matrix.
+///
+/// `graphblas::ops::extract` takes an owned `&Matrix<T>`; the levels a snapshot holds are
+/// `PublishedMatrix<T>`, and the only other way to get one is `dup_to_owned`, which is an
+/// O(nnz) copy *and* is documented as unsafe to race against other GraphBLAS work. So this
+/// is the same `*_published` shape `graphblas::ops` already uses for `mxv`/`vxm`
+/// (`mxv_published`/`vxm_published`), written here because `crates/graphblas` is another
+/// lane's file.
+///
+/// SAFETY: `GrB_Matrix_extract` takes `A` as an **input** operand only — the same role
+/// `mxv_published`/`vxm_published` pass a published matrix in, and the same role T-015-P's
+/// TSan harness exercised (`mxm`/`mxv`/`vxm`/transpose-as-input/`extractTuples` against one
+/// shared read-only matrix, zero races). `C` is a private, exclusively-owned `Matrix` created
+/// by this call's caller; `rows` is a live slice for the duration of the call;
+/// `ffi::GrB_ALL` is the library's own static "every index" marker, read-only. Nothing here
+/// mutates the published matrix, and no container publish/unpublish/dup lifecycle call is
+/// made, so the T-034 guard hazard does not apply.
+fn extract_rows_raw(
+    c: &mut Matrix<bool>,
+    a: &PublishedMatrix<bool>,
+    rows: &[u64],
+    ncols: u64,
+) -> Result<()> {
+    let info = unsafe {
+        graphblas_sys::GrB_Matrix_extract(
+            c.as_raw(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            a.as_raw(),
+            rows.as_ptr(),
+            rows.len() as u64,
+            graphblas_sys::GrB_ALL,
+            ncols,
+            std::ptr::null_mut(),
+        )
+    };
+    if info == graphblas_sys::GrB_Info::GrB_SUCCESS {
+        Ok(())
+    } else {
+        Err(crate::error::QueryError::GraphBlas(graphblas::GraphBlasError(info)))
+    }
+}
+
+/// **The GraphBLAS arm of T-027**: the union of `rows`' out-neighbours via one multi-hot
+/// `vxm` against the published level, sorted ascending. Correct only for a single level.
+pub fn expand_union_vxm(level: &Level<bool>, rows: &[u64]) -> Result<Vec<u64>> {
+    let ctx = Context::new();
+    let n = level.nrows().max(1);
+    let m = level.ncols().max(1);
+    let mut u = Vector::<bool>::new(&ctx, n)?;
+    let vals = vec![true; rows.len()];
+    u.build(rows, &vals)?;
+    u.wait()?;
+    let mut w = Vector::<bool>::new(&ctx, m)?;
+    let semiring = ops::Semiring::lor_land_bool(&ctx);
+    ops::vxm_published(&mut w, None, None, semiring, &u, level.adds(), None)?;
+    w.wait()?;
+    let (idx, _) = w.extract_tuples()?;
+    Ok(idx)
+}
+
+/// The Rust arm of T-027: the union of `rows`' out-neighbours, read straight off the arrays.
+pub fn expand_union_rust(view: &CsrView<'_>, rows: &[u64], cap: u64) -> Vec<u64> {
+    let mut mask = vec![0u64; (cap as usize).div_ceil(64)];
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    for &r in rows {
+        buf.clear();
+        view.row_into(r, &mut buf);
+        for &w in &buf {
+            let wi = (w >> 6) as usize;
+            if wi >= mask.len() {
+                mask.resize(wi + 1, 0);
+            }
+            let bit = 1u64 << (w & 63);
+            if mask[wi] & bit == 0 {
+                mask[wi] |= bit;
+                out.push(w);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// The union of `rows`' out-neighbours, choosing the arm by `|rows|` against
+/// [`VXM_FRONTIER_THRESHOLD`].
+pub fn expand_union(view: &CsrView<'_>, level: Option<&Level<bool>>, rows: &[u64], cap: u64) -> Result<Vec<u64>> {
+    if (rows.len() as u64) >= VXM_FRONTIER_THRESHOLD {
+        if let Some(l) = level {
+            return expand_union_vxm(l, rows);
+        }
+    }
+    Ok(expand_union_rust(view, rows, cap))
+}
