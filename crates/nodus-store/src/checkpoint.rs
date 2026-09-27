@@ -125,7 +125,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use graphblas::Context;
@@ -168,6 +168,16 @@ pub enum CheckpointError {
     },
     /// A file was structurally too short/inconsistent to decode (e.g. truncated mid-array).
     Corrupt(String),
+    /// A checkpoint file, or the checkpoint as a whole, is larger than the caller's
+    /// [`crate::recovery::MemoryLimit`] allows to be read into memory. T-083: a corrupted
+    /// length field must never turn into an unbounded allocation, and a genuinely huge but
+    /// well-formed checkpoint must be refused rather than OOM the process.
+    TooLarge {
+        /// How many bytes the load would have needed.
+        bytes: u64,
+        /// The limit in force.
+        limit: u64,
+    },
     /// A binary-edge relation operation failed while rebuilding it from a checkpoint.
     Relation(RelationError),
     /// A hyper-relation operation failed while rebuilding it from a checkpoint.
@@ -190,6 +200,10 @@ impl fmt::Display for CheckpointError {
                  knows versions up to {max_known})"
             ),
             CheckpointError::Corrupt(msg) => write!(f, "corrupt checkpoint file: {msg}"),
+            CheckpointError::TooLarge { bytes, limit } => write!(
+                f,
+                "checkpoint needs {bytes} bytes of memory, over the {limit}-byte limit"
+            ),
             CheckpointError::Relation(e) => write!(f, "relation error: {e}"),
             CheckpointError::HyperRelation(e) => write!(f, "hyper-relation error: {e}"),
             CheckpointError::Snapshot(e) => write!(f, "snapshot error: {e}"),
@@ -223,6 +237,83 @@ impl From<SnapshotError> for CheckpointError {
 /// Convenience alias for a `Result` with [`CheckpointError`] as the error type.
 pub type Result<T> = std::result::Result<T, CheckpointError>;
 
+/// The smallest capacity any relation kind is ever created with
+/// (`nodus_core::relation::INITIAL_CAPACITY` and the two hyper-relation equivalents are all
+/// 16). Used by [`checked_capacity`] to bound a checkpoint's declared dimensions.
+const MIN_CAPACITY: u64 = 16;
+
+/// T-083: a whole checkpoint file, read from an in-memory slice with every length prefix
+/// bounded by the bytes actually remaining.
+///
+/// Before this, every reader was a `BufReader<File>` and every length-prefixed field did
+/// `vec![0u8; len]` / `Vec::with_capacity(len)` straight off an attacker-controlled `u64`.
+/// A single flipped byte in a length field was an instant multi-exabyte allocation -- an
+/// abort, not an error. Reading the file into memory first (it is already bounded by what is
+/// on disk, and by [`CheckpointStore::load_with_limit`]'s memory limit) makes
+/// "bytes remaining" a real quantity every decoder can check against.
+struct Rd<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    /// For error messages.
+    what: String,
+}
+
+impl<'a> Rd<'a> {
+    fn new(buf: &'a [u8], what: impl Into<String>) -> Self {
+        Rd { buf, pos: 0, what: what.into() }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn corrupt(&self, msg: impl std::fmt::Display) -> CheckpointError {
+        CheckpointError::Corrupt(format!("{}: {msg}", self.what))
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if n > self.remaining() {
+            return Err(self.corrupt(format!(
+                "truncated: need {n} more bytes at offset {}, {} remain",
+                self.pos,
+                self.remaining()
+            )));
+        }
+        let out = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+
+    /// A length prefix of `count` elements of `elem` bytes each, rejected unless the bytes
+    /// are actually there. This is the single choke point T-083 exists to install.
+    fn checked_count(&self, count: u64, elem: usize) -> Result<usize> {
+        let need = count.saturating_mul(elem as u64);
+        if need > self.remaining() as u64 {
+            return Err(self.corrupt(format!(
+                "length prefix claims {count} elements of {elem} bytes ({need} bytes) but \
+                 only {} bytes remain",
+                self.remaining()
+            )));
+        }
+        Ok(count as usize)
+    }
+}
+
+/// A relation capacity read off disk, validated. Capacity only ever grows by doubling from
+/// [`MIN_CAPACITY`] until it covers a slot index, so a genuine capacity is always less than
+/// `2 * max(MIN_CAPACITY, slot_count)`. A corrupted one would otherwise become a
+/// `Level`-sized `Ap` array of that many words at publish time.
+fn checked_capacity(what: &str, capacity: u64, slot_count: u64) -> Result<u64> {
+    let bound = slot_count.max(MIN_CAPACITY).saturating_mul(2);
+    if capacity == 0 || capacity > bound {
+        return Err(CheckpointError::Corrupt(format!(
+            "{what}: capacity {capacity} is not in 1..={bound} for an allocator with \
+             {slot_count} slots"
+        )));
+    }
+    Ok(capacity)
+}
+
 // -----------------------------------------------------------------------------------------
 // Wire format primitives: fixed-width little-endian integers, length-prefixed byte strings.
 // No external (de)serialization crate -- see the module doc comment's "Compression" section
@@ -237,9 +328,8 @@ mod wire {
         w.write_all(&version.to_le_bytes())
     }
 
-    pub fn read_header(r: &mut impl Read, expected_magic: [u8; 4]) -> Result<u32> {
-        let mut magic = [0u8; 4];
-        r.read_exact(&mut magic)?;
+    pub fn read_header(r: &mut Rd<'_>, expected_magic: [u8; 4]) -> Result<u32> {
+        let magic: [u8; 4] = r.take(4)?.try_into().expect("took exactly 4 bytes");
         if magic != expected_magic {
             return Err(CheckpointError::BadMagic {
                 expected: expected_magic,
@@ -259,57 +349,47 @@ mod wire {
     pub fn write_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
         w.write_all(&v.to_le_bytes())
     }
-    pub fn read_u32(r: &mut impl Read) -> io::Result<u32> {
-        let mut b = [0u8; 4];
-        r.read_exact(&mut b)?;
-        Ok(u32::from_le_bytes(b))
+    pub fn read_u32(r: &mut Rd<'_>) -> Result<u32> {
+        Ok(u32::from_le_bytes(r.take(4)?.try_into().expect("took exactly 4 bytes")))
     }
     pub fn write_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
         w.write_all(&v.to_le_bytes())
     }
-    pub fn read_u64(r: &mut impl Read) -> io::Result<u64> {
-        let mut b = [0u8; 8];
-        r.read_exact(&mut b)?;
-        Ok(u64::from_le_bytes(b))
+    pub fn read_u64(r: &mut Rd<'_>) -> Result<u64> {
+        Ok(u64::from_le_bytes(r.take(8)?.try_into().expect("took exactly 8 bytes")))
     }
     pub fn write_i64(w: &mut impl Write, v: i64) -> io::Result<()> {
         w.write_all(&v.to_le_bytes())
     }
-    pub fn read_i64(r: &mut impl Read) -> io::Result<i64> {
-        let mut b = [0u8; 8];
-        r.read_exact(&mut b)?;
-        Ok(i64::from_le_bytes(b))
+    pub fn read_i64(r: &mut Rd<'_>) -> Result<i64> {
+        Ok(i64::from_le_bytes(r.take(8)?.try_into().expect("took exactly 8 bytes")))
     }
     pub fn write_f64(w: &mut impl Write, v: f64) -> io::Result<()> {
         w.write_all(&v.to_le_bytes())
     }
-    pub fn read_f64(r: &mut impl Read) -> io::Result<f64> {
-        let mut b = [0u8; 8];
-        r.read_exact(&mut b)?;
-        Ok(f64::from_le_bytes(b))
+    pub fn read_f64(r: &mut Rd<'_>) -> Result<f64> {
+        Ok(f64::from_le_bytes(r.take(8)?.try_into().expect("took exactly 8 bytes")))
     }
     pub fn write_bool(w: &mut impl Write, v: bool) -> io::Result<()> {
         w.write_all(&[v as u8])
     }
-    pub fn read_bool(r: &mut impl Read) -> io::Result<bool> {
-        let mut b = [0u8; 1];
-        r.read_exact(&mut b)?;
-        Ok(b[0] != 0)
+    pub fn read_bool(r: &mut Rd<'_>) -> Result<bool> {
+        Ok(r.take(1)?[0] != 0)
     }
     pub fn write_bytes(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
         write_u64(w, bytes.len() as u64)?;
         w.write_all(bytes)
     }
-    pub fn read_bytes(r: &mut impl Read) -> io::Result<Vec<u8>> {
-        let len = read_u64(r)? as usize;
-        let mut buf = vec![0u8; len];
-        r.read_exact(&mut buf)?;
-        Ok(buf)
+    /// T-083: the length is bounded by the bytes actually remaining before any allocation.
+    pub fn read_bytes(r: &mut Rd<'_>) -> Result<Vec<u8>> {
+        let raw = read_u64(r)?;
+        let len = r.checked_count(raw, 1)?;
+        Ok(r.take(len)?.to_vec())
     }
     pub fn write_str(w: &mut impl Write, s: &str) -> io::Result<()> {
         write_bytes(w, s.as_bytes())
     }
-    pub fn read_str(r: &mut impl Read) -> Result<String> {
+    pub fn read_str(r: &mut Rd<'_>) -> Result<String> {
         let bytes = read_bytes(r)?;
         String::from_utf8(bytes)
             .map_err(|e| CheckpointError::Corrupt(format!("string is not valid UTF-8: {e}")))
@@ -321,8 +401,11 @@ mod wire {
         }
         Ok(())
     }
-    pub fn read_u64_vec(r: &mut impl Read) -> io::Result<Vec<u64>> {
-        let len = read_u64(r)? as usize;
+    /// T-083: bounded before `Vec::with_capacity`, so a corrupted length is an error and
+    /// not an allocation.
+    pub fn read_u64_vec(r: &mut Rd<'_>) -> Result<Vec<u64>> {
+        let raw = read_u64(r)?;
+        let len = r.checked_count(raw, 8)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(read_u64(r)?);
@@ -336,8 +419,10 @@ mod wire {
         }
         Ok(())
     }
-    pub fn read_u32_vec(r: &mut impl Read) -> io::Result<Vec<u32>> {
-        let len = read_u64(r)? as usize;
+    /// T-083: bounded before `Vec::with_capacity`.
+    pub fn read_u32_vec(r: &mut Rd<'_>) -> Result<Vec<u32>> {
+        let raw = read_u64(r)?;
+        let len = r.checked_count(raw, 4)?;
         let mut out = Vec::with_capacity(len);
         for _ in 0..len {
             out.push(read_u32(r)?);
@@ -363,16 +448,42 @@ fn build_csr(nrows: u64, mut pairs: Vec<(u64, u64)>) -> (Vec<u64>, Vec<u64>) {
 }
 
 /// Reverses [`build_csr`]: expands a dense `(Ap, Ai)` pair back into `(row, col)` pairs.
-fn decode_csr(ap: &[u64], ai: &[u64]) -> Vec<(u64, u64)> {
+///
+/// T-083: every `Ap` value read off disk is validated before it is used as a slice index.
+/// The previous version indexed `ai[start..end]` directly, so a single flipped byte in `Ap`
+/// was a panic (slice index out of range), not an error.
+fn decode_csr(what: &str, ap: &[u64], ai: &[u64], ncols: u64) -> Result<Vec<(u64, u64)>> {
+    if ap.first().copied().unwrap_or(0) != 0 {
+        return Err(CheckpointError::Corrupt(format!("{what}: Ap[0] != 0")));
+    }
+    if ap.last().copied().unwrap_or(0) != ai.len() as u64 {
+        return Err(CheckpointError::Corrupt(format!(
+            "{what}: Ap[last] = {:?} but Ai has {} entries",
+            ap.last(),
+            ai.len()
+        )));
+    }
     let mut out = Vec::with_capacity(ai.len());
     for row in 0..ap.len().saturating_sub(1) {
-        let start = ap[row] as usize;
-        let end = ap[row + 1] as usize;
-        for &col in &ai[start..end] {
+        let start = ap[row];
+        let end = ap[row + 1];
+        if end < start || end > ai.len() as u64 {
+            return Err(CheckpointError::Corrupt(format!(
+                "{what}: Ap is not monotone in range at row {row}: {start} then {end} \
+                 (Ai has {} entries)",
+                ai.len()
+            )));
+        }
+        for &col in &ai[start as usize..end as usize] {
+            if col >= ncols {
+                return Err(CheckpointError::Corrupt(format!(
+                    "{what}: column index {col} >= ncols {ncols}"
+                )));
+            }
             out.push((row as u64, col));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Writes a BOOL matrix image from its complete, newest-wins `(row, col)` entry set (what
@@ -388,21 +499,29 @@ fn write_bool_matrix(path: &Path, nrows: u64, pairs: Vec<(u64, u64)>) -> Result<
     Ok(())
 }
 
-/// Reads a `.grbmat` file back into `(nrows, entries)`.
-fn read_bool_matrix(path: &Path) -> Result<(u64, Vec<(u64, u64)>)> {
-    let mut r = BufReader::new(File::open(path)?);
+/// Reads a `.grbmat` file back into `(nrows, entries)`, with `expect_nrows`/`ncols` from the
+/// (already validated) catalog: a matrix image whose own `nrows` disagrees with the catalog
+/// is corrupt, not a `debug_assert!`.
+fn read_bool_matrix(path: &Path, expect_nrows: u64, ncols: u64, limit: u64) -> Result<Vec<(u64, u64)>> {
+    let bytes = read_file_bounded(path, limit)?;
+    let mut r = Rd::new(&bytes, format!("matrix image {path:?}"));
     read_header(&mut r, MAGIC_BOOL_MATRIX)?;
     let nrows = read_u64(&mut r)?;
+    if nrows != expect_nrows {
+        return Err(r.corrupt(format!(
+            "image declares {nrows} rows but the catalog declares {expect_nrows}"
+        )));
+    }
     let ap = read_u64_vec(&mut r)?;
     let ai = read_u64_vec(&mut r)?;
-    if ap.len() != nrows as usize + 1 {
-        return Err(CheckpointError::Corrupt(format!(
-            "matrix image {path:?}: Ap has {} entries, expected {}",
+    if ap.len() as u64 != nrows + 1 {
+        return Err(r.corrupt(format!(
+            "Ap has {} entries, expected {}",
             ap.len(),
             nrows + 1
         )));
     }
-    Ok((nrows, decode_csr(&ap, &ai)))
+    decode_csr(&r.what, &ap, &ai, ncols)
 }
 
 fn write_identified_matrix(path: &Path, edges: impl Iterator<Item = (u64, u64, EdgeId)>) -> Result<()> {
@@ -419,15 +538,20 @@ fn write_identified_matrix(path: &Path, edges: impl Iterator<Item = (u64, u64, E
     Ok(())
 }
 
-fn read_identified_matrix(path: &Path) -> Result<Vec<(u64, u64, EdgeId)>> {
-    let mut r = BufReader::new(File::open(path)?);
+fn read_identified_matrix(path: &Path, capacity: u64, limit: u64) -> Result<Vec<(u64, u64, EdgeId)>> {
+    let bytes = read_file_bounded(path, limit)?;
+    let mut r = Rd::new(&bytes, format!("identified image {path:?}"));
     read_header(&mut r, MAGIC_IDENTIFIED)?;
-    let n = read_u64(&mut r)? as usize;
+    let raw_n = read_u64(&mut r)?;
+    let n = r.checked_count(raw_n, 24)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let s = read_u64(&mut r)?;
         let t = read_u64(&mut r)?;
         let raw = read_u64(&mut r)?;
+        if s >= capacity || t >= capacity {
+            return Err(r.corrupt(format!("edge ({s}, {t}) is outside capacity {capacity}")));
+        }
         out.push((s, t, EdgeId::from_raw(raw)));
     }
     Ok(out)
@@ -472,9 +596,8 @@ fn write_value(w: &mut impl Write, value: &Value) -> io::Result<()> {
     }
 }
 
-fn read_value(r: &mut impl Read) -> Result<Value> {
-    let mut tag = [0u8; 1];
-    r.read_exact(&mut tag)?;
+fn read_value(r: &mut Rd<'_>) -> Result<Value> {
+    let tag = [r.take(1)?[0]];
     Ok(match tag[0] {
         VALUE_TAG_BOOL => Value::Bool(read_bool(r)?),
         VALUE_TAG_I64 => Value::I64(read_i64(r)?),
@@ -499,13 +622,24 @@ fn write_column(path: &Path, column: &Column) -> Result<()> {
     Ok(())
 }
 
-fn read_column(path: &Path) -> Result<Column> {
-    let mut r = BufReader::new(File::open(path)?);
+/// Reads a `.col` file. `max_slot` is the vertex allocator's slot count: a column entry at
+/// a slot the allocator never handed out is corrupt, and -- T-083 -- would otherwise make
+/// `Column::set_at_index` allocate chunks all the way out to that index.
+fn read_column(path: &Path, max_slot: u64, limit: u64) -> Result<Column> {
+    let bytes = read_file_bounded(path, limit)?;
+    let mut r = Rd::new(&bytes, format!("column {path:?}"));
     read_header(&mut r, MAGIC_COLUMN)?;
-    let n = read_u64(&mut r)?;
+    let raw_n = read_u64(&mut r)?;
+    // The smallest an entry can be is 8 bytes of index + 1 tag byte + 1 payload byte.
+    let n = r.checked_count(raw_n, 10)?;
     let mut column = Column::new();
     for _ in 0..n {
         let idx = read_u64(&mut r)?;
+        if idx >= max_slot {
+            return Err(r.corrupt(format!(
+                "entry at slot {idx}, but the vertex allocator has only {max_slot} slots"
+            )));
+        }
         let value = read_value(&mut r)?;
         column.set_at_index(idx, value);
     }
@@ -578,11 +712,15 @@ fn write_catalog(path: &Path, catalog: &Catalog) -> Result<()> {
     Ok(())
 }
 
-fn read_catalog(path: &Path) -> Result<Catalog> {
-    let mut r = BufReader::new(File::open(path)?);
+fn read_catalog(path: &Path, limit: u64) -> Result<Catalog> {
+    let bytes = read_file_bounded(path, limit)?;
+    let mut r = Rd::new(&bytes, format!("catalog {path:?}"));
     read_header(&mut r, MAGIC_CATALOG)?;
 
-    let n = read_u64(&mut r)?;
+    // The smallest a catalog record can be is an 8-byte empty-string length plus 8 bytes of
+    // capacity; bounding every count by that is enough to make each `with_capacity` safe.
+    let raw = read_u64(&mut r)?;
+    let n = r.checked_count(raw, 16)? as u64;
     let mut structural = Vec::with_capacity(n as usize);
     for _ in 0..n {
         let name = read_str(&mut r)?;
@@ -590,7 +728,8 @@ fn read_catalog(path: &Path) -> Result<Catalog> {
         structural.push(StructuralEntry { name, capacity });
     }
 
-    let n = read_u64(&mut r)?;
+    let raw = read_u64(&mut r)?;
+    let n = r.checked_count(raw, 16)? as u64;
     let mut identified = Vec::with_capacity(n as usize);
     for _ in 0..n {
         let name = read_str(&mut r)?;
@@ -598,11 +737,13 @@ fn read_catalog(path: &Path) -> Result<Catalog> {
         identified.push(IdentifiedEntry { name, capacity });
     }
 
-    let n = read_u64(&mut r)?;
+    let raw = read_u64(&mut r)?;
+    let n = r.checked_count(raw, 32)? as u64;
     let mut hyper = Vec::with_capacity(n as usize);
     for _ in 0..n {
         let name = read_str(&mut r)?;
-        let n_roles = read_u64(&mut r)?;
+        let raw = read_u64(&mut r)?;
+    let n_roles = r.checked_count(raw, 8)? as u64;
         let mut roles = Vec::with_capacity(n_roles as usize);
         for _ in 0..n_roles {
             roles.push(read_str(&mut r)?);
@@ -617,7 +758,8 @@ fn read_catalog(path: &Path) -> Result<Catalog> {
         });
     }
 
-    let n = read_u64(&mut r)?;
+    let raw = read_u64(&mut r)?;
+    let n = r.checked_count(raw, 8)? as u64;
     let mut columns = Vec::with_capacity(n as usize);
     for _ in 0..n {
         columns.push(read_str(&mut r)?);
@@ -646,17 +788,44 @@ fn write_generations(
     Ok(())
 }
 
-fn read_generations(path: &Path) -> Result<(VertexSlotAllocator, EdgeSlotAllocator)> {
-    let mut r = BufReader::new(File::open(path)?);
+fn read_generations(path: &Path, limit: u64) -> Result<(VertexSlotAllocator, EdgeSlotAllocator)> {
+    let bytes = read_file_bounded(path, limit)?;
+    let mut r = Rd::new(&bytes, format!("generations {path:?}"));
     read_header(&mut r, MAGIC_GENERATIONS)?;
     let v_gens = read_u32_vec(&mut r)?;
     let v_free = read_u64_vec(&mut r)?;
     let e_gens = read_u32_vec(&mut r)?;
     let e_free = read_u64_vec(&mut r)?;
+    // A free-list entry naming a slot the `gens` vector does not have would make
+    // `SlotAllocator::allocate` index out of bounds later. Reject it here.
+    for (what, gens, free) in [
+        ("vertex", &v_gens, &v_free),
+        ("edge", &e_gens, &e_free),
+    ] {
+        for &idx in free.iter() {
+            if idx as usize >= gens.len() {
+                return Err(r.corrupt(format!(
+                    "{what} free list names slot {idx} but only {} slots exist",
+                    gens.len()
+                )));
+            }
+        }
+    }
     Ok((
         SlotAllocator::from_parts(v_gens, v_free),
         SlotAllocator::from_parts(e_gens, e_free),
     ))
+}
+
+/// Read a whole checkpoint file into memory, refusing anything over `limit`. T-083: this is
+/// the only place a checkpoint file's bytes enter the process, so it is the only place a
+/// memory bound has to be enforced.
+fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > limit {
+        return Err(CheckpointError::TooLarge { bytes: meta.len(), limit });
+    }
+    Ok(fs::read(path)?)
 }
 
 /// Writes `content` to a temporary file in `dir` and atomically renames it to `final_name`
@@ -694,7 +863,7 @@ fn encode_manifest(data: ManifestData) -> Vec<u8> {
 }
 
 fn decode_manifest(bytes: &[u8]) -> Result<ManifestData> {
-    let mut r = bytes;
+    let mut r = Rd::new(bytes, "MANIFEST");
     read_header(&mut r, MAGIC_MANIFEST)?;
     let snapshot_id = read_u64(&mut r)?;
     let watermark_txn_id = read_u64(&mut r)?;
@@ -774,7 +943,8 @@ impl CheckpointStore {
         if !path.exists() {
             return Ok(None);
         }
-        let bytes = fs::read(&path)?;
+        // A 24-byte file; anything bigger is not a MANIFEST this build wrote.
+        let bytes = read_file_bounded(&path, 4096)?;
         Ok(Some(decode_manifest(&bytes)?))
     }
 
@@ -886,50 +1056,84 @@ impl CheckpointStore {
     /// live [`nodus_core::snapshot::Database::commit`] goes through). Returns `Ok(None)` if
     /// no checkpoint has ever been saved to this store (no `MANIFEST` yet).
     pub fn load(&self, ctx: &Context) -> Result<Option<LoadedCheckpoint>> {
+        self.load_with_limit(ctx, crate::recovery::MemoryLimit::default())
+    }
+
+    /// [`Self::load`] with an explicit memory bound (T-083). No single checkpoint file may
+    /// exceed `limit` bytes, and no length prefix inside one may claim more bytes than that
+    /// file actually has. A mutated checkpoint therefore produces a typed
+    /// [`CheckpointError`] -- `BadMagic`, `UnsupportedVersion`, `Corrupt`, `TooLarge` or
+    /// `Io` -- and never a panic, a hang, or an unbounded allocation.
+    pub fn load_with_limit(
+        &self,
+        ctx: &Context,
+        limit: crate::recovery::MemoryLimit,
+    ) -> Result<Option<LoadedCheckpoint>> {
+        let limit = limit.0;
         let Some(manifest) = self.read_manifest()? else {
             return Ok(None);
         };
         let dir = self.snap_dir(manifest.snapshot_id);
-        let catalog = read_catalog(&dir.join("catalog"))?;
-        let (vertex_allocator, edge_allocator) = read_generations(&dir.join("generations"))?;
+        let catalog = read_catalog(&dir.join("catalog"), limit)?;
+        let (vertex_allocator, edge_allocator) = read_generations(&dir.join("generations"), limit)?;
+        let v_slots = vertex_allocator.slot_count() as u64;
+        let e_slots = edge_allocator.slot_count() as u64;
 
         let mut working = WorkingSnapshot::empty();
         *working.vertex_allocator_mut() = vertex_allocator;
         *working.edge_allocator_mut() = edge_allocator;
 
         for entry in &catalog.structural {
-            let (nrows, pairs) = read_bool_matrix(&dir.join("rel").join(format!("{}.grbmat", entry.name)))?;
-            debug_assert_eq!(nrows, entry.capacity, "catalog/matrix-image capacity mismatch");
-            let rel = StructuralRelation::from_entries(ctx, entry.capacity, pairs)?;
+            let cap = checked_capacity(&format!("structural {:?}", entry.name), entry.capacity, v_slots)?;
+            let pairs = read_bool_matrix(
+                &dir.join("rel").join(format!("{}.grbmat", entry.name)),
+                cap,
+                cap,
+                limit,
+            )?;
+            let rel = StructuralRelation::from_entries(ctx, cap, pairs)?;
             working.insert_structural(entry.name.clone(), rel)?;
         }
 
         for entry in &catalog.identified {
-            let triples = read_identified_matrix(&dir.join("rel").join(format!("{}.idmat", entry.name)))?;
-            let rel = IdentifiedRelation::from_edges(ctx, entry.capacity, triples)?;
+            let cap = checked_capacity(&format!("identified {:?}", entry.name), entry.capacity, v_slots)?;
+            let triples = read_identified_matrix(
+                &dir.join("rel").join(format!("{}.idmat", entry.name)),
+                cap,
+                limit,
+            )?;
+            let rel = IdentifiedRelation::from_edges(ctx, cap, triples)?;
             working.insert_identified(entry.name.clone(), rel)?;
         }
 
         for entry in &catalog.hyper {
+            let vcap = checked_capacity(
+                &format!("hyper {:?} vertex", entry.name),
+                entry.vertex_capacity,
+                v_slots,
+            )?;
+            let ecap = checked_capacity(
+                &format!("hyper {:?} edge", entry.name),
+                entry.edge_capacity,
+                e_slots,
+            )?;
             let mut role_entries: Vec<(String, Vec<(u64, u64)>)> = Vec::with_capacity(entry.roles.len());
             for role in &entry.roles {
-                let (_, pairs) =
-                    read_bool_matrix(&dir.join("inc").join(format!("{}__{}.grbmat", entry.name, role)))?;
+                let pairs = read_bool_matrix(
+                    &dir.join("inc").join(format!("{}__{}.grbmat", entry.name, role)),
+                    vcap,
+                    ecap,
+                    limit,
+                )?;
                 role_entries.push((role.clone(), pairs));
             }
             let role_refs: Vec<&str> = entry.roles.iter().map(String::as_str).collect();
-            let rel = HyperRelation::from_role_entries(
-                ctx,
-                &role_refs,
-                entry.vertex_capacity,
-                entry.edge_capacity,
-                role_entries,
-            )?;
+            let rel = HyperRelation::from_role_entries(ctx, &role_refs, vcap, ecap, role_entries)?;
             working.insert_hyper(entry.name.clone(), rel)?;
         }
 
         for name in &catalog.columns {
-            let column = read_column(&dir.join("col").join(format!("{name}.col")))?;
+            let column = read_column(&dir.join("col").join(format!("{name}.col")), v_slots, limit)?;
             working.insert_column(name.clone(), column)?;
         }
 
