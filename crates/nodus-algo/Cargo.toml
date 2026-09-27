@@ -7,6 +7,12 @@ publish.workspace = true
 
 [dependencies]
 graphblas = { path = "../graphblas" }
+# T-029's `GrB_extract A(I,:)` arm: `graphblas::ops::extract` takes an owned `&Matrix<T>`,
+# but a snapshot's levels are `PublishedMatrix<T>`. `crates/graphblas` is another lane's
+# file, so the one `*_published`-shaped wrapper this crate needs lives in
+# `src/expand_rows.rs` and calls the raw binding directly. No new third-party dependency:
+# `graphblas-sys` is already in this workspace and already a transitive dependency here.
+graphblas-sys = { path = "../graphblas-sys" }
 nodus-core = { path = "../nodus-core" }
 
 [lints]

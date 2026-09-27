@@ -29,6 +29,7 @@ pub mod gen;
 pub mod load;
 pub mod memory;
 pub mod meter;
+pub mod readpath;
 pub mod report;
 pub mod rng;
 pub mod split;

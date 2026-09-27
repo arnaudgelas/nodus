@@ -31,6 +31,8 @@
 //! - [`topology`] (T-027/T-029): [`topology::CsrView`], a borrowed, allocation-free,
 //!   newest-wins CSR view over a published level list, with `row_slice` (zero-copy row read)
 //!   and `expand_rows` (`(row, nbr)` morsel unroll).
+//! - [`expand_rows`] (T-029/T-027): `(row, nbr)` morsel unrolling and the small-frontier set
+//!   expand, each with its Rust and GraphBLAS arm and the measured threshold between them.
 //! - [`frontier`] (T-085 §7): slot-indexed frontiers -- `k_hop`/`Reach`/expand over
 //!   `Vec<u64>` slot lists and bitset masks instead of `HashSet<VertexId>`.
 //! - [`gather`] (T-026/T-031): the batched, column-major gather pipeline and the compiled
@@ -57,6 +59,7 @@
 pub mod analytics;
 pub mod comembership;
 pub mod error;
+pub mod expand_rows;
 pub mod frontier;
 pub mod gather;
 pub mod hyper_analytics;
@@ -73,6 +76,7 @@ pub use analytics::{
     PageRankOptions, PageRankResult,
 };
 pub use error::{QueryError, Result};
+pub use expand_rows::{expand_union, ROW_EXTRACT_CROSSOVER, VXM_FRONTIER_THRESHOLD};
 pub use frontier::{expand_slots, ids_of, k_hop_slots, reach_slots, Expander, Scratch, SlotMask};
 pub use gather::{gather_batch, label_scan_slots, predicate_mask, CompiledPredicate, RowBatch};
 pub use topology::CsrView;

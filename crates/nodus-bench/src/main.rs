@@ -29,6 +29,7 @@ USAGE:
 COMMANDS:
     memory      measure one memory-model configuration
     split       measure the matrix/gather split per query class
+    readpath    T-026/T-027/T-029/T-031: before/after for the read-path operators
     gen         generate a synthetic graph and print its shape
     load        load a local MatrixMarket/SNAP file and print its shape
     quick       the CI sweep (every relation kind, small, < 1 minute)
@@ -54,6 +55,10 @@ memory OPTIONS:
 split OPTIONS:
     --calls N               probes per class (default 200)
     --hops N                BFS depth (default 3)
+
+readpath OPTIONS:
+    --calls N               probes per traversal class (default 200; BFS uses calls/8)
+    --hops N                the finite k_hop depth measured (default 3)
 ";
 
 struct Args {
@@ -236,6 +241,137 @@ fn cmd_split(a: &Args) {
     }
 }
 
+/// T-026/T-027/T-029/T-031: every read-path operator, pre-existing path vs new, on one
+/// generated graph. Prints one line per measurement; `--json` gives one record per line.
+fn cmd_readpath(a: &Args) {
+    use nodus_bench::readpath::{self, Depth};
+
+    let n_vertices = a.n_vertices();
+    let graph = gen::generate(a.family, n_vertices, a.edges, a.seed);
+    let (db, _) = nodus_bench::build::build_binary(a.policy, Kind::Structural, &graph, a.commits)
+        .expect("structural build failed");
+    let snap = db.read();
+    let levels = snap.structural(nodus_bench::build::REL).expect("relation").levels().len();
+
+    println!(
+        "# machine=14-core arm64 (Darwin) build=release kind=structural family={} vertices={} edges={} policy_levels={} seed={}",
+        a.family.name(),
+        n_vertices,
+        graph.edges.len(),
+        levels,
+        a.seed
+    );
+
+    // --- 1. traversal -----------------------------------------------------
+    let bfs_calls = (a.calls / 8).max(1);
+    let mut pairs = vec![
+        readpath::traversal(&snap, a.calls, Depth::Hops(1)),
+        readpath::traversal(&snap, bfs_calls, Depth::Hops(a.hops)),
+        readpath::traversal(&snap, bfs_calls.min(8), Depth::Unbounded),
+    ];
+
+    // --- 2. T-085 §7 split, re-measured on the new path -------------------
+    let split_fast = readpath::traversal_split(&snap, bfs_calls, a.hops);
+    let split_fast_floor = readpath::traversal_split_kind(&snap, bfs_calls, a.hops, false);
+    let split_old = nodus_bench::split::bfs(&snap, bfs_calls, a.hops);
+
+    // --- 3. gather --------------------------------------------------------
+    let mut col_i64 = Column::new();
+    let mut col_bool = Column::new();
+    let mut col_str = Column::new();
+    let mut col_sparse = Column::new();
+    for i in 0..n_vertices {
+        col_i64.set_at_index(i, Value::I64(i as i64));
+        col_bool.set_at_index(i, Value::Bool(i % 3 == 0));
+        col_str.set_at_index(i, Value::String(format!("tag{}", i % 16)));
+        // Null-heavy: only one slot in 32 is written at all.
+        if i % 32 == 0 {
+            col_sparse.set_at_index(i, Value::I64(i as i64));
+        }
+    }
+    db.commit(|s| {
+        s.insert_column("p_i64", col_i64)?;
+        s.insert_column("p_bool", col_bool)?;
+        s.insert_column("p_str", col_str)?;
+        s.insert_column("p_sparse", col_sparse)
+    })
+    .expect("column commit failed");
+    let snap2 = db.read();
+    let rows = (n_vertices as usize).min(1_000_000);
+    let g1 = readpath::gather(&snap2, rows, &["p_i64"], 3);
+    let g3 = readpath::gather(&snap2, rows, &["p_i64", "p_bool", "p_str"], 3);
+
+    // --- 4. ExpandRows crossover (single-level only) ----------------------
+    let sizes = [1usize, 2, 4, 8, 16, 64, 256, 512, 1024, 1536, 2048, 3072, 4096, 8192, 16384, 65536];
+    let (rows_sweep, vxm_sweep) = if levels == 1 {
+        (
+            readpath::expand_rows_sweep(&snap, &sizes, 5),
+            readpath::vxm_sweep(&snap, &sizes, 5),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    // --- 5. predicates ----------------------------------------------------
+    let verts = snap2.vertex_allocator();
+    let pslots: Vec<u64> = (0..verts.gens().len() as u64).filter(|&s| verts.is_live_slot(s)).collect();
+    pairs.push(readpath::predicate(
+        "i64_eq",
+        snap2.column("p_i64").unwrap(),
+        verts,
+        &pslots,
+        &nodus_algo::Predicate::Eq(Value::I64(7)),
+        3,
+    ));
+    pairs.push(readpath::predicate(
+        "bool_eq",
+        snap2.column("p_bool").unwrap(),
+        verts,
+        &pslots,
+        &nodus_algo::Predicate::Eq(Value::Bool(true)),
+        3,
+    ));
+    pairs.push(readpath::predicate(
+        "string_interned_eq",
+        snap2.column("p_str").unwrap(),
+        verts,
+        &pslots,
+        &nodus_algo::Predicate::Eq(Value::String("tag3".to_string())),
+        3,
+    ));
+    pairs.push(readpath::predicate(
+        "null_heavy_is_not_null",
+        snap2.column("p_sparse").unwrap(),
+        verts,
+        &pslots,
+        &nodus_algo::Predicate::IsNotNull,
+        3,
+    ));
+
+    if a.json {
+        for p in &pairs {
+            println!("{}", report::pair_json(p, n_vertices, graph.edges.len() as u64));
+        }
+        println!("{}", report::split_json(&split_old, graph.edges.len() as u64, "structural"));
+        println!("{}", report::split_json(&split_fast, graph.edges.len() as u64, "structural"));
+        println!("{}", report::split_json(&split_fast_floor, graph.edges.len() as u64, "structural"));
+        for (label, g) in [("gather_1col", &g1), ("gather_3col", &g3)] {
+            println!("{}", report::gather_json(label, g));
+        }
+        for (label, pts) in [("expand_rows", &rows_sweep), ("small_frontier_vxm", &vxm_sweep)] {
+            for pt in pts {
+                println!("{}", report::sweep_json(label, pt));
+            }
+        }
+    } else {
+        print!("{}", report::pair_table(&pairs));
+        print!("{}", report::split_table(&[split_old, split_fast, split_fast_floor]));
+        print!("{}", report::gather_table(&[("gather_1col", g1), ("gather_3col", g3)]));
+        print!("{}", report::sweep_table("expand_rows (T-029): rust vs GrB_extract A(I,:)", &rows_sweep));
+        print!("{}", report::sweep_table("small frontier (T-027): rust arrays vs vxm", &vxm_sweep));
+    }
+}
+
 fn cmd_gen(a: &Args) {
     if a.kind == Kind::Hyper {
         let n = gen::hyperedges_for_memberships(a.edges, a.sizes);
@@ -330,6 +466,7 @@ fn main() -> ExitCode {
     match a.command.as_str() {
         "memory" => cmd_memory(&a),
         "split" => cmd_split(&a),
+        "readpath" => cmd_readpath(&a),
         "gen" => cmd_gen(&a),
         "load" => {
             if let Err(e) = cmd_load(&a) {

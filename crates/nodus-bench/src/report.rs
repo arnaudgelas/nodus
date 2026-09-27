@@ -118,6 +118,144 @@ pub fn split_json(s: &Split, scale: u64, kind: &str) -> String {
     )
 }
 
+// ---------------------------------------------------------------------------
+// Read-path (T-026/T-027/T-029/T-031) records
+// ---------------------------------------------------------------------------
+
+/// One before/after pair as a JSON record.
+pub fn pair_json(p: &crate::readpath::Pair, vertices: u64, edges: u64) -> String {
+    format!(
+        concat!(
+            "{{\"record\":\"readpath_pair\",\"env\":{env},\"label\":\"{label}\"",
+            ",\"vertices\":{v},\"edges\":{e},\"calls\":{calls}",
+            ",\"before_ns\":{before},\"after_ns\":{after},\"speedup\":{sp},\"result_size\":{size}}}"
+        ),
+        env = environment(),
+        label = esc(&p.label),
+        v = vertices,
+        e = edges,
+        calls = p.calls,
+        before = p.before.as_nanos(),
+        after = p.after.as_nanos(),
+        sp = f(p.speedup()),
+        size = f(p.size),
+    )
+}
+
+/// A readable table of before/after pairs.
+pub fn pair_table(pairs: &[crate::readpath::Pair]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<34} {:>6} {:>16} {:>16} {:>9} {:>12}\n",
+        "measurement", "calls", "before", "after", "speedup", "result"
+    ));
+    out.push_str(&"-".repeat(98));
+    out.push('\n');
+    for p in pairs {
+        out.push_str(&format!(
+            "{:<34} {:>6} {:>16?} {:>16?} {:>8.2}x {:>12.1}\n",
+            p.label,
+            p.calls,
+            p.before,
+            p.after,
+            p.speedup(),
+            p.size,
+        ));
+    }
+    out
+}
+
+/// One gather measurement as a JSON record (T-026: rows/s, matrix and gather time apart).
+pub fn gather_json(label: &str, g: &crate::readpath::GatherResult) -> String {
+    format!(
+        concat!(
+            "{{\"record\":\"readpath_gather\",\"env\":{env},\"label\":\"{label}\"",
+            ",\"rows\":{rows},\"columns\":{cols}",
+            ",\"before_ns\":{before},\"after_ns\":{after}",
+            ",\"rows_per_sec_before\":{rpsb},\"rows_per_sec_after\":{rpsa}",
+            ",\"matrix_ns\":{matrix},\"gather_ns\":{gather}}}"
+        ),
+        env = environment(),
+        label = esc(label),
+        rows = g.rows,
+        cols = g.columns,
+        before = g.before.as_nanos(),
+        after = g.after.as_nanos(),
+        rpsb = f(g.rows_per_sec_before()),
+        rpsa = f(g.rows_per_sec_after()),
+        matrix = g.matrix.as_nanos(),
+        gather = g.gather.as_nanos(),
+    )
+}
+
+/// A readable table of gather measurements.
+pub fn gather_table(rows: &[(&str, crate::readpath::GatherResult)]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<18} {:>9} {:>5} {:>14} {:>14} {:>14} {:>14} {:>14}\n",
+        "gather", "rows", "cols", "before", "after", "rows/s before", "rows/s after", "matrix (1-hop)"
+    ));
+    out.push_str(&"-".repeat(110));
+    out.push('\n');
+    for (label, g) in rows {
+        out.push_str(&format!(
+            "{:<18} {:>9} {:>5} {:>14?} {:>14?} {:>14.0} {:>14.0} {:>14?}\n",
+            label,
+            g.rows,
+            g.columns,
+            g.before,
+            g.after,
+            g.rows_per_sec_before(),
+            g.rows_per_sec_after(),
+            g.matrix,
+        ));
+    }
+    out
+}
+
+/// One crossover-sweep point as a JSON record.
+pub fn sweep_json(label: &str, p: &crate::readpath::SweepPoint) -> String {
+    format!(
+        concat!(
+            "{{\"record\":\"readpath_sweep\",\"env\":{env},\"label\":\"{label}\"",
+            ",\"frontier\":{fr},\"rust_ns\":{rust},\"graphblas_ns\":{grb},\"out\":{out}",
+            ",\"graphblas_wins\":{wins}}}"
+        ),
+        env = environment(),
+        label = esc(label),
+        fr = p.frontier,
+        rust = p.rust.as_nanos(),
+        grb = p.graphblas.as_nanos(),
+        out = p.out,
+        wins = p.graphblas < p.rust,
+    )
+}
+
+/// A readable table of a crossover sweep.
+pub fn sweep_table(title: &str, pts: &[crate::readpath::SweepPoint]) -> String {
+    if pts.is_empty() {
+        return format!("{title}: not measured (needs a single-level relation)\n");
+    }
+    let mut out = format!("{title}\n");
+    out.push_str(&format!(
+        "{:>10} {:>10} {:>16} {:>16} {:>10}\n",
+        "|I|", "out pairs", "rust", "graphblas", "grb wins?"
+    ));
+    out.push_str(&"-".repeat(66));
+    out.push('\n');
+    for p in pts {
+        out.push_str(&format!(
+            "{:>10} {:>10} {:>16?} {:>16?} {:>10}\n",
+            p.frontier,
+            p.out,
+            p.rust,
+            p.graphblas,
+            if p.graphblas < p.rust { "yes" } else { "no" },
+        ));
+    }
+    out
+}
+
 /// A readable table of memory records.
 pub fn memory_table(records: &[Record]) -> String {
     let mut out = String::new();

@@ -72,15 +72,24 @@ pub fn expand_rows(
 /// **The GraphBLAS arm of T-029**: `C = A(I, :)` then `extractTuples`, remapping `C`'s row
 /// index back through `I`. Correct only for a single level (see the module doc).
 pub fn expand_rows_extract(level: &Level<bool>, rows: &[u64], out: &mut Vec<(u64, u64)>) -> Result<()> {
-    let ctx = Context::new();
     let ncols = level.ncols();
-    let mut c = Matrix::<bool>::new(&ctx, rows.len().max(1) as u64, ncols.max(1))?;
-    extract_rows_raw(&mut c, level.adds(), rows, ncols)?;
+    let nrows = level.nrows();
+    // A row index at or past the level's own dimension is *empty*, not an error, on the Rust
+    // arm (`RowSource::row_range` returns `(0, 0)`), but `GrB_extract` rejects it as
+    // `GrB_INDEX_OUT_OF_BOUNDS`. Drop those here so the two arms agree, keeping the surviving
+    // rows' original indices to remap the result with.
+    let kept: Vec<u64> = rows.iter().copied().filter(|&r| r < nrows).collect();
+    if kept.is_empty() || ncols == 0 {
+        return Ok(());
+    }
+    let ctx = Context::new();
+    let mut c = Matrix::<bool>::new(&ctx, kept.len() as u64, ncols)?;
+    extract_rows_raw(&mut c, level.adds(), &kept, ncols)?;
     c.wait()?;
     let (i, j, _) = c.extract_tuples()?;
     out.reserve(i.len());
     for (a, b) in i.into_iter().zip(j) {
-        out.push((rows[a as usize], b));
+        out.push((kept[a as usize], b));
     }
     Ok(())
 }
@@ -131,9 +140,20 @@ fn extract_rows_raw(
 /// **The GraphBLAS arm of T-027**: the union of `rows`' out-neighbours via one multi-hot
 /// `vxm` against the published level, sorted ascending. Correct only for a single level.
 pub fn expand_union_vxm(level: &Level<bool>, rows: &[u64]) -> Result<Vec<u64>> {
+    let n = level.nrows();
+    let m = level.ncols();
+    // Same out-of-range rule as `expand_rows_extract`: a row past the level's dimension is
+    // empty on the Rust arm and out of bounds for `GrB_Vector_build`. `build` also rejects
+    // duplicate indices, so the list is deduplicated here (the Rust arm's bitset does that
+    // implicitly).
+    let mut kept: Vec<u64> = rows.iter().copied().filter(|&r| r < n).collect();
+    kept.sort_unstable();
+    kept.dedup();
+    if kept.is_empty() || m == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = &kept[..];
     let ctx = Context::new();
-    let n = level.nrows().max(1);
-    let m = level.ncols().max(1);
     let mut u = Vector::<bool>::new(&ctx, n)?;
     let vals = vec![true; rows.len()];
     u.build(rows, &vals)?;
