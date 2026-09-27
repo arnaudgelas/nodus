@@ -369,23 +369,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_kind_produces_a_coherent_record() {
-        for kind in [Kind::Structural, Kind::Identified, Kind::Incidence, Kind::Hyper] {
-            let r = run(small(kind, false));
-            assert!(r.gb_level_bytes > 0, "{}: no GraphBLAS bytes", kind.name());
-            assert!(r.stored_entries > 0, "{}: no stored entries", kind.name());
-            assert_eq!(r.levels, 1, "{}: EveryCommit should leave one level", kind.name());
-            assert_eq!(r.gb_transpose_bytes, 0, "{}: no transpose was asked for", kind.name());
-            assert!(r.column_bytes > 0, "{}: the column allocated nothing", kind.name());
-            assert!(
-                r.total_bytes() < r.peak_rss_bytes as f64,
-                "{}: component sum exceeded peak RSS",
-                kind.name()
-            );
-            assert!(r.bytes_per_edge() > 0.0 && r.bytes_per_edge() < 10_000.0);
-        }
-    }
 
     #[test]
     fn the_transpose_adds_graphblas_bytes_and_the_level_bytes_are_unchanged() {
@@ -399,18 +382,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn identified_costs_more_rust_heap_than_structural_on_the_same_graph() {
-        let s = run(small(Kind::Structural, false));
-        let i = run(small(Kind::Identified, false));
-        assert_eq!(s.stored_entries, i.stored_entries);
-        assert!(
-            i.rust_heap_bytes > s.rust_heap_bytes,
-            "identified side tables should show up as Rust heap ({} vs {})",
-            i.rust_heap_bytes,
-            s.rust_heap_bytes
-        );
-    }
 
     #[test]
     fn more_levels_cost_more_graphblas_bytes_for_the_same_graph() {
@@ -432,16 +403,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_input_edge_list_is_excluded_from_the_engine_figures() {
-        let r = run(small(Kind::Structural, false));
-        // The generator's own Vec<(u64,u64)> is ~16 B/edge plus the rejection HashSet.
-        assert_eq!(r.input_bytes, 8_000 * 16, "the input is the edge Vec exactly: 16 B per edge");
-        assert!(
-            r.rust_heap_bytes < r.input_bytes,
-            "a structural relation's Rust heap ({}) should be far below the input list ({})",
-            r.rust_heap_bytes,
-            r.input_bytes
-        );
-    }
 }

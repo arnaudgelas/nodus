@@ -1,0 +1,84 @@
+//! The metering tests: the ones whose assertions read the **process-global** allocation
+//! counters in [`nodus_bench::meter`].
+//!
+//! They live in their own integration-test binary on purpose. `LIVE`/`ALLOCS`/`PEAK_LIVE`
+//! are per process, so a metering assertion only means anything if nothing else in the same
+//! process is allocating while it runs. Inside the library's unit-test binary that is false
+//! — dozens of unrelated tests run concurrently — and three of these failed under a plain
+//! `cargo test --workspace` while passing under `--test-threads=1` (deltas came back short,
+//! inflated, or negative). That was the only thing keeping §29.5's gate (b) red
+//! (`docs/V0-SCAFFOLD-STATUS.md` §36.5).
+//!
+//! Cargo runs each test target as its own process, and the three assertions below are one
+//! `#[test]` so that not even they can overlap: a `Mutex` serialises the *measurement*, but
+//! a sibling test's `Vec` dropping mid-measurement still moves a global counter, which is
+//! what `input_bytes` caught when these were three separate tests. The published
+//! measurements are unaffected either way: `nodus-bench` measures one configuration per
+//! process, single-threaded, which is the method `docs/memory-model.md` §2 states.
+
+use nodus_bench::build::Kind;
+use nodus_bench::gen::{Family, SizeDist};
+use nodus_bench::memory::{run, ColumnType, Config, Source};
+use nodus_core::CompactionPolicy;
+
+fn small(kind: Kind, transpose: bool) -> Config {
+    Config {
+        kind,
+        source: if kind == Kind::Hyper {
+            Source::SyntheticHyper(SizeDist::Fixed(4))
+        } else {
+            Source::Synthetic(Family::ErdosRenyi)
+        },
+        n_vertices: 2_000,
+        n_edges: 8_000,
+        seed: 1,
+        policy: CompactionPolicy::EveryCommit,
+        commits: 1,
+        transpose,
+        with_column: true,
+        column_type: ColumnType::I64,
+    }
+}
+
+#[test]
+fn the_metering_record_is_coherent_for_every_kind() {
+    let _g = nodus_bench::meter::meter_guard();
+
+    // (1) every kind produces a coherent record
+    for kind in [Kind::Structural, Kind::Identified, Kind::Incidence, Kind::Hyper] {
+        let r = run(small(kind, false));
+        assert!(r.gb_level_bytes > 0, "{}: no GraphBLAS bytes", kind.name());
+        assert!(r.stored_entries > 0, "{}: no stored entries", kind.name());
+        assert_eq!(r.levels, 1, "{}: EveryCommit should leave one level", kind.name());
+        assert_eq!(r.gb_transpose_bytes, 0, "{}: no transpose was asked for", kind.name());
+        assert!(r.column_bytes > 0, "{}: the column allocated nothing", kind.name());
+        assert!(
+            r.total_bytes() < r.peak_rss_bytes as f64,
+            "{}: component sum exceeded peak RSS",
+            kind.name()
+        );
+        assert!(r.bytes_per_edge() > 0.0 && r.bytes_per_edge() < 10_000.0);
+    }
+
+    // (2) identified's side tables show up as Rust heap
+    let s = run(small(Kind::Structural, false));
+    let i = run(small(Kind::Identified, false));
+    assert_eq!(s.stored_entries, i.stored_entries);
+    assert!(
+        i.rust_heap_bytes > s.rust_heap_bytes,
+        "identified side tables should show up as Rust heap ({} vs {})",
+        i.rust_heap_bytes,
+        s.rust_heap_bytes
+    );
+
+    // (3) the harness's own input list is excluded from the engine figures
+    let r = run(small(Kind::Structural, false));
+    // The generator's own Vec<(u64,u64)> is ~16 B/edge plus the rejection HashSet.
+    assert_eq!(r.input_bytes, 8_000 * 16, "the input is the edge Vec exactly: 16 B per edge");
+    assert!(
+        r.rust_heap_bytes < r.input_bytes,
+        "a structural relation's Rust heap ({}) should be far below the input list ({})",
+        r.rust_heap_bytes,
+        r.input_bytes
+    );
+}

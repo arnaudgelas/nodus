@@ -157,12 +157,30 @@ impl Meters {
     }
 }
 
+/// Serialises the tests that read the **process-global** counters above.
+///
+/// `LIVE`/`ALLOCS`/`PEAK_LIVE` are per *process*, not per thread, so two metering tests
+/// running concurrently in one test binary see each other's allocations: a delta can come
+/// back short, inflated, or negative. That is what made four `nodus-bench` tests fail under
+/// a plain `cargo test --workspace` (they pass with `--test-threads=1`), which in turn was
+/// the only thing keeping §29.5's gate (b) red — `V0-SCAFFOLD-STATUS.md` §36.5. It is a
+/// property of the harness, not of the engine: any test that asserts on a *global* counter
+/// must hold this lock for the whole measurement.
+pub static METER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`METER_LOCK`], ignoring poisoning (a panicking metering test must not cascade into
+/// every other one).
+pub fn meter_guard() -> std::sync::MutexGuard<'static, ()> {
+    METER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_allocator_tracks_a_known_allocation_and_its_free() {
+        let _g = meter_guard();
         let before = live_bytes();
         let v: Vec<u64> = Vec::with_capacity(1 << 16);
         let during = live_bytes();
