@@ -23,3 +23,10 @@ nodus-core = { path = "../nodus-core" }
 # transitive dependency (see `crates/nodus-store/src/fsync.rs` module docs), and its
 # licence (MIT/Apache-2.0) is on the `deny.toml` D-01 allow-list.
 libc = "0.2"
+
+[dev-dependencies]
+# T-083's mutation harness (`tests/checkpoint_fuzz.rs`) builds real databases to checkpoint
+# and calls `Database::check()` on whatever a mutated checkpoint loads. `nodus-core` is
+# already a normal dependency of this crate; this entry only makes the test target's
+# dependency explicit. No new external crate, no new licence surface.
+nodus-core = { path = "../nodus-core" }

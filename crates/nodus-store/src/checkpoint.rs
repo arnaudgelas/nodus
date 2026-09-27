@@ -796,17 +796,46 @@ fn read_generations(path: &Path, limit: u64) -> Result<(VertexSlotAllocator, Edg
     let v_free = read_u64_vec(&mut r)?;
     let e_gens = read_u32_vec(&mut r)?;
     let e_free = read_u64_vec(&mut r)?;
-    // A free-list entry naming a slot the `gens` vector does not have would make
-    // `SlotAllocator::allocate` index out of bounds later. Reject it here.
+    // T-083: a restored allocator has to satisfy D-05's and SS32.6's own invariants, or the
+    // first `SlotAllocator::id`/`allocate` call on it panics or hands out an aliasing id.
+    // Found by the mutation sweep: a single flipped byte in `gens` produced a generation of
+    // 2^32-1, and `Id::new_unchecked`'s range assert aborted the process.
     for (what, gens, free) in [
         ("vertex", &v_gens, &v_free),
         ("edge", &e_gens, &e_free),
     ] {
+        let mut on_free = std::collections::HashSet::with_capacity(free.len());
         for &idx in free.iter() {
             if idx as usize >= gens.len() {
                 return Err(r.corrupt(format!(
                     "{what} free list names slot {idx} but only {} slots exist",
                     gens.len()
+                )));
+            }
+            if !on_free.insert(idx) {
+                return Err(r.corrupt(format!("{what} free list names slot {idx} twice")));
+            }
+        }
+        for (idx, &g) in gens.iter().enumerate() {
+            if g > nodus_core::MAX_GEN {
+                return Err(r.corrupt(format!(
+                    "{what} slot {idx} has generation {g}, over MAX_GEN ({})",
+                    nodus_core::MAX_GEN
+                )));
+            }
+            // SS32.6: even = live, odd = free or retired; a live slot is never on the free
+            // list, and an odd slot is on it unless it was retired at MAX_GEN.
+            let live = g % 2 == 0;
+            let listed = on_free.contains(&(idx as u64));
+            if live && listed {
+                return Err(r.corrupt(format!(
+                    "{what} slot {idx} has a live (even) generation {g} but is on the free list"
+                )));
+            }
+            if !live && !listed && g != nodus_core::MAX_GEN {
+                return Err(r.corrupt(format!(
+                    "{what} slot {idx} has a free (odd) generation {g} but is not on the \
+                     free list and is not retired"
                 )));
             }
         }
@@ -1138,6 +1167,22 @@ impl CheckpointStore {
         }
 
         let snapshot = working.publish(ctx)?;
+
+        // `docs/design/05-persistence.md` §1's load pipeline ends in `Database::check()`, and
+        // §4's recovery pipeline does too. T-082 made that step real, so run it: a checkpoint
+        // whose files are individually well-formed but mutually inconsistent -- a `generations`
+        // file that kills the edge slot an identified relation's side tables still name, a
+        // matrix entry on a freed vertex -- is *silent wrong data*, which T-083 says the
+        // loader must never return. Found by the mutation sweep (a one-byte splat in
+        // `generations` produced exactly that), so this is the answer to it and not a
+        // precaution. Cost is O(state), on a path that is already O(state).
+        let report = snapshot.check();
+        if !report.is_clean() {
+            return Err(CheckpointError::Corrupt(format!(
+                "the reconstructed snapshot fails Database::check():\n{report}"
+            )));
+        }
+
         Ok(Some(LoadedCheckpoint {
             snapshot_id: manifest.snapshot_id,
             watermark_txn_id: manifest.watermark_txn_id,
