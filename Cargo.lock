@@ -239,6 +239,7 @@ name = "nodus-algo"
 version = "0.0.0"
 dependencies = [
  "graphblas",
+ "graphblas-sys",
  "nodus-core",
 ]
 
