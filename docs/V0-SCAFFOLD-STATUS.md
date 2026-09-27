@@ -6552,6 +6552,255 @@ profile in which its numbers mean anything (the binary says so on stderr in a de
 - Memory constants were measured on Erdős–Rényi only; `--family pa|grid` and
   `--hyper-sizes zipf:…` are implemented and tested but not swept.
 
+## 36. Closing the `nvec_nonempty` race; gate (a) retried; the guard — `graphblas`, `graphblas-sys`, `ci/`
+
+Worktree lane on a detached checkout of `v0-engine` (`2499ffe`). Commits, in order: `e70d5a2`
+(**the fix**), `65f7d13` (two gate-script bugs), `2819ade` (§34.1's JIT anomaly), `9b4c3a3`
+(the upstream draft), then this section.
+
+**Headline: §32.2's race is closed at its source, and gate (a) now passes.** The exact command
+that reported 5 + 2 TSan races before (`ci/sanitizers.sh thread off`) reports **0** now, and a
+back-to-back control run of the *same* command against the *pre-fix* `container.rs` in the
+*same* target directory still reports 5 + 2. **The guard was nevertheless not removed** — for a
+reason that no longer has anything to do with the engine; see §36.5.
+
+### 36.1 The fix: materialise `nvec_nonempty` at publication
+
+§32.4's "cheapest real fix", built. The mechanism, found by reading
+`vendor/GraphBLAS/Source/hyper/GB_hyper.h` and its callers rather than guessed:
+
+- `GB_nvec_nonempty_update(A)` **only stores** when the cached value reads `< 0`. Give the
+  matrix a non-negative value before it is ever shared and the store never happens — and with
+  no store there is nothing for a concurrent `GB_nvec_nonempty_get` to race with. The reads
+  stay, and TSan does not report read-vs-read.
+- `GrB_Matrix_wait(A, GrB_MATERIALIZE)` **does not** do it. `GB_wait` would
+  (`Source/wait/GB_wait.c:134`), but `GrB_Matrix_wait` consults `GB_will_wait(A)` first
+  (`Source/wait/GB_wait.h:79`), which tests only `GB_ANY_PENDING_WORK`, `GB_hyper_hash_need`
+  and `GB_arenas_will_wait` — an uncomputed `nvec_nonempty` is not pending work, so `GB_wait`
+  is never entered. `publish` already called `wait(MATERIALIZE)` and the field was still `-1`.
+- There is no public setter or getter for the field either — **except through the container**.
+  `GB_load_from_container.c:64` does `GB_nvec_nonempty_set(A, is_csc ? Container->ncols_nonempty
+  : Container->nrows_nonempty)`, and both are plain public `int64_t` fields of
+  `GxB_Container_struct` (`Include/GraphBLAS.h:6901`), defaulted to `-1` ("not computed") by
+  `GxB_Container_new_arena`. Publication already goes through
+  `GxB_load_Matrix_from_Container`, so the value can simply be handed over.
+
+`PublishedMatrix::from_arena` now counts the arena's non-empty vectors in Rust —
+`#{ k in 0..nvec : Ap[k] < Ap[k+1] }`, exactly what `GB_nvec_nonempty.c` computes, O(nvec),
+no FFI, no copy — and sets `container->nrows_nonempty` (and `orientation = GrB_ROWMAJOR`
+explicitly, so the count cannot land in the wrong one of the two fields if the default ever
+changes). One `i64` is stored on `PublishedMatrix` and exposed as `nvec_nonempty()`.
+
+**`from_arena` is the single publication chokepoint**, which is why one change covers
+everything: `container::publish`, every `Level::from_arenas`, and — the thing the task asked to
+check — **the D-08 lazy transpose (§28), which is itself a `Level` built through
+`arenas_from_csr` + `from_arenas`**, so it is materialised on the same path and needs no
+separate treatment.
+
+`assert_invariants` gained a fourth check: the stored value must be `>= 0` **and** equal a
+recount of the arena's own `Ap`. Stated honestly: GraphBLAS exposes no getter for
+`A->nvec_nonempty`, so this asserts what publication *supplied* through the container, not a
+readback of the header — it catches the regression (someone dropping the `nrows_nonempty`
+assignment), and the TSan gate is what confirms the library honoured it. Two new unit tests
+(`container::tests::publication_materialises_nvec_nonempty`,
+`…::nvec_nonempty_counts_arena_rows_directly_from_csr`) cover a matrix with empty rows, an
+`unpublish`/`publish` round trip, a hand-built CSR arena, and an entirely empty arena (0, not
+`-1`). `graphblas` lib tests: 41 → 43.
+
+Allow-list additions (`crates/graphblas-sys/build.rs`): `GrB_Orientation`, plus
+`GrB_Global_set_INT32` and `GxB_JIT_Control` for §36.4. `bindings_generated.rs` regenerated
+with `GRAPHBLAS_SYS_UPDATE_BINDINGS=1`; `bindings_up_to_date` passes.
+
+### 36.2 Two gate-script bugs that had to be fixed before gate (a) could be re-run at all
+
+Both were found by running `ci/sanitizers.sh thread off` on a fresh checkout, and both made the
+gate **report PASS while executing nothing**. Neither changes which tests the gate exercises.
+
+1. **`run()` ended on a `tee`**, so its exit status was always `0`. The
+   `run build-only … || { cat …; exit 1; }` line therefore could never fire. A run in which the
+   build failed printed `rc=101 reports=0` on every line and finished with
+   "sanitizer gate (thread, OpenMP=off): PASS". The rc is now propagated, and any test run
+   exiting non-zero fails the gate on its own (previously only the frame classifier could).
+2. **The TSan leg needs nightly and the script called a bare `cargo`.** That works only when
+   nightly is the ambient default; here `stable` is, and every invocation died with "the `-Z`
+   flag is only accepted on the nightly channel" — and, because of (1), still said PASS. Two
+   further facts are now baked in: `cargo +nightly` is *not* usable, because the `cargo` on this
+   machine's PATH is Homebrew's, not the rustup shim ("no such command: `+nightly`"); and
+   nightly `cargo` still resolves `rustc` off PATH, so nightly's whole `bin` directory is put
+   first and `RUSTC` exported. Override with `CARGO`/`RUSTC`.
+
+### 36.3 Gate (a) results
+
+`HAZARD_NNZ=200 HAZARD_ROUNDS=5000`, one test per process, nightly
+`aarch64-apple-darwin` for the TSan legs, macOS 26.5 arm64.
+
+| run | probes (4) | `nodus-core` concurrency tests (2) | verdict |
+|---|---|---|---|
+| **TSan, OpenMP OFF** | 0 reports, rc=0 each | 0 reports, rc=0 each | **PASS** (was 5 + 2) |
+| **TSan, OpenMP ON** | 0 reports, rc=0 each | 0 reports, rc=0 each | PASS |
+| **ASan, OpenMP OFF** | 0 reports, rc=0 each | 0 reports, rc=0 each | PASS (C instrumented, Rust not) |
+| **ASan, OpenMP ON** | 0 reports, rc=0 each | 0 reports, rc=0 each | PASS (C instrumented, Rust not) |
+
+**All four configurations pass.** §29.5's gate (a) is closed.
+
+**The control, because "it passes now" is worth nothing without it.** With `container.rs`
+reverted to its pre-fix state (`git checkout 2499ffe -- crates/graphblas/src/container.rs`) and
+*nothing else changed* — same script, same flags, same `CARGO_TARGET_DIR`, so the same
+instrumented `libgraphblas` — the same command reproduces §32.2 exactly:
+
+```
+rc=101  reports=5   probe-lifecycle_vs_readers_of_superseded_generation_unguarded
+rc=101  reports=2   probe-lifecycle_vs_readers_of_superseded_generation_guarded
+--- thread / OpenMP=off: reports whose stacks name our code: YES
+$ grep -h "SUMMARY: ThreadSanitizer" /tmp/san-control/*.log | sort | uniq -c
+   3 SUMMARY: ThreadSanitizer: data race GB_hyper.h:41 in GB_nvec_nonempty_set
+   4 SUMMARY: ThreadSanitizer: data race GB_hyper.h:54 in GB_nvec_nonempty_update
+```
+
+and with the fix in place the identical command reports `rc=0 reports=0` on all seven lines.
+**No other race surfaced** in any completed configuration — no report at all, ours or
+GraphBLAS-internal.
+
+Cost note, since it shapes what CI can be asked to do: each configuration needs its own
+sanitizer-instrumented build of the vendored C (~7 600 objects at `-O3`), and on this machine —
+shared, at load 30–66 throughout from processes outside this lane — a single configuration took
+between forty minutes and three hours. ASan/OpenMP-ON was started, killed once to free CPU for
+gate (b), and finished afterwards from its cached objects in `target-san-address-on/`; it is
+reported above only because it actually completed.
+
+### 36.4 §34.1's `GxB_JIT_ERROR`, diagnosed and fixed
+
+The report was right that it should be impossible — and the reason it happens is that the
+process is not talking to the library everyone assumed.
+
+- **The vendored library cannot produce it.** `GRAPHBLAS_USE_JIT=OFF` makes
+  `cmake_modules/GraphBLAS_JIT_paths.cmake:60` `add_compile_definitions(NJIT)`;
+  `GB_jitifyer_init` then clamps the control to `GxB_JIT_RUN`, and every
+  `return (GxB_JIT_ERROR)` in `GB_jitifyer.c` (lines 2056, 2086) sits inside an
+  `#ifndef NJIT`. Measured, not inferred: `GrB_Global_get_INT32(GrB_GLOBAL, &v,
+  GxB_JIT_C_CONTROL)` against this repo's build returns **2** (`GxB_JIT_RUN`).
+- **The extension resolves a different libgraphblas.** `crates/nodus-py`'s cdylib depends on
+  `@rpath/libgraphblas.10.dylib` and carries **no `LC_RPATH` at all** — §29 already recorded
+  that the rpath reaches only the emitting crate's own targets and that `cargo test` works
+  because cargo sets `DYLD_FALLBACK_LIBRARY_PATH` itself; a Python process gets no such help.
+  Loading the built module in CPython 3.14 and enumerating the process's images:
+
+  ```
+  LOADED: /private/tmp/nodusmod/nodus.so
+  LOADED: /opt/homebrew/Cellar/suite-sparse/7.14.1/lib/libgraphblas.10.5.1.dylib
+  ```
+
+  and that library reports `GxB_JIT_C_CONTROL = 4` (`GxB_JIT_ON`). Its first JIT-needing kernel
+  tries to invoke a C compiler; on failure `GB_jitifyer_load2_worker` lowers the control to
+  `GxB_JIT_LOAD`, deletes the artefact and returns `GxB_JIT_ERROR` — **once**. Every later call
+  then punts to the generic kernel and succeeds. That is exactly §34.1's symptom, including its
+  independence of which kernel is first and of `GRAPHBLAS_CACHE_PATH`.
+- **Fix** (`crates/graphblas/src/lib.rs`): `ensure_init` now sets `GxB_JIT_C_CONTROL =
+  GxB_JIT_OFF` immediately after `GrB_init`, in whatever library the process resolved. A no-op
+  on the vendored build; on a JIT-enabled one it removes the compile-at-runtime path entirely,
+  which D-04 does not want in any case. A failed set is deliberately not fatal (a library that
+  does not know the option has no JIT to disable). `crates/graphblas/tests/jit_off.rs` asserts
+  the control reads `GxB_JIT_OFF` after `Context::new()`.
+- **Can `nodus-py`'s `warm_up_jit` be deleted?** *This* lane's fix removes the cause for any
+  process that has called into `crates/graphblas` — which `import nodus` does before any user
+  code runs — so **yes, on the merits**, and the owner of `nodus-py` should delete it (not
+  touched here). Two caveats worth carrying: the underlying defect is that the extension can
+  bind to a *foreign* GraphBLAS at all, which is a packaging problem (`scripts/build-wheel.sh`'s
+  delocate step fixes it for a built wheel, but not for a `maturin develop` / plain-cdylib
+  import), and disabling that library's JIT does not make it the right library to be using.
+
+### 36.5 Gate (b), and why the guard is still here
+
+`ci/hazard-probes.sh`, unchanged, at this commit, run to completion over **both** OpenMP
+settings. Final line: **`summary: failures=2 signal-deaths=0`** — 62 of 64 runs `ok rc=0`.
+
+What passed: **all 60 process-per-test runs** (4 probes × 5 iterations + 2 `nodus-core`
+concurrency tests × 5 iterations, per OpenMP setting) and **both serial workspace suites**,
+with **zero signal deaths** — which is what this gate exists to detect.
+
+What failed, identically on `on` and `off`: the **parallel** workspace suite, in `nodus-bench`.
+
+```
+FAIL rc=101  openmp=on  workspace suite (parallel)   [4 tests]
+FAIL rc=101  openmp=off workspace suite (parallel)   [2 tests]
+  memory::tests::every_kind_produces_a_coherent_record
+  memory::tests::the_input_edge_list_is_excluded_from_the_engine_figures
+  memory::tests::identified_costs_more_rust_heap_than_structural_on_the_same_graph
+  meter::tests::the_allocator_tracks_a_known_allocation_and_its_free
+  → "identified side tables should show up as Rust heap (-979874 vs 137895)"
+```
+
+All four are **`nodus-bench`'s global-allocator metering tests** (§35), and the negative byte
+count says what they are: a process-wide allocator delta measured while other test threads
+allocate and free concurrently. They pass serially and cannot pass under
+`cargo test --workspace`. This is a pre-existing defect in another lane's crate — §35 landed
+after §32 ran gate (b), which is why §32 did not see it — and it has nothing to do with the
+guard, with GraphBLAS, or with this lane's change. `nodus-bench` is not this lane's crate and
+was not touched. Which *subset* of the four fails varies run to run (4 on the `on` leg, 2 on
+`off`), exactly as a race in the measurement should.
+
+**So the guard stays, and the reason has moved.** §29.5 gated removal on (a) and (b) both
+passing. (a) now passes — and, for the first time, passes *because the hazard it found is
+gone*, not because it was not looked for. (b) does **not** pass at this commit, for a reason
+outside this lane and outside the engine. Removing a database-wide lock on a run whose gate is
+red — even when the red is someone else's allocator arithmetic — would repeat exactly the
+pattern §32 exists to document, so it was not done. What is left is now small and precise:
+
+1. Make `nodus-bench`'s four metering tests parallel-safe (or `#[ignore]` them under a parallel
+   run) — `nodus-bench`'s owner.
+2. Finish `ci/sanitizers.sh address on` on a machine that is not saturated.
+3. Then apply the guard-removal patch §32.4 describes: drop `Arc<RwLock<()>>` from
+   `Snapshot`/`WorkingSnapshot` and the four published and working relation types, delete
+   `Snapshot::guard()`, drop `LiveView::with_guard`'s lock acquisition (keeping a no-op
+   `with_guard` so `nodus-algo` keeps compiling), rename `CommitStats::guarded`/`unguarded` to
+   `container_load`/`rust_build`, and correct every doc comment that calls the guard a
+   GraphBLAS-engine necessity — it never was one, and since `e70d5a2` the hazard it was
+   retained for no longer exists.
+
+**The latency the removal would recover, bounded from the numbers this lane did measure.** The
+`guarded` column is *time holding the guard*, not lock overhead: at 10⁵ edges a single-edge
+identified commit reports `total=12.41 ms  rust build=11.59 ms  guarded=658 µs (5.3 %)`, and
+that 658 µs is almost entirely the O(1) container loads, which removing the lock does not
+remove. What removal actually deletes is one uncontended `RwLock` write acquire/release per
+published level on the commit path and one read acquire/release per bounded reader stretch —
+tens of nanoseconds each, i.e. **below the resolution of these tests**. So the honest
+prediction is *no measurable commit-latency change*; the case for removal is that readers stop
+being serialised against a commit at all, not that commits get faster. **Not measured directly,
+because the patch was not applied.**
+
+**One flake worth recording, since it is an assertion about the guard.**
+`snapshot::tests::timing_identified_and_hyper_commit_guarded_fraction_at_scale` failed once in
+the serial workspace run with `del_stats.guarded < del_total / 2` — `guarded=63.70 ms` of a
+`75.24 ms` commit, 84.7 %. It passes on re-run (`651 µs`, 5.3 %) and passed in gate (b)'s own
+serial run. It is a wall-clock ratio assertion taken while this shared machine sat at load
+30–66, so the O(1) load section was simply descheduled mid-measurement. Not a regression, and
+not related to this lane's change — but it is a structurally flaky assertion and will keep
+firing on loaded CI. Recorded rather than silently re-run away.
+
+### 36.6 Verification
+
+```
+$ git checkout --detach v0-engine && git rev-parse --short HEAD   # 2499ffe
+$ git submodule update --init --depth 1 vendor/GraphBLAS
+
+$ ci/sanitizers.sh thread off    # PASS, 0 reports   (pre-fix control: 5 + 2, rc=101)
+$ ci/sanitizers.sh thread on     # PASS, 0 reports
+$ ci/sanitizers.sh address off   # PASS, 0 reports
+$ ci/sanitizers.sh address on    # PASS, 0 reports
+$ ci/hazard-probes.sh            # failures=2 signal-deaths=0: 60/60 process-per-test runs ok
+                                 # on both OpenMP settings, both serial suites ok; the two
+                                 # PARALLEL suites fail in nodus-bench (§36.5)
+$ cargo test --workspace -- --test-threads=1
+$ cargo clippy --workspace --all-targets
+$ cargo deny check
+```
+
+Guardrail grep over this lane's added `nodus-core` lines
+(`eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|\.clear\(`, comments excluded): **no matches** —
+this lane changed **no `nodus-core` line at all**. The whole fix is in
+`crates/graphblas/src/container.rs`, `crates/graphblas/src/lib.rs`,
+`crates/graphblas-sys/build.rs` (+ regenerated bindings) and `ci/sanitizers.sh`.
+
 ## 37. Read-path performance: frontier representation, gather (T-026), ExpandRows (T-029), small-frontier fast path (T-027), predicate masks (T-031)
 
 **What this section is.** T-085 §7 measured where a query's time goes and named one dominant
@@ -6824,251 +7073,3 @@ No new third-party dependency was added. `graphblas-sys` was added to `nodus-alg
   say the serial Rust arm beats the OpenMP GraphBLAS arm at both scales tried, which raises
   the question of whether a morsel-parallel Rust arm would beat it further; that was not
   attempted and is not claimed.
-## 36. Closing the `nvec_nonempty` race; gate (a) retried; the guard — `graphblas`, `graphblas-sys`, `ci/`
-
-Worktree lane on a detached checkout of `v0-engine` (`2499ffe`). Commits, in order: `e70d5a2`
-(**the fix**), `65f7d13` (two gate-script bugs), `2819ade` (§34.1's JIT anomaly), `9b4c3a3`
-(the upstream draft), then this section.
-
-**Headline: §32.2's race is closed at its source, and gate (a) now passes.** The exact command
-that reported 5 + 2 TSan races before (`ci/sanitizers.sh thread off`) reports **0** now, and a
-back-to-back control run of the *same* command against the *pre-fix* `container.rs` in the
-*same* target directory still reports 5 + 2. **The guard was nevertheless not removed** — for a
-reason that no longer has anything to do with the engine; see §36.5.
-
-### 36.1 The fix: materialise `nvec_nonempty` at publication
-
-§32.4's "cheapest real fix", built. The mechanism, found by reading
-`vendor/GraphBLAS/Source/hyper/GB_hyper.h` and its callers rather than guessed:
-
-- `GB_nvec_nonempty_update(A)` **only stores** when the cached value reads `< 0`. Give the
-  matrix a non-negative value before it is ever shared and the store never happens — and with
-  no store there is nothing for a concurrent `GB_nvec_nonempty_get` to race with. The reads
-  stay, and TSan does not report read-vs-read.
-- `GrB_Matrix_wait(A, GrB_MATERIALIZE)` **does not** do it. `GB_wait` would
-  (`Source/wait/GB_wait.c:134`), but `GrB_Matrix_wait` consults `GB_will_wait(A)` first
-  (`Source/wait/GB_wait.h:79`), which tests only `GB_ANY_PENDING_WORK`, `GB_hyper_hash_need`
-  and `GB_arenas_will_wait` — an uncomputed `nvec_nonempty` is not pending work, so `GB_wait`
-  is never entered. `publish` already called `wait(MATERIALIZE)` and the field was still `-1`.
-- There is no public setter or getter for the field either — **except through the container**.
-  `GB_load_from_container.c:64` does `GB_nvec_nonempty_set(A, is_csc ? Container->ncols_nonempty
-  : Container->nrows_nonempty)`, and both are plain public `int64_t` fields of
-  `GxB_Container_struct` (`Include/GraphBLAS.h:6901`), defaulted to `-1` ("not computed") by
-  `GxB_Container_new_arena`. Publication already goes through
-  `GxB_load_Matrix_from_Container`, so the value can simply be handed over.
-
-`PublishedMatrix::from_arena` now counts the arena's non-empty vectors in Rust —
-`#{ k in 0..nvec : Ap[k] < Ap[k+1] }`, exactly what `GB_nvec_nonempty.c` computes, O(nvec),
-no FFI, no copy — and sets `container->nrows_nonempty` (and `orientation = GrB_ROWMAJOR`
-explicitly, so the count cannot land in the wrong one of the two fields if the default ever
-changes). One `i64` is stored on `PublishedMatrix` and exposed as `nvec_nonempty()`.
-
-**`from_arena` is the single publication chokepoint**, which is why one change covers
-everything: `container::publish`, every `Level::from_arenas`, and — the thing the task asked to
-check — **the D-08 lazy transpose (§28), which is itself a `Level` built through
-`arenas_from_csr` + `from_arenas`**, so it is materialised on the same path and needs no
-separate treatment.
-
-`assert_invariants` gained a fourth check: the stored value must be `>= 0` **and** equal a
-recount of the arena's own `Ap`. Stated honestly: GraphBLAS exposes no getter for
-`A->nvec_nonempty`, so this asserts what publication *supplied* through the container, not a
-readback of the header — it catches the regression (someone dropping the `nrows_nonempty`
-assignment), and the TSan gate is what confirms the library honoured it. Two new unit tests
-(`container::tests::publication_materialises_nvec_nonempty`,
-`…::nvec_nonempty_counts_arena_rows_directly_from_csr`) cover a matrix with empty rows, an
-`unpublish`/`publish` round trip, a hand-built CSR arena, and an entirely empty arena (0, not
-`-1`). `graphblas` lib tests: 41 → 43.
-
-Allow-list additions (`crates/graphblas-sys/build.rs`): `GrB_Orientation`, plus
-`GrB_Global_set_INT32` and `GxB_JIT_Control` for §36.4. `bindings_generated.rs` regenerated
-with `GRAPHBLAS_SYS_UPDATE_BINDINGS=1`; `bindings_up_to_date` passes.
-
-### 36.2 Two gate-script bugs that had to be fixed before gate (a) could be re-run at all
-
-Both were found by running `ci/sanitizers.sh thread off` on a fresh checkout, and both made the
-gate **report PASS while executing nothing**. Neither changes which tests the gate exercises.
-
-1. **`run()` ended on a `tee`**, so its exit status was always `0`. The
-   `run build-only … || { cat …; exit 1; }` line therefore could never fire. A run in which the
-   build failed printed `rc=101 reports=0` on every line and finished with
-   "sanitizer gate (thread, OpenMP=off): PASS". The rc is now propagated, and any test run
-   exiting non-zero fails the gate on its own (previously only the frame classifier could).
-2. **The TSan leg needs nightly and the script called a bare `cargo`.** That works only when
-   nightly is the ambient default; here `stable` is, and every invocation died with "the `-Z`
-   flag is only accepted on the nightly channel" — and, because of (1), still said PASS. Two
-   further facts are now baked in: `cargo +nightly` is *not* usable, because the `cargo` on this
-   machine's PATH is Homebrew's, not the rustup shim ("no such command: `+nightly`"); and
-   nightly `cargo` still resolves `rustc` off PATH, so nightly's whole `bin` directory is put
-   first and `RUSTC` exported. Override with `CARGO`/`RUSTC`.
-
-### 36.3 Gate (a) results
-
-`HAZARD_NNZ=200 HAZARD_ROUNDS=5000`, one test per process, nightly
-`aarch64-apple-darwin` for the TSan legs, macOS 26.5 arm64.
-
-| run | probes (4) | `nodus-core` concurrency tests (2) | verdict |
-|---|---|---|---|
-| **TSan, OpenMP OFF** | 0 reports, rc=0 each | 0 reports, rc=0 each | **PASS** (was 5 + 2) |
-| **TSan, OpenMP ON** | 0 reports, rc=0 each | 0 reports, rc=0 each | PASS |
-| **ASan, OpenMP OFF** | 0 reports, rc=0 each | 0 reports, rc=0 each | PASS (C instrumented, Rust not) |
-| **ASan, OpenMP ON** | 0 reports, rc=0 each | 0 reports, rc=0 each | PASS (C instrumented, Rust not) |
-
-**All four configurations pass.** §29.5's gate (a) is closed.
-
-**The control, because "it passes now" is worth nothing without it.** With `container.rs`
-reverted to its pre-fix state (`git checkout 2499ffe -- crates/graphblas/src/container.rs`) and
-*nothing else changed* — same script, same flags, same `CARGO_TARGET_DIR`, so the same
-instrumented `libgraphblas` — the same command reproduces §32.2 exactly:
-
-```
-rc=101  reports=5   probe-lifecycle_vs_readers_of_superseded_generation_unguarded
-rc=101  reports=2   probe-lifecycle_vs_readers_of_superseded_generation_guarded
---- thread / OpenMP=off: reports whose stacks name our code: YES
-$ grep -h "SUMMARY: ThreadSanitizer" /tmp/san-control/*.log | sort | uniq -c
-   3 SUMMARY: ThreadSanitizer: data race GB_hyper.h:41 in GB_nvec_nonempty_set
-   4 SUMMARY: ThreadSanitizer: data race GB_hyper.h:54 in GB_nvec_nonempty_update
-```
-
-and with the fix in place the identical command reports `rc=0 reports=0` on all seven lines.
-**No other race surfaced** in any completed configuration — no report at all, ours or
-GraphBLAS-internal.
-
-Cost note, since it shapes what CI can be asked to do: each configuration needs its own
-sanitizer-instrumented build of the vendored C (~7 600 objects at `-O3`), and on this machine —
-shared, at load 30–66 throughout from processes outside this lane — a single configuration took
-between forty minutes and three hours. ASan/OpenMP-ON was started, killed once to free CPU for
-gate (b), and finished afterwards from its cached objects in `target-san-address-on/`; it is
-reported above only because it actually completed.
-
-### 36.4 §34.1's `GxB_JIT_ERROR`, diagnosed and fixed
-
-The report was right that it should be impossible — and the reason it happens is that the
-process is not talking to the library everyone assumed.
-
-- **The vendored library cannot produce it.** `GRAPHBLAS_USE_JIT=OFF` makes
-  `cmake_modules/GraphBLAS_JIT_paths.cmake:60` `add_compile_definitions(NJIT)`;
-  `GB_jitifyer_init` then clamps the control to `GxB_JIT_RUN`, and every
-  `return (GxB_JIT_ERROR)` in `GB_jitifyer.c` (lines 2056, 2086) sits inside an
-  `#ifndef NJIT`. Measured, not inferred: `GrB_Global_get_INT32(GrB_GLOBAL, &v,
-  GxB_JIT_C_CONTROL)` against this repo's build returns **2** (`GxB_JIT_RUN`).
-- **The extension resolves a different libgraphblas.** `crates/nodus-py`'s cdylib depends on
-  `@rpath/libgraphblas.10.dylib` and carries **no `LC_RPATH` at all** — §29 already recorded
-  that the rpath reaches only the emitting crate's own targets and that `cargo test` works
-  because cargo sets `DYLD_FALLBACK_LIBRARY_PATH` itself; a Python process gets no such help.
-  Loading the built module in CPython 3.14 and enumerating the process's images:
-
-  ```
-  LOADED: /private/tmp/nodusmod/nodus.so
-  LOADED: /opt/homebrew/Cellar/suite-sparse/7.14.1/lib/libgraphblas.10.5.1.dylib
-  ```
-
-  and that library reports `GxB_JIT_C_CONTROL = 4` (`GxB_JIT_ON`). Its first JIT-needing kernel
-  tries to invoke a C compiler; on failure `GB_jitifyer_load2_worker` lowers the control to
-  `GxB_JIT_LOAD`, deletes the artefact and returns `GxB_JIT_ERROR` — **once**. Every later call
-  then punts to the generic kernel and succeeds. That is exactly §34.1's symptom, including its
-  independence of which kernel is first and of `GRAPHBLAS_CACHE_PATH`.
-- **Fix** (`crates/graphblas/src/lib.rs`): `ensure_init` now sets `GxB_JIT_C_CONTROL =
-  GxB_JIT_OFF` immediately after `GrB_init`, in whatever library the process resolved. A no-op
-  on the vendored build; on a JIT-enabled one it removes the compile-at-runtime path entirely,
-  which D-04 does not want in any case. A failed set is deliberately not fatal (a library that
-  does not know the option has no JIT to disable). `crates/graphblas/tests/jit_off.rs` asserts
-  the control reads `GxB_JIT_OFF` after `Context::new()`.
-- **Can `nodus-py`'s `warm_up_jit` be deleted?** *This* lane's fix removes the cause for any
-  process that has called into `crates/graphblas` — which `import nodus` does before any user
-  code runs — so **yes, on the merits**, and the owner of `nodus-py` should delete it (not
-  touched here). Two caveats worth carrying: the underlying defect is that the extension can
-  bind to a *foreign* GraphBLAS at all, which is a packaging problem (`scripts/build-wheel.sh`'s
-  delocate step fixes it for a built wheel, but not for a `maturin develop` / plain-cdylib
-  import), and disabling that library's JIT does not make it the right library to be using.
-
-### 36.5 Gate (b), and why the guard is still here
-
-`ci/hazard-probes.sh`, unchanged, at this commit, run to completion over **both** OpenMP
-settings. Final line: **`summary: failures=2 signal-deaths=0`** — 62 of 64 runs `ok rc=0`.
-
-What passed: **all 60 process-per-test runs** (4 probes × 5 iterations + 2 `nodus-core`
-concurrency tests × 5 iterations, per OpenMP setting) and **both serial workspace suites**,
-with **zero signal deaths** — which is what this gate exists to detect.
-
-What failed, identically on `on` and `off`: the **parallel** workspace suite, in `nodus-bench`.
-
-```
-FAIL rc=101  openmp=on  workspace suite (parallel)   [4 tests]
-FAIL rc=101  openmp=off workspace suite (parallel)   [2 tests]
-  memory::tests::every_kind_produces_a_coherent_record
-  memory::tests::the_input_edge_list_is_excluded_from_the_engine_figures
-  memory::tests::identified_costs_more_rust_heap_than_structural_on_the_same_graph
-  meter::tests::the_allocator_tracks_a_known_allocation_and_its_free
-  → "identified side tables should show up as Rust heap (-979874 vs 137895)"
-```
-
-All four are **`nodus-bench`'s global-allocator metering tests** (§35), and the negative byte
-count says what they are: a process-wide allocator delta measured while other test threads
-allocate and free concurrently. They pass serially and cannot pass under
-`cargo test --workspace`. This is a pre-existing defect in another lane's crate — §35 landed
-after §32 ran gate (b), which is why §32 did not see it — and it has nothing to do with the
-guard, with GraphBLAS, or with this lane's change. `nodus-bench` is not this lane's crate and
-was not touched. Which *subset* of the four fails varies run to run (4 on the `on` leg, 2 on
-`off`), exactly as a race in the measurement should.
-
-**So the guard stays, and the reason has moved.** §29.5 gated removal on (a) and (b) both
-passing. (a) now passes — and, for the first time, passes *because the hazard it found is
-gone*, not because it was not looked for. (b) does **not** pass at this commit, for a reason
-outside this lane and outside the engine. Removing a database-wide lock on a run whose gate is
-red — even when the red is someone else's allocator arithmetic — would repeat exactly the
-pattern §32 exists to document, so it was not done. What is left is now small and precise:
-
-1. Make `nodus-bench`'s four metering tests parallel-safe (or `#[ignore]` them under a parallel
-   run) — `nodus-bench`'s owner.
-2. Finish `ci/sanitizers.sh address on` on a machine that is not saturated.
-3. Then apply the guard-removal patch §32.4 describes: drop `Arc<RwLock<()>>` from
-   `Snapshot`/`WorkingSnapshot` and the four published and working relation types, delete
-   `Snapshot::guard()`, drop `LiveView::with_guard`'s lock acquisition (keeping a no-op
-   `with_guard` so `nodus-algo` keeps compiling), rename `CommitStats::guarded`/`unguarded` to
-   `container_load`/`rust_build`, and correct every doc comment that calls the guard a
-   GraphBLAS-engine necessity — it never was one, and since `e70d5a2` the hazard it was
-   retained for no longer exists.
-
-**The latency the removal would recover, bounded from the numbers this lane did measure.** The
-`guarded` column is *time holding the guard*, not lock overhead: at 10⁵ edges a single-edge
-identified commit reports `total=12.41 ms  rust build=11.59 ms  guarded=658 µs (5.3 %)`, and
-that 658 µs is almost entirely the O(1) container loads, which removing the lock does not
-remove. What removal actually deletes is one uncontended `RwLock` write acquire/release per
-published level on the commit path and one read acquire/release per bounded reader stretch —
-tens of nanoseconds each, i.e. **below the resolution of these tests**. So the honest
-prediction is *no measurable commit-latency change*; the case for removal is that readers stop
-being serialised against a commit at all, not that commits get faster. **Not measured directly,
-because the patch was not applied.**
-
-**One flake worth recording, since it is an assertion about the guard.**
-`snapshot::tests::timing_identified_and_hyper_commit_guarded_fraction_at_scale` failed once in
-the serial workspace run with `del_stats.guarded < del_total / 2` — `guarded=63.70 ms` of a
-`75.24 ms` commit, 84.7 %. It passes on re-run (`651 µs`, 5.3 %) and passed in gate (b)'s own
-serial run. It is a wall-clock ratio assertion taken while this shared machine sat at load
-30–66, so the O(1) load section was simply descheduled mid-measurement. Not a regression, and
-not related to this lane's change — but it is a structurally flaky assertion and will keep
-firing on loaded CI. Recorded rather than silently re-run away.
-
-### 36.6 Verification
-
-```
-$ git checkout --detach v0-engine && git rev-parse --short HEAD   # 2499ffe
-$ git submodule update --init --depth 1 vendor/GraphBLAS
-
-$ ci/sanitizers.sh thread off    # PASS, 0 reports   (pre-fix control: 5 + 2, rc=101)
-$ ci/sanitizers.sh thread on     # PASS, 0 reports
-$ ci/sanitizers.sh address off   # PASS, 0 reports
-$ ci/sanitizers.sh address on    # PASS, 0 reports
-$ ci/hazard-probes.sh            # failures=2 signal-deaths=0: 60/60 process-per-test runs ok
-                                 # on both OpenMP settings, both serial suites ok; the two
-                                 # PARALLEL suites fail in nodus-bench (§36.5)
-$ cargo test --workspace -- --test-threads=1
-$ cargo clippy --workspace --all-targets
-$ cargo deny check
-```
-
-Guardrail grep over this lane's added `nodus-core` lines
-(`eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|\.clear\(`, comments excluded): **no matches** —
-this lane changed **no `nodus-core` line at all**. The whole fix is in
-`crates/graphblas/src/container.rs`, `crates/graphblas/src/lib.rs`,
-`crates/graphblas-sys/build.rs` (+ regenerated bindings) and `ci/sanitizers.sh`.
