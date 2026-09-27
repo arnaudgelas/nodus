@@ -61,6 +61,36 @@ pub(crate) fn ensure_init() {
             ffi::GrB_Info::GrB_SUCCESS,
             "GrB_init failed: {info:?}"
         );
+
+        // D-04 ships the vendored GraphBLAS with `GRAPHBLAS_USE_JIT=OFF`, which defines
+        // `NJIT` and clamps `GxB_JIT_C_CONTROL` to `GxB_JIT_RUN`. That is a *build-time*
+        // property of the library this crate builds -- not of the library a given process
+        // ends up bound to. §36.4: `nodus_py`'s extension module carries no rpath to the
+        // vendored dylib (only the emitting crate's own targets get one, and `cargo test`
+        // works solely because cargo sets `DYLD_FALLBACK_LIBRARY_PATH` itself), so inside
+        // a Python process dyld can satisfy `@rpath/libgraphblas.10.dylib` from some other
+        // GraphBLAS 10.x with the same install name -- e.g. Homebrew's `suite-sparse`,
+        // which reports `GxB_JIT_C_CONTROL = GxB_JIT_ON`. That library's *first* JIT-needing
+        // kernel tries to invoke a C compiler, fails, returns `GxB_JIT_ERROR` once, lowers
+        // its own control to `GxB_JIT_LOAD` and punts to the generic kernel from then on --
+        // exactly the "first call fails, every later one succeeds" anomaly §34.1 recorded.
+        //
+        // So turn the JIT off at runtime, in whatever library we are actually talking to.
+        // On the vendored build this is a no-op (the control is already below `ON`); on a
+        // JIT-enabled one it removes the whole compile-at-runtime path, which D-04 does not
+        // want anyway (no runtime compiler, no cache directory, no `$HOME/.SuiteSparse`
+        // writes). A failure here is deliberately *not* fatal: it means the library does not
+        // know the option, which is itself a library with no JIT to disable.
+        //
+        // SAFETY: `GrB_GLOBAL` is a process-lifetime built-in handle and `GrB_init` has just
+        // succeeded, so a global-option set is valid here.
+        let _ = unsafe {
+            ffi::GrB_Global_set_INT32(
+                ffi::GrB_GLOBAL,
+                ffi::GxB_JIT_Control::GxB_JIT_OFF as i32,
+                ffi::GxB_Option_Field::GxB_JIT_C_CONTROL as std::os::raw::c_int,
+            )
+        };
     });
 }
 

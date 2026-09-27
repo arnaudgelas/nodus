@@ -57,20 +57,33 @@ fi
 # call a bare `cargo`, which works only if nightly happens to be the active toolchain;
 # on a fresh checkout with `stable` as the default every run died with "the `-Z` flag is
 # only accepted on the nightly channel" -- and, because of the `run` bug fixed above,
-# still printed PASS. Select the channel explicitly instead of depending on the ambient
-# default. Override with `CARGO_TOOLCHAIN=` (empty) to use whatever is active.
-if [ "$SAN" = thread ]; then
-  CARGO_TOOLCHAIN="${CARGO_TOOLCHAIN-+nightly}"
-else
-  CARGO_TOOLCHAIN="${CARGO_TOOLCHAIN-}"
+# still printed PASS. Resolve the binaries explicitly instead of depending on the
+# ambient default. Note `+nightly` is NOT usable here: on this machine the `cargo` on
+# PATH is Homebrew's, not the rustup shim, and it rejects `+toolchain` directives
+# ("no such command: `+nightly`"). `rustup which` gives a real path that works either
+# way. Set `CARGO`/`RUSTC` in the environment to override.
+CARGO="${CARGO:-cargo}"
+RUSTC_BIN="${RUSTC:-rustc}"
+if [ "$SAN" = thread ] && [ -z "${CARGO:-}" -o "${CARGO:-cargo}" = cargo ]; then
+  if command -v rustup >/dev/null 2>&1 && rustup which --toolchain nightly cargo >/dev/null 2>&1; then
+    CARGO="$(rustup which --toolchain nightly cargo)"
+    RUSTC_BIN="$(rustup which --toolchain nightly rustc)"
+    # Nightly cargo still resolves `rustc` off PATH, which here is Homebrew's stable
+    # ("the option `Z` is only accepted on the nightly compiler"). Put nightly's whole
+    # bin directory first so cargo, rustc and rustdoc all come from one toolchain.
+    PATH="$(dirname "$CARGO"):$PATH"
+    export PATH RUSTC="$RUSTC_BIN"
+  fi
 fi
+HOST_TARGET="$("$RUSTC_BIN" -vV | awk '/^host:/ {print $2}')"
+echo "cargo: $CARGO ($("$CARGO" --version 2>&1 | head -1)); rustc: $RUSTC_BIN" | tee -a "$OUT/summary.txt"
 
 # macOS: the vendored dylib is itself sanitizer-instrumented, so it pulls in Apple
 # clang's own runtime at load time and the Rust runtime then reports "Interceptors are
 # not working ... loaded too late (e.g. via dlopen)". Forcing the Rust runtime in first
 # via DYLD_INSERT_LIBRARIES is the documented remedy (the abort message itself says so).
 if [ "$(uname -s)" = Darwin ]; then
-  RT_DIR="$(rustc ${CARGO_TOOLCHAIN:-} --print sysroot)/lib/rustlib/$HOST_TARGET/lib"
+  RT_DIR="$("$RUSTC_BIN" --print sysroot)/lib/rustlib/$HOST_TARGET/lib"
   case "$SAN" in
     thread)  RT="$(echo "$RT_DIR"/librustc-*_rt.tsan.dylib)" ;;
     address) RT="$(echo "$(dirname "$(xcrun --find clang)")"/../lib/clang/*/lib/darwin/libclang_rt.asan_osx_dynamic.dylib)" ;;
@@ -103,7 +116,7 @@ run() { # run <label> <cargo test args...>
   # -Zbuild-std (TSan only): nightly refuses to link sanitizer-instrumented crates
   # against an uninstrumented prebuilt std ("mixing -Zsanitizer will cause an ABI
   # mismatch"), and an instrumented std is what we want anyway.
-  cargo $CARGO_TOOLCHAIN test $BUILD_STD --target "$HOST_TARGET" "$@" > "$OUT/$label.log" 2>&1
+  "$CARGO" test $BUILD_STD --target "$HOST_TARGET" "$@" > "$OUT/$label.log" 2>&1
   local rc=$?
   local reports
   reports=$(grep -c 'WARNING: ThreadSanitizer\|ERROR: AddressSanitizer' "$OUT/$label.log")

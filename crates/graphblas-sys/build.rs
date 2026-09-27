@@ -405,6 +405,8 @@ fn generate_bindings(header_dir: &PathBuf, manifest_dir: &PathBuf, out_dir: &Pat
         .allowlist_type("GrB_Desc_Field")
         .allowlist_type("GrB_Desc_Value")
         .allowlist_type("GxB_Option_Field")
+        // §36: the `GxB_JIT_C_CONTROL` values (`GxB_JIT_OFF` .. `GxB_JIT_ON`).
+        .allowlist_type("GxB_JIT_Control")
         .allowlist_type("GxB_Context")
         .allowlist_type("GxB_Container")
         .allowlist_type("GxB_Container_struct")
@@ -511,6 +513,11 @@ fn generate_bindings(header_dir: &PathBuf, manifest_dir: &PathBuf, out_dir: &Pat
         // whether the linked library was compiled with OpenMP; used by the
         // `openmp_probe` test and by anyone deciding a thread budget (D-18).
         .allowlist_function("GrB_Global_get_INT32")
+        // §36 / D-04: `GrB_Global_set_INT32(GrB_GLOBAL, GxB_JIT_OFF, GxB_JIT_C_CONTROL)`
+        // is how `graphblas::ensure_init` turns the runtime JIT off in whatever
+        // libgraphblas the process actually resolved -- which is not necessarily the
+        // vendored, `NJIT`-compiled one (see §36.4).
+        .allowlist_function("GrB_Global_set_INT32")
         .allowlist_var("GrB_BOOL")
         .allowlist_var("GrB_INT8")
         .allowlist_var("GrB_INT16")

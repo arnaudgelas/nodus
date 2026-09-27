@@ -405,6 +405,15 @@ pub enum GxB_Option_Field {
     GxB_JIT_CUDA_PREFACE = 7100,
     GxB_PRINT_FUNCTION = 7104,
 }
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum GxB_JIT_Control {
+    GxB_JIT_OFF = 0,
+    GxB_JIT_PAUSE = 1,
+    GxB_JIT_RUN = 2,
+    GxB_JIT_LOAD = 3,
+    GxB_JIT_ON = 4,
+}
 unsafe extern "C" {
     pub static GrB_GLOBAL: GrB_Global;
 }
@@ -1520,6 +1529,13 @@ unsafe extern "C" {
     pub fn GrB_Global_set_Scalar(
         object: GrB_Global,
         arg1: GrB_Scalar,
+        arg2: ::std::os::raw::c_int,
+    ) -> GrB_Info;
+}
+unsafe extern "C" {
+    pub fn GrB_Global_set_INT32(
+        object: GrB_Global,
+        arg1: i32,
         arg2: ::std::os::raw::c_int,
     ) -> GrB_Info;
 }
