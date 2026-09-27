@@ -93,6 +93,15 @@ pub fn peak_live_bytes() -> i64 {
     PEAK_LIVE.load(Ordering::Relaxed)
 }
 
+/// Reset the [`peak_live_bytes`] high-water mark to the current live figure.
+///
+/// Peak RSS cannot be reset (the kernel owns it), but the Rust-heap peak can, and that is
+/// what makes a *per-phase* Rust-heap peak measurable in one process — used by
+/// [`crate::checkpoint`] to bound what `save` and `load` each allocate.
+pub fn reset_peak_live() {
+    PEAK_LIVE.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
+}
+
 /// Total allocation calls since process start.
 pub fn alloc_count() -> u64 {
     ALLOCS.load(Ordering::Relaxed)

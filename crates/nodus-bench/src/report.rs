@@ -4,6 +4,7 @@
 //! and the crate adds **no new dependency** beyond `libc`, which the workspace already has —
 //! so `cargo deny check` sees no new licence at all.
 
+use crate::checkpoint::Record as CkRecord;
 use crate::memory::Record;
 use crate::split::Split;
 
@@ -414,4 +415,94 @@ mod tests {
         assert!(t.lines().count() == 3, "header, rule, one row:\n{t}");
         assert!(t.contains("structural"));
     }
+}
+
+/// One checkpoint [`CkRecord`] as a JSON object, on one line (T-051/T-052).
+pub fn checkpoint_json(r: &CkRecord) -> String {
+    format!(
+        concat!(
+            "{{\"record\":\"checkpoint\",\"env\":{env},\"phase\":\"{phase}\"",
+            ",\"kind\":\"{kind}\",\"seed\":{seed},\"with_column\":{col}",
+            ",\"vertices\":{vertices},\"binary_edges\":{be},\"stored_entries\":{stored}",
+            ",\"gb_level_bytes\":{gbl},\"rust_heap_bytes\":{rust}",
+            ",\"build_ms\":{build},\"save_ms\":{save},\"load_ms\":{load}",
+            ",\"file_bytes\":{fb},\"file_count\":{fc},\"bytes_per_entry\":{bpe}",
+            ",\"disk_over_memory\":{dom}",
+            ",\"write_mb_per_s\":{wmb},\"write_entries_per_s\":{wes}",
+            ",\"read_mb_per_s\":{rmb},\"read_entries_per_s\":{res}",
+            ",\"rss_after_build\":{r1},\"rss_after_save\":{r2},\"rss_after_load\":{r3}",
+            ",\"save_rss_delta\":{rd},\"save_peak_live_delta\":{spl}",
+            ",\"load_peak_live_delta\":{lpl},\"load_rss_isolated\":{iso}",
+            ",\"verified\":{ver},\"verify_detail\":\"{vd}\"}}"
+        ),
+        env = environment(),
+        phase = r.config.phase.name(),
+        kind = r.config.kind.name(),
+        seed = r.config.seed,
+        col = r.config.with_column,
+        vertices = r.vertices,
+        be = r.binary_edges,
+        stored = r.stored_entries,
+        gbl = r.gb_level_bytes,
+        rust = r.rust_heap_bytes,
+        build = f(r.build_ms),
+        save = f(r.save_ms),
+        load = f(r.load_ms),
+        fb = r.file_bytes,
+        fc = r.file_count,
+        bpe = f(r.bytes_per_entry()),
+        dom = f(r.disk_over_memory()),
+        wmb = f(r.write_mb_per_s()),
+        wes = f(r.write_entries_per_s()),
+        rmb = f(r.read_mb_per_s()),
+        res = f(r.read_entries_per_s()),
+        r1 = r.rss_after_build,
+        r2 = r.rss_after_save,
+        r3 = r.rss_after_load,
+        rd = r.rss_after_save as i64 - r.rss_after_build as i64,
+        spl = r.save_peak_live_delta,
+        lpl = r.load_peak_live_delta,
+        iso = r.load_rss_isolated,
+        ver = match r.verified {
+            Some(v) => v.to_string(),
+            None => "null".to_string(),
+        },
+        vd = esc(&r.verify_detail),
+    )
+}
+
+/// A readable table of checkpoint records.
+pub fn checkpoint_table(rs: &[CkRecord]) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "kind             phase       entries    save_ms   load_ms   file_MB  B/ent  disk/mem           wMB/s   wEnt/s      rMB/s   rEnt/s      rssBuild  rssSave  dRSS     savePeakRust  ver\n",
+    );
+    for r in rs {
+        out.push_str(&format!(
+            "{:<16} {:<11} {:<10} {:<9.1} {:<9.1} {:<8.1} {:<6.2} {:<9.3} {:<7.1} {:<11.3e} {:<7.1} {:<11.3e} {:<9.2} {:<8.2} {:<8.2} {:<13.2} {}\n",
+            r.config.kind.name(),
+            r.config.phase.name(),
+            r.stored_entries,
+            r.save_ms,
+            r.load_ms,
+            r.file_bytes as f64 / 1e6,
+            r.bytes_per_entry(),
+            r.disk_over_memory(),
+            r.write_mb_per_s(),
+            r.write_entries_per_s(),
+            r.read_mb_per_s(),
+            r.read_entries_per_s(),
+            r.rss_after_build as f64 / 1e9,
+            r.rss_after_save as f64 / 1e9,
+            (r.rss_after_save as f64 - r.rss_after_build as f64) / 1e9,
+            r.save_peak_live_delta as f64 / 1e9,
+            match r.verified {
+                Some(true) => "ok",
+                Some(false) => "FAILED",
+                None => "-",
+            },
+        ));
+    }
+    out.push_str("(rss/peak columns are GB; disk/mem = file bytes over GraphBLAS arrays + engine Rust heap)\n");
+    out
 }

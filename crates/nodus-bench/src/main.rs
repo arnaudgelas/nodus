@@ -13,6 +13,7 @@
 //! binary says so on stderr when it detects a debug build.
 
 use nodus_bench::build::Kind;
+use nodus_bench::checkpoint;
 use nodus_bench::gen::{self, Family, SizeDist};
 use nodus_bench::memory::{self, ColumnType, Config, Source};
 use nodus_bench::report;
@@ -32,6 +33,7 @@ COMMANDS:
     readpath    T-026/T-027/T-029/T-031: before/after for the read-path operators
     gen         generate a synthetic graph and print its shape
     load        load a local MatrixMarket/SNAP file and print its shape
+    checkpoint  time and memory-profile a D-24 save/load round trip (T-051/T-052)
     quick       the CI sweep (every relation kind, small, < 1 minute)
 
 COMMON OPTIONS:
@@ -59,6 +61,16 @@ split OPTIONS:
 readpath OPTIONS:
     --calls N               probes per traversal class (default 200; BFS uses calls/8)
     --hops N                the finite k_hop depth measured (default 3)
+checkpoint OPTIONS:
+    --kind K                structural | identified | incidence | hyper (default structural)
+    --family F              er | pa | grid (default er)
+    --hyper-sizes D         as for `memory` (default uniform:2:8)
+    --dir PATH              checkpoint store directory (default a temp dir)
+    --phase P               build-save | load | all (default all)
+                            build-save and load isolate peak RSS to one half of the round
+                            trip; run them as two processes against the same --dir.
+    --column                also checkpoint one I64 property per vertex
+    --keep                  do not delete --dir afterwards (implied by --phase build-save)
 ";
 
 struct Args {
@@ -79,6 +91,9 @@ struct Args {
     format: Option<load::Format>,
     calls: u32,
     hops: usize,
+    dir: Option<String>,
+    phase: checkpoint::Phase,
+    keep: bool,
 }
 
 fn parse_policy(s: &str) -> Option<CompactionPolicy> {
@@ -113,6 +128,9 @@ fn parse_args() -> Result<Args, String> {
         format: None,
         calls: 200,
         hops: 3,
+        dir: None,
+        phase: checkpoint::Phase::All,
+        keep: false,
     };
     let next = |it: &mut dyn Iterator<Item = String>, flag: &str| -> Result<String, String> {
         it.next().ok_or_else(|| format!("{flag} needs a value"))
@@ -150,6 +168,12 @@ fn parse_args() -> Result<Args, String> {
                 a.column_type = ColumnType::parse(&v).ok_or(format!("unknown column type {v}"))?;
             }
             "--path" => a.path = Some(next(&mut it, "--path")?),
+            "--dir" => a.dir = Some(next(&mut it, "--dir")?),
+            "--keep" => a.keep = true,
+            "--phase" => {
+                let v = next(&mut it, "--phase")?;
+                a.phase = checkpoint::Phase::parse(&v).ok_or(format!("unknown phase {v}"))?;
+            }
             "--format" => {
                 let v = next(&mut it, "--format")?;
                 a.format = Some(load::Format::parse(&v).ok_or(format!("unknown format {v}"))?);
@@ -372,6 +396,30 @@ fn cmd_readpath(a: &Args) {
     }
 }
 
+fn cmd_checkpoint(a: &Args) {
+    let dir = a.dir.clone().map(std::path::PathBuf::from).unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("nodus-ck-{}-{}", a.kind.name(), std::process::id()))
+    });
+    let keep = a.keep || a.phase == checkpoint::Phase::BuildSave;
+    let r = checkpoint::run(checkpoint::Config {
+        kind: a.kind,
+        family: a.family,
+        sizes: a.sizes,
+        n_vertices: a.n_vertices(),
+        n_edges: a.edges,
+        seed: a.seed,
+        dir,
+        with_column: a.column,
+        phase: a.phase,
+        cleanup: !keep,
+    });
+    if a.json {
+        println!("{}", report::checkpoint_json(&r));
+    } else {
+        print!("{}", report::checkpoint_table(std::slice::from_ref(&r)));
+    }
+}
+
 fn cmd_gen(a: &Args) {
     if a.kind == Kind::Hyper {
         let n = gen::hyperedges_for_memberships(a.edges, a.sizes);
@@ -474,6 +522,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        "checkpoint" => cmd_checkpoint(&a),
         "quick" => cmd_quick(a.json),
         other => {
             eprintln!("unknown command {other}\n\n{USAGE}");

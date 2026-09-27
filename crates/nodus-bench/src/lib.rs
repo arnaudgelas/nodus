@@ -12,6 +12,8 @@
 //! - [`load`]: MatrixMarket and SNAP loaders, from a local path. **Nothing downloads.**
 //! - [`meter`]: a counting global allocator plus peak RSS — and the explanation of why the
 //!   two heaps (Rust's and GraphBLAS's) can be added rather than double-counted.
+//! - [`checkpoint`]: T-051/T-052 — the D-24 checkpoint's save/load timing, on-disk size
+//!   and per-phase peak memory, plus the structural comparison that verifies the round trip.
 //! - [`build`]: assembling a `nodus_core::Database` of a given relation kind, policy and
 //!   level count from a generated or loaded graph.
 //! - [`memory`]: T-085 — the per-component memory measurement and its method.
@@ -25,6 +27,7 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod build;
+pub mod checkpoint;
 pub mod gen;
 pub mod load;
 pub mod memory;

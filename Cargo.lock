@@ -250,6 +250,7 @@ dependencies = [
  "libc",
  "nodus-algo",
  "nodus-core",
+ "nodus-store",
 ]
 
 [[package]]

@@ -8,6 +8,9 @@ publish.workspace = true
 [dependencies]
 nodus-core = { path = "../nodus-core" }
 nodus-algo = { path = "../nodus-algo" }
+# T-051/T-052 (`src/checkpoint.rs`): the D-24 `CheckpointStore` this harness times.
+# Workspace-internal path dependency; no new external crate or licence surface.
+nodus-store = { path = "../nodus-store" }
 libc = "0.2"
 
 [lib]
