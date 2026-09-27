@@ -1293,6 +1293,10 @@ mod tests {
         })
         .unwrap();
 
+        // T-082's `--check` pass on the fixture itself: if a helper ever builds a database
+        // that is already structurally invalid, every test built on it is measuring nothing.
+        db.check().assert_clean();
+
         (db, ids)
     }
 
@@ -1301,6 +1305,12 @@ mod tests {
     /// as their own correctness bar: same edges, same parallel-edge ids, same hyper-relation
     /// memberships, same column values, same slot-allocator generation state.
     fn assert_equivalent(original: &Snapshot, loaded: &Snapshot, ids: &[VertexId]) {
+        // T-082: both sides must be structurally valid before any field-by-field comparison
+        // is meaningful. (`CheckpointStore::load` also refuses a non-clean reconstruction, so
+        // this is belt-and-braces on the `loaded` side and the real check on the `original`.)
+        original.check().assert_clean();
+        loaded.check().assert_clean();
+
         let verts = original.vertex_allocator();
         let loaded_verts = loaded.vertex_allocator();
         assert_eq!(verts.slot_count(), loaded_verts.slot_count());
