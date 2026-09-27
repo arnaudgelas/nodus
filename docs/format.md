@@ -5,9 +5,8 @@ halves:
 
 1. **The checkpoint format (D-24)** — the engine's own on-disk form, written by
    `Database::save` and read by `Database::load`. Referenced as normative by
-   [`05-persistence.md`](design/05-persistence.md) §1. **Not written yet**: the implementation
-   is in `crates/nodus-store/src/checkpoint.rs` and `docs/V0-SCAFFOLD-STATUS.md` §21 describes
-   it, but neither is a specification. This remains T-054's open half.
+   [`05-persistence.md`](design/05-persistence.md) §1. Specified in §6–§14 below; implemented
+   in `crates/nodus-store/src/checkpoint.rs`.
 2. **The interchange formats (T-091)** — MatrixMarket, CSV and HIF: what nodus reads from and
    writes to the outside world. Specified below; implemented in `crates/nodus/src/io/` and
    `crates/nodus/src/hif.rs`, with the Python surface in `crates/nodus-py`.
@@ -199,3 +198,379 @@ which is not on `deny.toml`'s allow list — adding it would need a licence exce
 this pass's rules forbid taking unilaterally. Full reasoning and the measurements are in
 `docs/V0-SCAFFOLD-STATUS.md` §34. The CSV path covers the same vertex/edge shape in the
 meantime; revisit when a licence exception is actually wanted, or if `ahash` leaves the tree.
+
+---
+
+# The checkpoint format (D-24)
+
+Normative from here on. A reader implemented from §6–§14 alone reads what
+`nodus_store::checkpoint::CheckpointStore::save` writes at `FORMAT_VERSION = 1`. Where the
+prose and `crates/nodus-store/src/checkpoint.rs` disagree, the code is the bug.
+
+Two things the design doc ([`05-persistence.md`](design/05-persistence.md) §1) names are
+**not in this format**, and are called out here rather than left for a reader to discover:
+
+- **There is no CRC anywhere in a checkpoint.** `nodus-store` does have a CRC32C
+  (`src/crc32c.rs`), but it belongs to the D-23 write-ahead log's record framing, not to the
+  checkpoint. A corrupt checkpoint file is detected only where the structure makes it
+  detectable (magic, version, `Ap` length, value tags, a short read); a flipped bit inside an
+  `Ai` array is read back as data.
+- **There is no compression and no zstd framing.** Every array is written as plain
+  little-endian fixed-width integers. §15 measures what zstd *would* buy.
+
+---
+
+## 6. Directory layout
+
+```text
+<root>/
+  MANIFEST                          the only file written by atomic rename; names the current
+                                    checkpoint. Absent => the store has never been saved to.
+  snap/
+    <N>/                            N is a decimal u64 with no padding ("0", "1", ...)
+      catalog                       names, kinds, roles, capacities
+      generations                   both SlotAllocators' generation vectors and free lists
+      rel/<name>.grbmat             one per structural relation   (dense CSR image)
+      rel/<name>.idmat              one per identified relation   (flat triple list)
+      inc/<name>__<role>.grbmat     one per (hyper-relation, role) pair
+      col/<name>.col                one per property column
+```
+
+`<name>` is the relation/column name verbatim, used as a filename. **A name containing `/`,
+`\`, a NUL, or the two-character sequence `__` (for a hyper-relation) is not representable
+and the writer does not check for it** — a real gap, recorded rather than papered over; v0
+mints names only from `WriteTxn::declare_*`, which does not validate them either.
+
+`snap/<N>` directories other than the one `MANIFEST` names are orphans (§12).
+
+Absent directories mean nothing: a checkpoint of a database with no hyper-relations still
+creates an empty `inc/`, because the writer `create_dir_all`s all three unconditionally. A
+reader must not infer anything from a directory's existence — the **catalog is the only
+authority** on what the checkpoint contains.
+
+## 7. Primitives
+
+All integers are **little-endian**, fixed width, unaligned, with no padding between fields.
+
+| Notation | Encoding |
+|---|---|
+| `u32`, `u64`, `i64` | 4 / 8 / 8 bytes, two's complement for `i64` |
+| `f64` | 8 bytes, IEEE-754 binary64, exactly `f64::to_le_bytes` (a NaN's payload survives) |
+| `bool` | 1 byte; written as `0x00`/`0x01`, read as *"non-zero is true"* |
+| `bytes` | `u64` length `L`, then `L` raw bytes |
+| `str` | a `bytes` whose content must be valid UTF-8; otherwise `Corrupt` |
+| `vec<u64>` | `u64` count `n`, then `n` × `u64` |
+| `vec<u32>` | `u64` count `n`, then `n` × `u32` (note: the **count** is 8 bytes, the elements 4) |
+
+There is no self-delimiting record framing and no length prefix on a file as a whole: every
+file is read strictly sequentially, and each field's length is implied by the one before it.
+A truncated file therefore fails as a short read (`Io`, `UnexpectedEof`), never as a
+mis-parse.
+
+## 8. File header
+
+Every file, `MANIFEST` included, begins with the same 8 bytes:
+
+```text
+offset 0  [4] magic      a file-kind tag, ASCII
+offset 4  [4] version    u32; FORMAT_VERSION = 1
+```
+
+| Magic | ASCII | File |
+|---|---|---|
+| `4e 44 43 4d` | `NDCM` | `MANIFEST` |
+| `4e 44 43 54` | `NDCT` | `catalog` |
+| `4e 44 47 4e` | `NDGN` | `generations` |
+| `4e 44 4d 58` | `NDMX` | `*.grbmat` (BOOL matrix image) |
+| `4e 44 49 44` | `NDID` | `*.idmat` (identified triple list) |
+| `4e 44 43 4c` | `NDCL` | `*.col` (property column) |
+
+A magic that is not the one expected **for that file's role** is `BadMagic { expected, found }`
+— the check is per call site, so a `catalog` whose bytes happen to be a valid `generations`
+file is still rejected. A version field other than `1` is
+`UnsupportedVersion { found, max_known: 1 }`.
+
+## 9. `MANIFEST` (24 bytes, fixed)
+
+```text
+[8]  header                    NDCM, version
+[8]  snapshot_id       u64     the N of the current snap/<N>
+[8]  watermark_txn_id  u64     every D-23 log transaction with txn_id <= this is already
+                               reflected in the checkpoint; 0 when no log is in use
+```
+
+`MANIFEST` is read whole into memory and decoded from the slice, so trailing bytes past
+offset 24 are **ignored**.
+
+## 10. `catalog`
+
+The catalog is the checkpoint's table of contents; nothing else enumerates its objects.
+
+```text
+[8]  header                    NDCT, version
+u64  n_structural
+     n_structural × { str name ; u64 capacity }
+u64  n_identified
+     n_identified × { str name ; u64 capacity }
+u64  n_hyper
+     n_hyper × { str name ; u64 n_roles ; n_roles × str role ; u64 vertex_capacity
+                 ; u64 edge_capacity }
+u64  n_columns
+     n_columns × str name
+```
+
+`capacity` is the relation's matrix dimension (a power of two, ≥ 16), not its live vertex
+count. Role order is significant: it is the declared order, and the loader rebuilds the
+hyper-relation with exactly this role list in exactly this order.
+
+## 11. The object files
+
+### `rel/<name>.grbmat` and `inc/<name>__<role>.grbmat` — a BOOL matrix image
+
+```text
+[8]       header       NDMX, version
+u64       nrows        must equal the catalog capacity for this object
+vec<u64>  Ap           length is exactly nrows + 1; non-decreasing; Ap[0] == 0
+vec<u64>  Ai           length is exactly Ap[nrows]; Ai[Ap[r] .. Ap[r+1]] are row r's columns
+```
+
+Always **dense** CSR: `Ap` has one slot per row of the matrix's full capacity whether or not
+the row is occupied. The live matrix may be hypersparse; the hypersparse present-vector (`Ah`)
+is resolved into real row ids at save time and is never persisted. There is **no `Ax`**: a
+BOOL matrix's entries are all `true` (the only writer is `set_element(_, _, true)`), so
+membership in `Ai` carries all the information there is.
+
+A checkpoint is also a **full compaction**: under `CompactionPolicy::SizeTiered` a live
+relation may hold several immutable levels with tombstones, and what is written here is the
+merged, newest-wins view. A checkpoint therefore never contains a tombstone, and a loaded
+relation always has exactly one level whatever policy produced it.
+
+Entries are written sorted ascending by `(row, col)`, and duplicates cannot occur. A reader
+**must not** rely on sortedness for correctness (the loader re-sorts), but a writer must
+produce it for byte-identical re-saves.
+
+`Ap.len() != nrows + 1` is `Corrupt`. Every other invariant above is **unchecked** by this
+implementation: an `Ai` shorter than `Ap[nrows]` is a short read; an `Ai` value at or beyond
+the column capacity is passed through to `GrB_Matrix_build`, which reports it as an engine
+error.
+
+For an incidence file the row dimension is the **vertex** capacity and the column dimension is
+the hyperedge capacity, so `nrows` is the hyper-relation's `vertex_capacity`.
+
+### `rel/<name>.idmat` — an identified relation
+
+```text
+[8]  header       NDID, version
+u64  n
+     n × { u64 src_slot ; u64 dst_slot ; u64 edge_id_raw }
+```
+
+A flat triple list, **not** a matrix: an identified relation's matrix cell holds a derived
+*representative* `EdgeId` for the pair, and the authoritative data is the full `(s, t, EdgeId)`
+list its side tables hold. Parallel edges appear as several triples with the same `(s, t)` and
+distinct `edge_id_raw`, and their relative order is the order the loader reproduces (which
+determines which one becomes the representative). `edge_id_raw` is `EdgeId::to_raw()`, the
+packed generation/slot word; the loader does not validate it against `generations`.
+
+The relation's capacity is in the catalog, not in this file.
+
+### `col/<name>.col` — a property column
+
+```text
+[8]  header       NDCL, version
+u64  n            number of set entries (never the slot count)
+     n × { u64 slot_index ; value }
+```
+
+A `value` is a 1-byte tag then its payload:
+
+| Tag | Type | Payload |
+|---|---|---|
+| `0x00` | `Bool` | `bool` (1 byte) |
+| `0x01` | `I64` | `i64` |
+| `0x02` | `F64` | `f64` |
+| `0x03` | `String` | `str` |
+| `0x04` | `Bytes` | `bytes` |
+| `0x05` | `Timestamp` | `i64`, milliseconds since the Unix epoch |
+
+`Value::Null` is **never written**: an unset slot is absent from the list, and that is what
+makes a column's file O(set entries) rather than O(capacity). Any other tag byte is `Corrupt`.
+
+A column is untyped on disk: nothing forbids two entries of one column carrying different
+tags, and the loader accepts it, because `Column` itself is a heterogeneous slot→`Value` map.
+Entries are written in ascending `slot_index`; the loader does not require it.
+
+**Labels are columns.** The facade stores label *L* as the `Bool` column `@label:L`
+(`nodus::LABEL_COLUMN_PREFIX`), so labels are checkpointed by this file and there is no
+`labels/` directory, unlike the design doc's layout — `nodus-core` has no label concept of its
+own for a `labels/` directory to hold.
+
+### `generations`
+
+```text
+[8]        header               NDGN, version
+vec<u32>   vertex_generations   one u32 per vertex slot ever allocated
+vec<u64>   vertex_free_list     slot indices currently free, in the allocator's own stack order
+vec<u32>   edge_generations
+vec<u64>   edge_free_list
+```
+
+This is the whole of identity state (D-05). Restoring it is what makes a `VertexId` minted
+before a save still resolve after a load, and what keeps the next id a loaded database mints
+from colliding with a freed one.
+
+## 12. Write protocol, atomicity, and orphan GC
+
+`save(snapshot, watermark_txn_id)`:
+
+1. `N := (MANIFEST's snapshot_id) + 1`, or `0` when there is no `MANIFEST`.
+2. `mkdir -p snap/N/{rel,inc,col}`.
+3. Write every object file, then `catalog`, then `generations`. Each goes directly to its
+   final name through a `BufWriter` and is flushed. **None of them is fsynced**, and the
+   directory is not fsynced either: durability against a *power* loss is not provided, only
+   against a process crash. (The D-23 log's `fsync.rs`, including macOS `F_FULLFSYNC`, exists
+   and is not used here.)
+4. Encode the new `MANIFEST` in memory, write it to `.MANIFEST.tmp-<pid>` **in the store root**,
+   `sync_all()` that file, and `rename(2)` it onto `MANIFEST`.
+5. Run orphan GC.
+
+The rename in step 4 is the commit point. Same-directory `rename(2)` is atomic at the OS
+level, so a crash leaves either the old `MANIFEST` (pointing at a complete older checkpoint,
+with `snap/N` an orphan) or the new one (pointing at a complete `snap/N`) — never a
+half-written pointer. The temp name carries the pid, so two processes saving into one store do
+not clobber each other's temp file; they do race on `N` and on the rename, and nothing here
+locks the store. **One writer per store is a precondition the format does not enforce.**
+
+**Orphan GC** runs on `CheckpointStore::open` and at the end of every `save`: every
+`snap/<entry>` that is a directory and is not *exactly* the `MANIFEST`'s `snapshot_id` is
+`remove_dir_all`ed — including a directory whose name is not a decimal number at all. With no
+`MANIFEST`, every `snap/*` directory is deleted. Files directly under `snap/` are left alone.
+Checkpoints are therefore **not** retained: a store holds exactly one, and `save` destroys the
+previous one as soon as its own rename lands.
+
+## 13. Compatibility rules
+
+A conforming reader:
+
+- **must reject** a file whose magic is not the one its role requires (`BadMagic`);
+- **must reject** any `version` other than one it implements — the field is an exact match,
+  not a floor. There is no minor/feature-flag split, no "unknown fields may be skipped", and
+  no per-object version: one `u32` per file, all written equal to `FORMAT_VERSION`. A v2
+  reader that wants to read v1 must implement v1;
+- **must reject** a `.grbmat` whose `Ap` length is not `nrows + 1`;
+- **must reject** an unknown value tag in a `.col`;
+- **must reject** a non-UTF-8 `str`;
+- **must treat** a short read anywhere as a failure of the whole load, leaving the target
+  database untouched (the loader builds an entire `WorkingSnapshot` and publishes it only at
+  the end, so a mid-file failure cannot produce a partial database);
+- **may ignore** bytes after offset 24 of `MANIFEST` (this implementation does);
+- **may ignore** files in `rel/`, `inc/` or `col/` that the catalog does not name — the
+  catalog drives the load, and a stray file is never opened;
+- **must not** infer object existence, order, or role order from a directory listing.
+
+A writer must not assume any of the "may"s.
+
+**What a format change would require.** Adding a CRC, zstd framing, per-level (rather than
+merged) relations, a `labels/` directory, an `Ax` for a non-BOOL matrix, or a real typed
+catalog all change the byte stream and all need `FORMAT_VERSION = 2`; none can be introduced
+as an ignorable addition, because no file has an extension point.
+
+## 14. A worked example: a whole tiny checkpoint, byte by byte
+
+Four vertices, two edges `(0 → 2)` and `(3 → 2)` in one structural relation named `r`; no
+columns, no hyper-relations, no identified relations; `watermark_txn_id = 0`. Produced by
+`nodus-bench checkpoint --phase build-save --kind structural --edges 2 --vertices 4 --dir <d>`
+(release, macOS arm64) and dumped with `xxd`.
+
+```text
+=== MANIFEST  (24 bytes)
+00000000: 4e44 434d 0100 0000 0000 0000 0000 0000  NDCM............
+00000010: 0000 0000 0000 0000                      ........
+```
+
+`NDCM` · version 1 · `snapshot_id = 0` · `watermark_txn_id = 0`.
+
+```text
+=== snap/0/catalog  (57 bytes)
+00000000: 4e44 4354 0100 0000 0100 0000 0000 0000  NDCT............
+00000010: 0100 0000 0000 0000 7210 0000 0000 0000  ........r.......
+00000020: 0000 0000 0000 0000 0000 0000 0000 0000  ................
+00000030: 0000 0000 0000 0000 00                   .........
+```
+
+| Offset | Bytes | Meaning |
+|---|---|---|
+| 0 | `4e44 4354` | magic `NDCT` |
+| 4 | `0100 0000` | version 1 |
+| 8 | `0100 0000 0000 0000` | `n_structural = 1` |
+| 16 | `0100 0000 0000 0000` | name length 1 |
+| 24 | `72` | name `"r"` |
+| 25 | `1000 0000 0000 0000` | capacity 16 (the power-of-two matrix dimension, not 4) |
+| 33 | `0000 0000 0000 0000` | `n_identified = 0` |
+| 41 | `0000 0000 0000 0000` | `n_hyper = 0` |
+| 49 | `0000 0000 0000 0000` | `n_columns = 0` |
+
+```text
+=== snap/0/generations  (56 bytes)
+00000000: 4e44 474e 0100 0000 0400 0000 0000 0000  NDGN............
+00000010: 0000 0000 0000 0000 0000 0000 0000 0000  ................
+00000020: 0000 0000 0000 0000 0000 0000 0000 0000  ................
+00000030: 0000 0000 0000 0000                      ........
+```
+
+`NDGN` · version 1 · `vertex_generations` count 4 followed by four `u32` zeros (offsets
+16–31: four never-freed slots, all at generation 0) · `vertex_free_list` count 0 (offset 32)
+· `edge_generations` count 0 (offset 40) · `edge_free_list` count 0 (offset 48). A structural
+relation mints no `EdgeId`s, which is why both edge vectors are empty.
+
+```text
+=== snap/0/rel/r.grbmat  (184 bytes)
+00000000: 4e44 4d58 0100 0000 1000 0000 0000 0000  NDMX............
+00000010: 1100 0000 0000 0000 0000 0000 0000 0000  ................
+00000020: 0100 0000 0000 0000 0100 0000 0000 0000  ................
+00000030: 0100 0000 0000 0000 0200 0000 0000 0000  ................
+00000040: 0200 0000 0000 0000 0200 0000 0000 0000  ................
+00000050: 0200 0000 0000 0000 0200 0000 0000 0000  ................
+00000060: 0200 0000 0000 0000 0200 0000 0000 0000  ................
+00000070: 0200 0000 0000 0000 0200 0000 0000 0000  ................
+00000080: 0200 0000 0000 0000 0200 0000 0000 0000  ................
+00000090: 0200 0000 0000 0000 0200 0000 0000 0000  ................
+000000a0: 0200 0000 0000 0000 0200 0000 0000 0000  ................
+000000b0: 0200 0000 0000 0000                      ........
+```
+
+| Offset | Bytes | Meaning |
+|---|---|---|
+| 0 | `4e44 4d58` | magic `NDMX` |
+| 4 | `0100 0000` | version 1 |
+| 8 | `1000 0000 0000 0000` | `nrows = 16` (= the catalog capacity) |
+| 16 | `1100 0000 0000 0000` | `Ap` count 17 (= `nrows + 1`) |
+| 24 | 17 × `u64` | `Ap = [0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]` |
+| 160 | `0200 0000 0000 0000` | `Ai` count 2 (= `Ap[16]`) |
+| 168 | `0200 0000 0000 0000` | `Ai[0] = 2` — row 0's only column: the edge `0 → 2` |
+| 176 | `0200 0000 0000 0000` | `Ai[1] = 2` — row 3's only column: the edge `3 → 2` |
+
+Read the rows off `Ap`: row 0 owns `Ai[0..1]`; rows 1 and 2 own nothing (`Ap[1] == Ap[2] ==
+Ap[3] == 1`); row 3 owns `Ai[1..2]`; rows 4–15 own nothing. Total
+`8 + 8 + 8 + 17·8 + 8 + 2·8 = 184` bytes — of which **136 are the dense `Ap`** for a matrix
+with two entries. That is the dense-CSR tradeoff of §11, priced: at this size the padding
+*is* the file.
+
+The whole checkpoint is **321 bytes** for a 4-vertex, 2-edge database.
+
+## 15. Measured cost (T-051/T-052; `docs/V0-SCAFFOLD-STATUS.md` §39)
+
+At 10⁶ and 10⁷ entries the format costs **10.9–12.1 bytes per stored entry** for the three
+BOOL-matrix-backed kinds and **30.1 B/entry** for `Identified` (the 24-byte triple plus the
+catalog and generation vectors). Against the T-085 in-memory model
+(`docs/memory-model.md` §4) a checkpoint is **1.03–1.08×** the live database for
+`Structural`, the 2-role incidence and `Hyper` — the on-disk and in-memory topologies are the
+same two `u64` arrays — and **0.13×** for `Identified`, whose 200+ B/edge Rust side tables are
+rebuilt on load rather than stored.
+
+zstd is not in the format. Piping a whole 10⁶-entry checkpoint through the `zstd` CLI, purely
+to price the option, gives **3.55×** at level 3 and **4.29×** at level 19 for `Structural`;
+**5.41× / 6.36×** for `Identified`; **5.09× / 6.00×** for the 2-role incidence; **3.75× /
+4.38×** for `Hyper`. The dense `Ap` runs and the high zero bytes of every `u64` are what
+compress. Adding it needs a `deny.toml` allow-list entry for a compression crate (D-01 has
+none), which is a licence decision rather than an engineering one.
