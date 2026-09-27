@@ -39,9 +39,21 @@ D-10'.
 | **(B) — implemented** capacity = next power of two ≥ \|V\|, doubled on growth | Wins traversal and memory at every scale S-02 tested. Bitmap/full fast paths available. | Doubling at 10⁸ edges is a 10–25 s stop-the-world with 3× memory — **not yet measured at this scale**; S-02 only reached 2M vertices before real swapping began on the test machine. This is the main open risk of the decision. |
 | (A) fixed dimension 2³¹−1, hypersparse — kept as a documented alternative, not implemented | Memory is O(nvec), never O(dimension). **No resize, ever.** | Row lookup is an `Ah` binary search (or hyper-hash); loses bitmap/full fast paths; disconfirmed on traversal/memory at every scale actually tested. |
 
-Both keep 32-bit indices (dims and nvals < 2³¹). Slot-adjacent Rust structures
-(`slot → gen`, label vectors, column chunks) are sized by the highest slot in use and
-allocated lazily, so neither candidate has an O(dimension) cost outside GraphBLAS.
+Both *intend* 32-bit indices (dims and nvals < 2³¹). **Correction found by T-085
+(`docs/memory-model.md`, 2026-09-23): the implementation does not do this.**
+`graphblas::container::CsrArena::from_csr` — the only path by which a commit creates a level
+— loads `Ap` and `Ai` as `GrB_UINT64` unconditionally, so every published level pays 8 bytes
+per stored entry and 8 bytes per row pointer, not 4. The measured cost is 9.05 B per edge for
+a `Structural` relation at 10⁶ and 10⁸ edges alike; **32-bit indices would roughly halve the
+topology of every relation kind, every level's `Ap`, and every cached transpose.** This is
+the largest single unrealised memory saving T-085 found; it is an implementation gap, not a
+reversal of the decision above.
+
+Slot-adjacent Rust structures (`slot → gen`, column chunks) are sized by the highest slot in
+use and allocated lazily, so neither candidate has an O(dimension) cost outside GraphBLAS.
+Measured (T-085): `slot → gen` is 4 B per slot exactly; a column allocates a whole
+2¹⁶-slot chunk at a time — 532 480 B for `I64` (8.125 B/slot when full), 73 728 B for `Bool`
+(1.125 B/slot). "Label vectors" are **not** a separate structure in v0 — see §5.
 
 ## 3. Relations: binary edges (D-06) — Decided: keep both kinds; multi-edge scheme corrected
 
@@ -75,9 +87,25 @@ Rules that hold for either outcome:
   require a typed weight matrix `W_{R,prop}` materialised from an edge column; the
   `EdgeId` payload is never mistaken for a weight (the "type rule" in T-024).
 - Transposes (D-08): lazy, cached per database state, invalidated by writes; S-03
-  measures eager/lazy/none for both adjacency and incidence.
+  measures eager/lazy/none for both adjacency and incidence. **Measured cost (T-085)**: for
+  the square kinds a populated transpose doubles the level exactly; for a hyper-backed
+  relation it does not, because its `Ap` is sized to the hyperedge dimension — at 10⁷ binary
+  edges a 2-role incidence relation's transposes are **2.42×** the levels they cache.
 - The catalog caps `types × roles` (default 1 024) and reports counts. Per-matrix
   overhead is KB and memory is O(nnz), so this is a sanity limit, not a scaling fix.
+  **Refinement (T-085)**: memory is O(nnz) *plus* `8 × cap(|V|)` bytes of `Ap` **per level**,
+  which is not O(nnz) and is paid whether or not rows are occupied. At 10⁵ vertices that is
+  1.05 MB per level, so a relation held at 6 levels costs 58 % more than the same data
+  compacted to 1. See `docs/memory-model.md` §5.
+
+**Measured per-kind constants (T-085, `docs/memory-model.md` §4; release, 10⁶ and 10⁷
+entries, Apple Silicon)**: topology is 8 B per stored entry for `Structural` and each hyper
+role, 16 B for `Identified` (`Ai` + the `UINT64` representative), plus 8 B per `cap(|V|)`
+slot per level. Totals including the Rust heap: `Structural` **9.2–9.7 B/edge**, 2-role
+incidence **11.0–11.3 B per membership** (22 B per binary edge), `HyperRelation`
+**10.0–10.3 B per membership**, `Identified` **225–227 B/edge** — of which **204–206 B/edge
+is the side tables**, i.e. 23× the topology of the equivalent `Structural` relation. S-05's
+"no clean winner" stands on traversal/gather, but on memory the gap is not close.
 
 ## 4. Role-typed hypergraph (D-11) — Decided
 
@@ -108,10 +136,21 @@ One `GrB_Vector<BOOL>` per label over the vertex dimension, plus `alive`. Label 
 the vector; label ∧ predicate is `eWiseMult`; labels feed masks directly into every set
 operator.
 
+**Not what v0 built (found by T-085, 2026-09-23).** `nodus-core` has no label vector and no
+`alive` vector; the facade stores a label as a `Bool` **property column** named
+`@label:<name>` (`docs/V0-SCAFFOLD-STATUS.md` §31). So the memory question "what does a label
+cost" is answered by §6's column store, not by this section: **1.125 B per vertex slot per
+label**, allocated one 65 536-slot chunk (73 728 B) at a time
+(`docs/memory-model.md` §6). The `GrB_Vector<BOOL>` form above would cost differently
+(sparse: 8 B per set bit plus `Ap`); it was not measured, because it does not exist.
+
 ## 6. Properties (D-19 – D-22) — Decided (v0 subset)
 
 - **Column store**, slot-aligned, chunked at 2¹⁶ slots, one validity bitmap per chunk.
-  Vertex and edge properties are both columns indexed by slot.
+  Vertex and edge properties are both columns indexed by slot. **Measured (T-085)**: a chunk
+  is allocated whole on the first write into it — 532 480 B for `I64` (8.125 B/slot when
+  full), 73 728 B for `Bool` (1.125 B/slot) — so a single written slot in an otherwise empty
+  chunk costs the whole chunk.
 - **Values**: `Null, Bool, I64, F64, String (interned), Bytes, Timestamp` (D-20).
 - **Types** are inferred on first write with numeric widening; widening rewrites the
   column once (O(n) per column lifetime); `Any` is available for dirty data. Bulk import
@@ -129,6 +168,24 @@ operator.
 shift → batched column gathers → typed row batches. It is a first-class operator and
 its time is **reported separately** from matrix time; simple queries are expected to
 be gather-bound and the plan says so rather than hiding it.
+
+**Measured, at 10⁶ edges / 10⁵ vertices, release (T-085, `docs/memory-model.md` §7).** The
+expectation is half right, and the half that is right is not the half this section names:
+
+| query class | gather share, 1 level | gather share, 5 levels | gather-bound? |
+|---|---:|---:|---|
+| BFS-style 3-hop traversal | 90 % | 74 % | **yes, decisively** |
+| property gather (1-hop + `I64`) | 61 % | 25 % | yes when compacted |
+| 1-hop neighbours | 24 % | 12 % | no |
+| reverse neighbours (D-08) | 9 % | 3 % | no |
+| co-membership (2-role incidence) | 20 % | 15 % | no |
+
+The dominant gather cost is **not** property materialisation: it is
+`traversal::k_hop`'s `HashSet<VertexId>` frontier and visited-set bookkeeping, ten times the
+cost of the same expansion done over raw slots with a `Vec<bool>` mask. Property gather is
+gather-bound only while the relation is compacted to one level (which the default
+`CompactionPolicy::EveryCommit` guarantees); at five levels read amplification makes the
+topology half dominate instead.
 
 ## 7. Invariants (`Database::check()`, T-082)
 

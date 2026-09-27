@@ -16,8 +16,11 @@
 - SuiteSparse:GraphBLAS **10.5.1** (Apache-2.0) as a pinned git submodule, built by
   CMake from `build.rs`.
 - `GRAPHBLAS_USE_JIT=OFF`, `GRAPHBLAS_COMPACT=OFF` (precompiled built-in kernels; no JIT
-  compiler at runtime). T-018 audits every allow-listed semiring/op JIT-off vs JIT-on;
-  any > 2× gap gets a PreJIT kernel or is dropped from the allow-list.
+  compiler at runtime). **T-018 ran 2026-09-23 (§3.5): 22 of 23 allow-listed operators are
+  within noise JIT-off vs JIT-on; one (`reduce_Monoid` with `GrB_LOR_MONOID_BOOL`) is 5.9×
+  slower but costs 0.4 ms absolute and is recorded rather than PreJIT-ed.** Nothing is
+  dropped from the allow-list. `GRAPHBLAS_JIT=on` exists in `build.rs` for that
+  measurement only.
 - **OpenMP knob (built 2026-09-22, `crates/graphblas-sys/build.rs`; V0-SCAFFOLD-STATUS
   §29):** `GRAPHBLAS_OPENMP=on|off|auto`, default `auto`.
   - `auto`: on macOS, ON iff a Homebrew `libomp` is found (`$OpenMP_ROOT`,
@@ -55,27 +58,183 @@
 - Bindings are committed with a regeneration diff check (T-011); bindgen allow-list
   keeps the surface to what `graphblas` wraps.
 
-## 3. OpenMP runtime policy (D-03, T-017, S-01)
+## 3. OpenMP runtime policy (D-03), wheels (T-017), fork safety (S-01) — measured 2026-09-23
 
 | Artefact | Runtime |
 |---|---|
-| Library builds (Rust crate, Python wheel) | **dynamic** `libomp` (clang/macOS) or `libgomp` (gcc/Linux), bundled into wheels via auditwheel/delocate the way `python-suitesparse-graphblas` does |
+| Library builds (Rust crate, Python wheel) | **dynamic** `libomp` (clang/macOS) or `libgomp` (gcc/Linux), bundled into the wheel |
 | CLI binary (v1) | static `libomp` |
 | Never | two OpenMP runtimes in one process |
 
-- Wheel test (T-017): import nodus with NumPy **and** PyTorch already loaded in the same
-  process — the collision that reviewers predicted — and pass.
-- Fork safety (S-01): `GxB_atfork_*` hooks; Python `multiprocessing` start method
-  **`spawn`** documented as the supported mode.
-- Async callers use their runtime's blocking pool; GraphBLAS work is CPU-bound and
-  documented as such.
+### 3.1 The wheel recipe (T-017) — `scripts/build-wheel.sh`
+
+`maturin build --release` alone is **not** a shippable wheel: the extension keeps
+`@rpath/libgraphblas.10.dylib` and the only rpath is the Cargo build tree, so it imports
+on the machine that built it and nowhere else. `scripts/build-wheel.sh` is the supported
+recipe. It runs `maturin build --release --auditwheel=repair` and then *verifies* the
+result instead of trusting it: every non-system load command of the extension **and** of
+the bundled `libgraphblas` must resolve inside the wheel, and with `GRAPHBLAS_OPENMP=on`
+an OpenMP runtime must be present in `nodus.dylibs/` (D-03). It exits non-zero otherwise,
+so a silently-unrepaired wheel cannot reach CI green.
+
+**Verdict, macOS arm64: self-contained.** 18.3 MB. maturin's repair copies both
+dependencies and rewrites the load commands:
+
+```
+nodus/nodus.abi3.so       -> @loader_path/../nodus.dylibs/libgraphblas-856604cf.10.dylib
+nodus.dylibs/libgraphblas -> @loader_path/libomp-432b8d15.dylib
+```
+Nothing else outside `/usr/lib`. **Not** verified on a second machine (none available).
+
+A prerequisite had to be fixed first: `GRAPHBLAS_OPENMP=on` did not build at all.
+It passes `SUITESPARSE_USE_STRICT=ON` so a missing OpenMP is fatal — but
+`SuiteSparsePolicy.cmake` defaults `SUITESPARSE_USE_CUDA` to ON, and under STRICT a
+*missing* CUDA toolkit is fatal too ("CUDA required for SuiteSparse but not found").
+`build.rs` now passes `SUITESPARSE_USE_CUDA=OFF` and `SUITESPARSE_USE_FORTRAN=OFF`
+explicitly, so `strict` means only "OpenMP must be real".
+
+`MACOSX_DEPLOYMENT_TARGET` is pinned to 11.0 by the script (it was maturin's implicit
+default before).
+
+### 3.2 OpenMP collision (D-03's "never two runtimes") — **the test fails**
+
+Reported plainly: with `GRAPHBLAS_OPENMP=on`, **nodus and PyTorch cannot share a process
+unless PyTorch is imported first.** PyTorch ships its own `torch/lib/libomp.dylib`;
+delocate gives ours the distinct install name `libomp-432b8d15.dylib`, so dyld loads
+*both*, and LLVM's runtime detects the duplicate. Measured on macOS arm64, Python 3.12.14,
+torch 2.14.0, libomp 23.1.2, one process per run:
+
+| order | result |
+|---|---|
+| `import torch` … then `import nodus` + real query | 3/3 clean; two libomp images mapped; `threadpool_info()` lists both (torch's, 10 threads; ours, 14) |
+| `import nodus` … then `import torch`, then a torch OpenMP region | **3/3 SIGSEGV**, preceded by `OMP: Error #15: Initializing libomp.dylib, but found libomp.dylib already initialized` |
+| same, with `KMP_DUPLICATE_LIB_OK=TRUE` (the documented workaround) | **still SIGSEGV** |
+| same, but merely importing `nodus` without opening a `Database` | **still SIGSEGV** — loading the dylib is enough |
+| `GRAPHBLAS_OPENMP=off` wheel, either order | **clean**, no second runtime |
+
+So D-03's "never two runtimes" is not a guideline we are meeting on macOS; it is a
+constraint we currently violate whenever the OpenMP-on wheel meets any other libomp
+consumer. The `torch-first` case surviving is luck about initialisation order, not a
+property to rely on. What this does **not** say: nothing here was measured on Linux, where
+PyTorch links `libgomp` and the two runtimes coexist far more happily — the Linux verdict
+is unknown, not "fine".
+
+Options, none yet chosen (a decision the owner should make):
+
+1. **Ship `GRAPHBLAS_OPENMP=off` wheels** and keep OpenMP for source builds and the v1
+   CLI. Measured to remove the collision entirely; costs the analytics parallelism D-18
+   wants.
+2. **Do not bundle libomp; link the one already in the process.** This is what D-03's
+   "never two runtimes" actually implies, but there is no portable way to express it in a
+   wheel, and it breaks the self-containment T-017 exists to provide.
+3. Ship OpenMP-on and document "import nodus last". Unacceptable as a contract.
+
+Recommendation: (1) for published wheels until someone measures Linux and finds otherwise.
+
+### 3.3 Fork and Python multiprocessing (S-01) — decided
+
+**What 10.5.1 provides.** `GxB_atfork_prepare`, `GxB_atfork_parent`, `GxB_atfork_child`
+exist (`vendor/GraphBLAS/Source/atfork/`). `prepare` and `parent` are literally `{ ; }`.
+`child` wipes the OpenMP locks and installs a malloc that returns `NULL` for every arena,
+so a child that calls a `GrB_*` method gets `GrB_OUT_OF_MEMORY` rather than deadlocking.
+That is the library saying: a forked child must not use GraphBLAS.
+
+**What was measured.** On macOS arm64, using a wheel built *without* the guard, every fork
+scenario passed: `os.fork()` then using the inherited database (OK), then opening a fresh
+one (OK), `multiprocessing` `fork` pools with inherited and with per-worker databases (OK),
+and a stress loop that forks with OpenMP worker threads still spinning (`KMP_BLOCKTIME`)
+and then does heavy engine work in the child — **8/8 clean**. No crash, no hang was
+provoked here. Linux, where `fork` is not the default start method but *is* what `joblib`
+and `gunicorn` reach for, was not tested at all.
+
+**Decision.** nodus supports the **`spawn`** start method, and refuses `fork` rather than
+relying on an absence of evidence. The Python layer implements this: `nodus-py` records
+`ENGINE_PID` — the pid in which a `Database` was first constructed — and every engine
+entry point (`Database`, `WriteTxn` via its `t()`/`t_ref()` accessors, the
+GraphBLAS-touching `Snapshot` methods, `Query.run`, `HyperEdgeQuery.run`, `import_hif`)
+raises `nodus.ForkUnsafeError` when called from a different pid, with the fix in the
+message.
+
+Two deliberate narrowings, because refusing more than necessary is also a defect:
+
+- it keys on *opening* the engine, not on importing the module, so the
+  gunicorn/uvicorn `preload_app` shape — parent imports `nodus`, never touches it, forks
+  workers that each open their own database — keeps working (verified);
+- `NODUS_ALLOW_FORK=1` disables it, documented as unsupported.
+
+Async callers use their runtime's blocking pool; GraphBLAS work is CPU-bound.
+
+### 3.4 Linux wheels — **not built, recipe unexecuted**
+
+Docker is not available in this environment (`docker info` fails), and Linux wheels cannot
+be produced natively on macOS. The recipe below is written but **has never been run**:
+
+```sh
+docker run --rm -v "$PWD":/io -w /io quay.io/pypa/manylinux_2_28_x86_64 bash -c '
+  yum install -y cmake3 &&   curl -sSf https://sh.rustup.rs | sh -s -- -y && . ~/.cargo/env &&   /opt/python/cp39-cp39/bin/pip install maturin &&   GRAPHBLAS_OPENMP=on PYTHON=/opt/python/cp39-cp39/bin/python     scripts/build-wheel.sh -o /io/wheels-linux'
+auditwheel show wheels-linux/nodus-*.whl     # expect manylinux_2_28_x86_64
+```
+Expected differences from macOS, all unverified: the repair directory is `nodus.libs/`
+rather than `nodus.dylibs/`; the bundled OpenMP runtime is gcc's `libgomp.so.1`;
+`auditwheel` (not delocate) does the repair and will report the resulting platform tag.
+`scripts/build-wheel.sh` already has the Linux branch of the verification, equally
+unexecuted. Linux aarch64 likewise.
+
+### 3.5 JIT-off audit (T-018, D-04)
+
+The vendored build is `GRAPHBLAS_USE_JIT=OFF`, `GRAPHBLAS_COMPACT=OFF`. `build.rs` gained
+`GRAPHBLAS_JIT=on` purely so a JIT-enabled library could be built beside it and compared;
+it is not a shipping configuration. `scripts/jit-audit.c` benchmarks the operator set the
+engine actually uses — the intersection of `build.rs`'s bindgen allow-list and the `ops::`
+call sites in `nodus-core`/`nodus-algo` — against both libraries, same binary, best of 15,
+macOS arm64, 14 threads, OpenMP on both sides (`JIT_C_CONTROL` 2 vs 4; the JIT-on run did
+populate its kernel cache, so it really was JIT-ing).
+
+**Verdict: 22 of 23 operators are within noise of each other (0.82–1.09× off/on); JIT-off
+costs the engine nothing on its own operator set.** That is the expected result —
+`COMPACT=OFF` precompiles the factory kernels for exactly these built-in semirings — and
+it is now measured rather than assumed. The full table is in `docs/V0-SCAFFOLD-STATUS.md`
+§33.
+
+The single exception: `GrB_Matrix_reduce_Monoid` with `GrB_LOR_MONOID_BOOL` is **5.9×**
+slower JIT-off (0.47 ms vs 0.08 ms, reproducible across two independent runs) on a
+500k × 500k / 8M-nnz boolean matrix. It nominally trips the >2× rule, but the absolute
+cost is under half a millisecond on a matrix far larger than any current call site's, and
+the operator is used three times in the tree (degree-style row reductions). **Recorded,
+not PreJIT-ed**: adding a PreJIT kernel means reintroducing generated kernel sources into
+the build for 0.4 ms, which is a worse trade than the gap. Revisit if a profile ever shows
+`matrix_reduce_to_vector` hot. No operator is dropped from the allow-list.
 
 ## 4. Targets and CI (T-003, Q-07)
 
-Linux x86-64 (gcc and clang), Linux aarch64, macOS arm64. Windows deferred. CI runs
+Linux x86-64 (gcc and clang), Linux aarch64, macOS arm64. Windows deferred. Wheels are
+built by `scripts/build-wheel.sh`, which fails the job if the wheel is not self-contained
+(§3.1); the Linux half of that script has never run (§3.4). CI runs
 ASan/UBSan on the C build, Miri on pure-Rust crates, TSan for the shared-read test, and
 `cargo geiger` for the `unsafe` audit (T-087: FFI and the read-only container boundary
 are the only `unsafe` regions).
+
+**Sanitizers in CI, as built (`V0-SCAFFOLD-STATUS.md` §32).**
+`.github/workflows/concurrency.yml` has two jobs, both thin wrappers around shell scripts
+(the scripts are what was actually executed; the YAML has not been run — no runner was
+available on the machine it was written on):
+
+- `ci/hazard-probes.sh` runs the `crates/graphblas/tests/openmp_hazard.rs` probes
+  **one process per test**, 5 iterations each, for `GRAPHBLAS_OPENMP=on` and `off`, plus
+  the workspace suite serial and parallel; any signal death fails the job. This is
+  §29.5's gate (b).
+- `ci/sanitizers.sh <thread|address> <on|off>` runs TSan and ASan over the same probes and
+  the two `nodus-core` concurrency tests. The **vendored C is instrumented too**, via
+  `GRAPHBLAS_SANITIZE=thread|address`, which `crates/graphblas-sys/build.rs` turns into
+  `CMAKE_C_FLAGS=-fsanitize=…`; a run against an uninstrumented `libgraphblas` would prove
+  little. Two platform facts are baked in: for TSan the C is built
+  `-fno-sanitize-link-runtime` with `-Wl,-undefined,dynamic_lookup` so the *only* runtime in
+  the process is rustc's (two runtimes abort with "interceptors … loaded too late"), and the
+  Rust side needs `-Zbuild-std` on nightly; for ASan that arrangement dies in dyld before
+  `main` (the dylib's initialiser calls `__asan_init`), so ASan instruments the **C only**,
+  with the Rust side plain and Apple's ASan runtime preloaded — it therefore covers
+  GraphBLAS's allocations and accesses (where §29's double free lived) and not pure-Rust
+  memory errors. Only macOS arm64 has actually been exercised.
 
 ## 5. Public API hygiene (T-090) and Python packaging (T-094) — built
 
@@ -116,24 +275,12 @@ type from a test crate that itself cannot see GraphBLAS. Engine failures are the
   the `hif:id` column, edge `attrs` are counted and skipped (no per-hyperedge property
   store). Fixture: `crates/nodus-py/tests/fixtures/small.hif.json`.
 
-### Wheel status (macOS arm64)
+### Wheel status (macOS arm64) — superseded by §3.1
 
-Two outcomes, both measured (`docs/V0-SCAFFOLD-STATUS.md` §31 has the raw output):
-
-- **`maturin build --release` (default): builds, not self-contained.** 0.77 MB wheel; the
-  extension links `@rpath/libgraphblas.10.dylib` and the only rpath is the Cargo build tree
-  (`graphblas-sys/build.rs` emits `-Wl,-rpath,<target>/.../out/build`). It imports on the
-  machine that built it and on no other. `delocate-listdeps` cannot even resolve the
-  dependency because the wheel carries no usable search path.
-- **`maturin build --release --auditwheel=repair`: builds, self-contained for
-  `libgraphblas`.** 13.9 MB wheel; maturin copies `libgraphblas.10.5.1.dylib` to
-  `nodus.dylibs/libgraphblas-<hash>.10.dylib` and rewrites the load command to
-  `@loader_path/../nodus.dylibs/…`. Verified by installing into a fresh venv and importing
-  with `DYLD_PRINT_LIBRARIES=1`: the bundled copy is the one loaded.
-
-What T-017 still owns: make `--auditwheel=repair` the CI default (or run `delocate-wheel`
-separately); the OpenMP runtime decision -- this build is `GRAPHBLAS_USE_OPENMP=OFF`, so
-there is no `libomp` to bundle *today* and the NumPy+PyTorch collision test of §3 is not yet
-meaningful; Linux wheels via auditwheel; and the `MACOSX_DEPLOYMENT_TARGET` (maturin
-defaulted to 11.0, while the Homebrew Rust std objects are built for 26.0 -- the linker warns
-but links).
+Historic (2026-09-22): plain `maturin build --release` produced a 0.77 MB wheel that was
+**not** self-contained (build-tree rpath), and `--auditwheel=repair` a 13.9 MB one that was
+self-contained for `libgraphblas` but had no `libomp` to bundle because that build was
+`GRAPHBLAS_USE_OPENMP=OFF`. Both facts still hold. T-017 closed this in §3.1/§3.2:
+`scripts/build-wheel.sh` is the recipe, the OpenMP-on wheel bundles `libomp` too and is
+verified self-contained, the PyTorch collision test **fails** on macOS, and Linux wheels
+remain unbuilt for want of Docker.
