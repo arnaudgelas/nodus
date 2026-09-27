@@ -17,14 +17,15 @@
 //!    increasing (hence sorted *and* duplicate-free) and in range, `nvals` agreeing with
 //!    `Ap`'s tail.
 //! 3. **Adds and tombstones are disjoint within one level**, and **a tombstone shadows only
-//!    an entry that exists in an older level**: scanning older levels newest-first, the
-//!    first level that mentions the tombstoned cell must mention it as an *add*.
+//!    entries that can exist in an older level**: the *oldest* level of a list must carry no
+//!    tombstones at all. See [`ViolationKind::TombstoneInOldestLevel`] for why the stronger
+//!    "every tombstone has a matching older add" is *not* an invariant here.
 //! 4. **No entry references a dead slot** — every row/column index of every level, and every
 //!    index a property column holds, is a live slot (even generation) of the relevant
 //!    allocator, or is reported.
-//! 5. **Capacity ≥ every index**, and every level's own dimensions are ≤ the relation's
-//!    capacity, and the level list is ordered newest-first by epoch with every epoch ≤ the
-//!    snapshot's.
+//! 5. **Capacity ≥ every index**, every level's own dimensions are ≤ the relation's
+//!    capacity, and every level's epoch is ≤ the snapshot's. (Level *order* is by recency,
+//!    not by epoch -- see [`ViolationKind::LevelEpochOrder`].)
 //! 6. **Identified relations: matrix contents ↔ side tables ↔ id maps.** Every
 //!    `(s, t)` cell of the merged valued levels carries exactly the *representative*
 //!    (last) `EdgeId` of `by_st[s][t]`; every side-table pair has a matrix cell; `by_st`
@@ -113,11 +114,28 @@ pub enum ViolationKind {
     CapacityTooSmall,
     /// The same cell is both an add and a tombstone in one level.
     AddAndTombstoneInSameLevel,
-    /// A tombstone shadows nothing: no older level mentions the cell, or the first older
-    /// level that mentions it does so as a tombstone.
-    TombstoneShadowsNothing,
-    /// A level list is not ordered newest-first by epoch, or a level's epoch exceeds the
-    /// snapshot's.
+    /// The **oldest** level in a list carries a tombstone. Nothing exists below it for the
+    /// tombstone to shadow, and `merge_levels(.., older_levels_remain = false)` drops every
+    /// tombstone, so this can only mean a level was built or compacted wrongly.
+    ///
+    /// Note what is deliberately *not* a violation: a tombstone in a **non-oldest** level
+    /// that no older level mentions. A partial compaction
+    /// (`older_levels_remain = true`) carries a winning tombstone into the merged output
+    /// while dropping the add it shadowed from the merged inputs, so the merged level
+    /// legitimately holds a tombstone whose add is gone -- the standard LSM rule. An earlier
+    /// draft of this checker reported that as a violation and the T-080 sweep found the
+    /// false positive on its first run (seed 7, `SizeTiered { fanout: 1, min_levels: 2 }`).
+    TombstoneInOldestLevel,
+    /// A level's epoch exceeds the snapshot's own.
+    ///
+    /// Note what is deliberately *not* checked: that a level list is ordered newest-first by
+    /// *epoch*. It is ordered newest-first by *recency*, which epochs do not track under
+    /// tiering: `CompactionPolicy::next_merge` may select a run that does not start at the
+    /// newest level (§26), and the merged output is stamped with the *current* commit's
+    /// epoch, so a lower-positioned (older) level can legitimately carry a higher epoch than
+    /// the level above it. An earlier draft asserted monotonicity and the T-080 sweep found
+    /// the false positive (seed 42, `SizeTiered { fanout: 1, min_levels: 2 }`, an identified
+    /// relation whose level[1] was epoch 8 and level[2] epoch 11).
     LevelEpochOrder,
     /// A stored row/column index or column slot names a dead (freed or retired) slot.
     DeadSlotReferenced,
@@ -396,7 +414,6 @@ fn check_level_list<V: LevelValue + GraphBlasType>(
     row_capacity: u64,
     col_capacity: u64,
 ) {
-    let mut prev_epoch: Option<u64> = None;
     for (i, level) in levels.iter().enumerate() {
         let lobj = format!("{obj}.level[{i}]");
 
@@ -407,19 +424,6 @@ fn check_level_list<V: LevelValue + GraphBlasType>(
                 format!("level epoch {} > snapshot epoch {snapshot_epoch}", level.epoch()),
             );
         }
-        if let Some(p) = prev_epoch {
-            if level.epoch() > p {
-                r.push(
-                    ViolationKind::LevelEpochOrder,
-                    &lobj,
-                    format!(
-                        "level list must be newest-first: epoch {} follows epoch {p}",
-                        level.epoch()
-                    ),
-                );
-            }
-        }
-        prev_epoch = Some(level.epoch());
 
         if level.nrows() > row_capacity {
             r.push(
@@ -502,42 +506,18 @@ fn check_level_list<V: LevelValue + GraphBlasType>(
                     format!("({row}, {col}) is both an add and a tombstone"),
                 );
             }
-            match first_older_mention(&levels[i + 1..], row, col) {
-                Some(true) => {}
-                Some(false) => r.push(
-                    ViolationKind::TombstoneShadowsNothing,
+            if i + 1 == levels.len() {
+                r.push(
+                    ViolationKind::TombstoneInOldestLevel,
                     &lobj,
                     format!(
-                        "tombstone ({row}, {col}) shadows a tombstone, not an add, in an \
-                         older level"
+                        "tombstone ({row}, {col}) is in the oldest level, so it shadows \
+                         nothing and should have been dropped by compaction"
                     ),
-                ),
-                None => r.push(
-                    ViolationKind::TombstoneShadowsNothing,
-                    &lobj,
-                    format!("tombstone ({row}, {col}) is not present in any older level"),
-                ),
+                );
             }
         }
     }
-}
-
-/// `Some(true)` = the newest older level mentioning `(row, col)` has it as an add;
-/// `Some(false)` = as a tombstone; `None` = no older level mentions it.
-fn first_older_mention<V: LevelValue>(
-    older: &[std::sync::Arc<Level<V>>],
-    row: u64,
-    col: u64,
-) -> Option<bool> {
-    for level in older {
-        if level.tombstones_contain(row, col) {
-            return Some(false);
-        }
-        if level.adds_contains(row, col) {
-            return Some(true);
-        }
-    }
-    None
 }
 
 fn tombstone_pairs<V: LevelValue>(level: &Level<V>) -> Vec<(u64, u64)> {

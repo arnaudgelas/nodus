@@ -1,0 +1,17 @@
+[package]
+name = "nodus-oracle"
+description = "T-080: the shared oracle-differential reference implementation and op-sequence generator. Test scaffolding only -- nothing in the shipped engine depends on it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The engine under test. No other dependency: the reference implementation is deliberately
+# plain `std` collections (T-080 asks for "a naive Rust graph with the same semantics"), and
+# the op generator is a hand-rolled SplitMix64 rather than a `rand`/`proptest` dependency --
+# the workspace has no such dependency today and this adds no new licence surface.
+nodus-core = { path = "../nodus-core" }
+
+[lints]
+workspace = true

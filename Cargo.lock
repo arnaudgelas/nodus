@@ -262,6 +262,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nodus-oracle"
+version = "0.0.0"
+dependencies = [
+ "nodus-core",
+]
+
+[[package]]
 name = "nodus-py"
 version = "0.0.0"
 dependencies = [

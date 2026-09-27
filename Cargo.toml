@@ -4,6 +4,7 @@ members = [
     "crates/graphblas-sys",
     "crates/graphblas",
     "crates/nodus-core",
+    "crates/nodus-oracle",
     "crates/nodus-store",
     "crates/nodus-algo",
     "crates/nodus",
