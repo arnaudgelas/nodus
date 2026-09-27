@@ -3,7 +3,10 @@
 v0 ships **save/load only**. v1 adds a single append-only log and recovery. The
 checkpoint format is shared by both, which is why it is designed fully now.
 
-## 1. Checkpoint format (D-24) — Decided; `docs/format.md` is the normative spec (T-054)
+## 1. Checkpoint format (D-24) — Decided; [`docs/format.md`](../format.md) §6–§15 is the normative spec (T-054, written)
+
+**Read §1a below before §1's layout**: the shipped format differs from the sketch here in four
+named ways, and §1's "streamed" claim is not what the writer does.
 
 ```
 <db>/
@@ -22,7 +25,9 @@ Rules:
 
 - **Streamed from container views.** Because published matrices are Rust-owned arrays
   (D-33''), the writer streams `Ap/Ah/Ai/Ax` straight to zstd-framed files with no
-  intermediate copy. Peak memory during save is tested (T-051).
+  intermediate copy. Peak memory during save is tested (T-051). **Measured, and not what
+  was built** -- the writer materialises each relation's entry set and a fresh dense CSR
+  before writing; see section 1a.
 - **No GraphBLAS serialized blobs.** The on-disk format is index and value arrays with a
   documented layout; it does not depend on `GxB_Matrix_serialize`'s internal format and
   survives GraphBLAS upgrades.
@@ -36,9 +41,102 @@ Rules:
 - **Orphan GC on open.** Any `snap/*` not referenced from `MANIFEST` (a crash between
   writing a checkpoint and renaming `MANIFEST`) is deleted on the next open.
 - Load (T-052) = container load of the arrays → read-only matrices → column chunks →
-  index rebuild → `Database::check()`. Timed at 10⁷ and 10⁸ edges.
+  index rebuild → `Database::check()`. Timed at 10⁷ and 10⁸ edges. **Measured at 10⁶ and
+  10⁷ (section 1a); 10⁸ not attempted. `Database::check()` does not exist -- a full
+  structural comparison stands in.**
 - The loader is **fuzzed** (T-083): a mutated file must error, never crash or load
   silently wrong data.
+
+## 1a. What was actually built, and what T-051/T-052 measured
+
+Implementation: `crates/nodus-store/src/checkpoint.rs`. Specification:
+[`docs/format.md`](../format.md) §6–§15, with a byte-by-byte hexdump of a whole tiny
+checkpoint. Measurements: `nodus-bench checkpoint` (T-051/T-052), tabulated in
+`docs/V0-SCAFFOLD-STATUS.md` §39.
+
+**Four deviations from §1's layout**, each stated in `checkpoint.rs`'s module docs too:
+
+1. **One self-describing file per object**, not the literal `rel/<R>.{ap,ah,ai,ax}` split.
+2. **No `labels/`.** `nodus-core` has no label concept; the facade stores label *L* as the
+   `Bool` column `@label:L`, so labels are checkpointed as ordinary columns.
+3. **No zstd framing, no compression at all.** `deny.toml`'s D-01 allow-list contains no
+   compression crate; adding one is a licence decision.
+4. **No CRC.** `nodus-store`'s CRC32C belongs to the D-23 log's record framing, not to the
+   checkpoint. A flipped bit inside an `Ai` array is read back as data.
+
+Two rules of §1 are **not implemented**: "incremental by construction" (every `save` is a full
+rewrite — §1 itself says that is the acceptable case under uniform random writes) and loader
+fuzzing (T-083, still open). The load path also ends at `WorkingSnapshot::publish`, not at a
+`Database::check()`; **no `check()` exists anywhere in this tree**, so T-052's correctness
+criterion is met instead by a full structural comparison (allocator generation vectors and
+free lists, every relation's complete entry set, every identified relation's full
+`(s, t, EdgeId)` triple list, every role's incidence set, every column's entry list) —
+`nodus_bench::checkpoint::structural_eq`, run at 10⁶ entries for all four relation kinds.
+
+### Measured: save/load at 10⁶ and 10⁷ entries
+
+Release, macOS arm64 (Apple Silicon, 14 cores, 24 GiB), vendored GraphBLAS 10.5.1 with
+OpenMP ON, `CompactionPolicy::EveryCommit` (one level), Erdős–Rényi topology, one `I64`
+property column per vertex, `vertices = entries / 10`. Each half of the round trip runs in
+its **own process** so peak RSS attributes to one phase.
+
+| kind | entries | file | save | write MB/s | write ent/s | load | read MB/s | read ent/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Structural` | 10⁶ | 11.1 MB | 30.5 ms | 365 | 3.3·10⁷ | 409 ms | 27.3 | 2.4·10⁶ |
+| `Structural` | 10⁷ | 109.4 MB | 206.5 ms | 530 | 4.8·10⁷ | 7.49 s | 14.6 | 1.3·10⁶ |
+| `Identified` | 10⁶ | 30.1 MB | 56.6 ms | 532 | 1.8·10⁷ | 2.40 s | 12.6 | 4.2·10⁵ |
+| `Identified` | 10⁷ | 301.0 MB | 933 ms | 323 | 1.1·10⁷ | 37.7 s | 8.0 | 2.7·10⁵ |
+| 2-role incidence | 2·10⁶ | 24.2 MB | 40.5 ms | 598 | 4.9·10⁷ | 516 ms | 46.9 | 3.9·10⁶ |
+| 2-role incidence | 2·10⁷ | 237.8 MB | 251.6 ms | 945 | 7.9·10⁷ | 8.93 s | 26.6 | 2.2·10⁶ |
+| `Hyper` | 10⁶ | 12.0 MB | 21.6 ms | 553 | 4.6·10⁷ | 304 ms | 39.3 | 3.3·10⁶ |
+| `Hyper` | 10⁷ | 117.3 MB | 168.7 ms | 696 | 5.9·10⁷ | 7.38 s | 15.9 | 1.4·10⁶ |
+
+**Load is 13–40× slower than save, and that is the headline.** Save writes arrays; load
+re-derives a database — `GrB_Matrix_build` per relation, and for `Identified` a full side-table
+rebuild, which is why `Identified` at 10⁷ takes 37.7 s against its own 0.93 s save.
+
+### Measured: peak memory, and what "streamed from the container arrays" actually does
+
+| kind | entries | peak RSS after build | after save | Δ | Rust-heap peak *inside* save |
+|---|---:|---:|---:|---:|---:|
+| `Structural` | 10⁶ / 10⁷ | 0.19 / 1.63 GB | 0.19 / 1.63 GB | **0 / 0 MB** | 30.4 / 201.3 MB |
+| `Identified` | 10⁶ / 10⁷ | 0.50 / 4.24 GB | 0.54 / 4.24 GB | 38.4 / 0.3 MB | 25.2 / 402.7 MB |
+| 2-role incidence | 2·10⁶ / 2·10⁷ | 0.30 / 2.74 GB | 0.30 / 2.74 GB | **0 / 0 MB** | 30.4 / 201.3 MB |
+| `Hyper` | 10⁶ / 10⁷ | 0.11 / 1.07 GB | 0.13 / 1.14 GB | 14.7 / 72.0 MB | 28.3 / 310.4 MB |
+
+**Peak RSS stays flat across `save`** — the Δ column is 0 for two kinds at both scales and
+under 72 MB for the others. But that is *not* evidence of streaming, and §1's rule as written
+is wrong: the counting-allocator column shows `save` allocating **O(entries)** Rust heap
+(20 B/entry at 10⁷ `Structural`, 40 B/entry for `Identified`). The writer calls
+`PublishedStructuralRelation::entries()`, which materialises the whole entry set as a
+`Vec<(u64, u64)>`, and `build_csr` then allocates a fresh dense `Ap` plus an `Ai` from it —
+three O(n) allocations per relation, not a stream. RSS does not move because the *build* has
+already peaked higher (it clones the slot allocator per commit), so `save`'s allocation fits
+inside ground the process has already claimed. **The honest statement is: peak RSS is flat
+because the build's peak dominates, not because the writer streams.** A genuinely streaming
+writer would allocate O(1) per relation and is a real, unclaimed improvement.
+
+### Measured: file size against the in-memory model, and the zstd option
+
+`docs/memory-model.md` §4's in-memory totals (GraphBLAS arrays + engine Rust heap) versus the
+checkpoint on disk:
+
+| kind | on disk | ÷ in memory |
+|---|---:|---:|
+| `Structural` | 10.94–11.15 B/entry | **1.06–1.08×** |
+| 2-role incidence | 11.89–12.10 B/entry | **1.03×** |
+| `Hyper` | 11.74–11.95 B/entry | **1.06–1.08×** |
+| `Identified` | 30.10 B/entry | **0.13×** |
+
+The three BOOL-backed kinds cost about what they cost in memory — same two `u64` arrays, plus
+the dense `Ap`. `Identified` is the exception: 24 B of triple on disk against 200+ B/edge of
+Rust side tables in memory, which are *rebuilt* on load rather than stored. That trade is
+exactly the 37.7 s load above.
+
+**zstd is not in the format** (rule 3 above), so its compression ratio is 1.00 as shipped.
+Piping a complete 10⁶-entry checkpoint through the `zstd` CLI, to price the option: 3.55×
+(level 3) / 4.29× (level 19) for `Structural`, 5.41× / 6.36× for `Identified`, 5.09× / 6.00×
+for the incidence, 3.75× / 4.38× for `Hyper`.
 
 ## 1b. Interchange formats (T-091) -- built
 
