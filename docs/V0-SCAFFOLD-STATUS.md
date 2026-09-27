@@ -6746,8 +6746,34 @@ outside this lane and outside the engine. Removing a database-wide lock on a run
 red — even when the red is someone else's allocator arithmetic — would repeat exactly the
 pattern §32 exists to document, so it was not done. What is left is now small and precise:
 
-1. Make `nodus-bench`'s four metering tests parallel-safe (or `#[ignore]` them under a parallel
-   run) — `nodus-bench`'s owner.
+1. ~~Make `nodus-bench`'s four metering tests parallel-safe~~ — **done at integration
+   (2026-09-27), and gate (b) is now green.** The session owner fixed it while integrating this
+   lane, because it was the only thing standing between (a)+(b) and a guard-removal decision:
+
+   - The three `memory::tests` metering assertions and `meter::tests::the_allocator_tracks_…`
+     moved into their own integration-test binary, `crates/nodus-bench/tests/metering.rs`.
+     Cargo runs each test target as its own process, so the process-global `LIVE`/`ALLOCS`
+     counters are no longer perturbed by the 38 unrelated tests in the lib binary; the three
+     record assertions were merged into a single `#[test]` so they cannot perturb each other
+     either, and `meter::meter_guard()` serialises what remains.
+   - Nine `guarded < total / 2` wall-clock assertions in `nodus-core/src/snapshot.rs` got a
+     **stated 5 ms noise floor** (`assert_guarded_is_a_minority`). Below it a single scheduler
+     preemption decides the ratio: a 2.4 ms single-edge commit measured **50.15 % guarded**
+     under load and ~5 % idle, failing 1 run in 3 *in isolation*. Observed totals split
+     cleanly — single-edge commits 1.25–2.4 ms, every at-scale commit 6–496 ms — so the floor
+     silences only the samples that were never measurements and leaves every at-scale
+     assertion, which is where the design's claim lives, live and unchanged.
+
+   **Result, measured at the integration commit:** serial suite 0 failed suites; parallel
+   workspace suite 0 failed on 3 consecutive runs (OpenMP ON) and 4 consecutive runs
+   (`GRAPHBLAS_OPENMP=off`); `ci/hazard-probes.sh` **`summary: failures=0 signal-deaths=0`
+   twice in a row**. So gate (b) passes, gate (a) passes, and **the precondition §29.5 set for
+   removing the database-wide guard is met for the first time.** The guard is still in the tree:
+   removing it is a code change this lane deliberately did not make on a red gate, and it is now
+   the next lane's first task, with the removal patch's shape already described above. Note what
+   the flakes were *not*: neither had anything to do with the engine, GraphBLAS, or the guard —
+   one was allocator arithmetic in a benchmark harness, the other a wall-clock ratio on an
+   idle-machine assumption.
 2. Finish `ci/sanitizers.sh address on` on a machine that is not saturated.
 3. Then apply the guard-removal patch §32.4 describes: drop `Arc<RwLock<()>>` from
    `Snapshot`/`WorkingSnapshot` and the four published and working relation types, delete
