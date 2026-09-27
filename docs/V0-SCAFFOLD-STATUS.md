@@ -7501,3 +7501,49 @@ expressions + 12 methods, `graphblas` 713 expressions + 7 impls, `graphblas-sys`
 of the external dependency graph the largest contributors are `memchr` (1712/2440 expressions),
 `libc` (11/738 used) and `zmij` (612/620) via `serde_json`. Whole-graph total **3359/6538
 expressions used/found**.
+
+### 38.5 Verification actually run
+
+```
+$ git checkout --detach v0-engine && git rev-parse --short HEAD     # 2499ffe
+$ git submodule update --init --depth 1 vendor/GraphBLAS
+
+$ cargo test --workspace -- --test-threads=1
+   326 passed; 0 failed   (graphblas 39 + 1 + 1 + 4 ignored; graphblas-sys 1 + 1;
+                           nodus 8 + 14 + 4 + 2 doc; nodus-algo 8 + 16 + 13;
+                           nodus-bench 35; nodus-core 128 (was 115);
+                           nodus-oracle 9; nodus-store 41 + 6 (1 ignored))
+
+$ cargo test --release -p nodus-store --test checkpoint_fuzz -- --ignored --nocapture
+   the_full_100k_mutation_sweep ... ok    (100 000 cases, 285 s)
+
+$ cargo clippy --workspace --all-targets
+   exactly 10 warnings, all pre-existing and all in graphblas-sys/graphblas:
+   4x &PathBuf-instead-of-&Path (build.rs) + 6x undocumented_unsafe_blocks across 3 sites.
+   Zero from nodus-core, nodus-store or nodus-oracle. Identical to the documented baseline.
+
+$ cargo deny check
+   advisories ok, bans ok, licenses ok, sources ok
+
+$ PATH=~/.rustup/toolchains/.../bin:$PATH MIRIFLAGS=-Zmiri-disable-isolation \
+    cargo-miri miri test ...      # 68 tests, 0 failures, 0 UB (see §38.4)
+$ cd crates/nodus && cargo geiger # see §38.4
+```
+
+Guardrail greps over this lane's added **code** lines (`2499ffe..HEAD -- crates`, comments
+excluded), the same two §24/§27 use:
+
+```
+$ git diff 2499ffe..HEAD -- crates | grep '^+' | grep -vE '^\+\s*(///|//!|//)' \
+    | grep -nE 'eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|\.clear\('
+(no output; exit 1)
+$ git diff 2499ffe..HEAD -- crates/nodus-core | grep '^+' | grep -vE '^\+\s*(///|//!|//)' \
+    | grep -nE 'resize\(|dup_to_owned|\.dup\(|container::publish|Mutex|RefCell'
+(no output; exit 1)
+```
+
+**No new external dependency anywhere.** `nodus-oracle` depends only on `nodus-core`;
+`nodus-store` gains a `[dev-dependencies]` entry for `nodus-core`, which is already one of its
+normal dependencies. `cargo deny check` is unchanged. The one licence question this lane hit
+(`libfuzzer-sys`'s vendored NCSA-licensed libFuzzer, not on the D-01 allow-list) was **not
+taken unilaterally** — see §38.3.
