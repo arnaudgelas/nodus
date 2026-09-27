@@ -53,7 +53,7 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 
 | Id | Decision | Status | Doc |
 |---|---|---|---|
-| D-24 | `snap/` checkpoint streamed from container arrays, zstd, versioned, `MANIFEST` by atomic rename, no GraphBLAS blobs; dirty flags as optimisation only; orphan GC on open | Decided | 05 §1 |
+| D-24 | `snap/` checkpoint streamed from container arrays, zstd, versioned, `MANIFEST` by atomic rename, no GraphBLAS blobs; dirty flags as optimisation only; orphan GC on open | Decided; **implementation gaps measured 2026-09-27 (T-051/T-052, `docs/format.md` §6–§15, `V0-SCAFFOLD-STATUS.md` §39): (a) there is no zstd and no compression of any kind in the format** — arrays are plain little-endian integers; zstd was priced externally at 3.6–6.4× and is not applied; **(b) there is no CRC in a checkpoint** (the CRC32C in `nodus-store` is the D-23 log's, not the checkpoint's); **(c) "streamed from container arrays" does not hold** — save allocates O(entries) Rust heap (201 MB at 10⁷ structural) because `entries()` materialises the pair list and `build_csr` allocates fresh `Ap`/`Ai`; peak RSS stays flat only because the build already peaked higher. Versioning, atomic-rename MANIFEST, no-GraphBLAS-blobs and orphan GC are as specified. Closing (a)–(c) is a format change | 05 §1, 05 §1a |
 | D-23 | v1 single append-only log: CRC32C, Begin/Commit framing, segments, group commit, `F_FULLFSYNC`, validate-before-log; bound enforced by forced checkpoint + writer backpressure | v1 design | 05 §3 |
 | D-26 | v1 recovery: checkpoint → replay → indexes → check; apply-failure → retry after snapshots drain → `NeedsReopen`; memory check + read-only recovery mode | v1 design | 05 §4 |
 
