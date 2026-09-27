@@ -9,6 +9,7 @@
 //! are stored as immutable levels compacted by a Rust merge-join (D-15'/D-16' Stage 1) — see
 //! [`level`].
 
+pub mod check;
 pub mod columns;
 pub mod hyper_relation;
 pub mod id;
@@ -17,6 +18,7 @@ pub mod relation;
 pub mod snapshot;
 pub mod traversal;
 
+pub use check::{CheckReport, Violation, ViolationKind};
 pub use columns::{Column, ColumnKind, Value};
 pub use hyper_relation::{HyperRelation, HyperRelationError, PublishedHyperRelation, WorkingHyperRelation};
 pub use id::{

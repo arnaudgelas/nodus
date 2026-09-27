@@ -1050,6 +1050,13 @@ impl SideTables {
     fn edges(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
         self.by_st.iter()
     }
+
+    /// Every `(t_idx, s_idx, EdgeId)` triple, flattened out of `by_ts`. Added for T-082's
+    /// invariant checker ([`crate::check`]), which must confirm the two directions hold the
+    /// same multiset -- `by_ts` has no other reader outside this module.
+    fn edges_by_target(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
+        self.by_ts.iter()
+    }
 }
 
 /// D-06's `Identified` relation kind: `A_R : UINT64` caching a representative `EdgeId` per
@@ -1390,6 +1397,13 @@ impl PublishedIdentifiedRelation {
     #[cfg(test)]
     pub(crate) fn tables(&self) -> &Arc<SideTables> {
         &self.tables
+    }
+
+    /// Every `(t_idx, s_idx, EdgeId)` triple held by the reverse side table. Added for
+    /// T-082's invariant checker ([`crate::check`]): the forward direction is already public
+    /// as [`Self::edges`], but confirming `by_st`/`by_ts` agree needs the reverse one too.
+    pub(crate) fn edges_by_target(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
+        self.tables.edges_by_target()
     }
 
     /// Rebuild the writer's working form for the next commit: O(#levels) `Arc` clones plus
