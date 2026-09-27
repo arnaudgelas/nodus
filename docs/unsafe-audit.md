@@ -353,8 +353,8 @@ and the facade enforces that with `#![forbid(unsafe_code)]`.
 **What Miri can and cannot cover here, and why.** Miri interprets Rust MIR. It cannot execute
 a foreign function: there is no libGraphBLAS to call, and `-Zmiri-disable-isolation` does not
 change that. So **every one of the 168 `unsafe` blocks in `graphblas`/`graphblas-sys`, the 9
-in `nodus-core/src/relation.rs`, the 5 in `nodus-core/src/check.rs`, the 1 in
-`nodus-store/src/fsync.rs` and the 1 in `nodus-py` is outside Miri's reach by construction** —
+in `nodus-core/src/relation.rs`, the 5 in `nodus-core/src/check.rs`, and the 1 in
+`nodus-py` is outside Miri's reach by construction** —
 they *are* the FFI. Miri is therefore not a tool that can validate this workspace's `unsafe`;
 it is a tool that can validate the pure-Rust code those blocks hand data to and from.
 
@@ -370,7 +370,8 @@ out-of-bounds bug there would be a real bug, and none of those modules calls Gra
 - every FFI call and therefore every soundness class in §2 except the pure-Rust parts of C3;
 - `PublishedMatrix`'s `Sync` (needs a real library and real threads — that is TSan's job,
   §32, not Miri's);
-- `nodus-store/src/fsync.rs` (a libc call);
+- `nodus-store/src/fsync.rs`'s *real* `F_FULLFSYNC` syscall — though the block itself does run
+  under Miri's `fcntl` shim, see §8.2;
 - `nodus-py` (needs a Python interpreter);
 - `nodus-algo`, `nodus`, `nodus-oracle`, and every `nodus-core` test that touches a relation —
   all of them reach GraphBLAS transitively.
@@ -411,8 +412,100 @@ grep -c 'unsafe extern' crates/graphblas-sys/src/bindings_generated.rs   # 299
 This machine's default `cargo` is Homebrew's (1.98.1), so `cargo +nightly` does not work; the
 nightly toolchain's own `cargo-miri` is invoked directly with the nightly `bin` on `PATH`.
 
-<!-- MIRI-RESULTS -->
+```
+$ PATH=~/.rustup/toolchains/nightly-aarch64-apple-darwin/bin:$PATH \
+  MIRIFLAGS=-Zmiri-disable-isolation \
+  cargo-miri miri test -p nodus-core --lib -- \
+    --skip property_random_allocate_free_sequence_preserves_resolve_invariant \
+    'id::' 'columns::' \
+    'level::tests::from_sorted' 'level::tests::merge_' \
+    'level::tests::every_commit' 'level::tests::size_tiered' 'level::tests::exact_band' \
+    'check::tests::a_live' 'check::tests::an_odd' 'check::tests::a_slot' \
+    'check::tests::a_retired' 'check::tests::a_duplicated' \
+    'check::tests::a_real_allocator' 'check::tests::the_report'
+
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 81 filtered out; finished in 136.00s
+
+$ ... cargo-miri miri test -p nodus-store --lib -- 'crc32c::' 'record::' 'segment::' 'log::' 'fsync::'
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 16.19s
+```
+
+**68 tests under Miri, 0 failures, 0 Undefined Behaviour reports, 0 memory leaks reported.**
+What that covers: the bit-packed identity and slot allocator (`id.rs`), the chunked/interned
+property column store including the widening and far-apart-chunk paths (`columns.rs`), the
+pure-Rust CSR merge-join and `CompactionPolicy::next_merge` (`level.rs`), this lane's
+allocator-parity checks (`check.rs`), and all of `nodus-store`'s CRC32C, record framing,
+segment scanning and log replay including real file I/O.
+
+Two things worth recording about the run:
+
+- **Miri stops at the first foreign call, as expected.** Including
+  `level::tests::valued_merge_carries_the_newest_value_for_each_winning_pair` in the filter
+  produced `error: unsupported operation: can't call foreign function 'GrB_init' on OS
+  'macos'`, because that test goes through `Level::from_csr` → the container load. That is the
+  concrete demonstration of §6's claim rather than an assertion of it, and it is why the filter
+  list is explicit rather than "the whole crate".
+- **`fsync.rs` *did* run under Miri**, correcting §6's first draft: Miri shims `fcntl` on
+  macOS, so `durable_flush`'s raw-fd handling and its fallback path are exercised. The real
+  `F_FULLFSYNC` syscall is not — Miri's shim is not the kernel — so this validates the Rust
+  side of the call (fd validity, return handling) and says nothing about durability.
+- `id::tests::property_random_allocate_free_sequence_preserves_resolve_invariant` is
+  **excluded and was not run to completion**: 20 000 operations each followed by a full
+  ground-truth model scan is O(n²) work, and under Miri it had not finished after ~35 minutes.
+  Every other test in that module ran. Stated rather than quietly dropped.
 
 ### 8.3 `cargo geiger`
 
-<!-- GEIGER-RESULTS -->
+`cargo geiger` 0.13.0 installs cleanly (`cargo install cargo-geiger`) and runs. Two
+operational notes: it **requires a real package**, not the virtual workspace manifest
+(`cargo geiger --all-features` at the root fails with "is a virtual manifest"), so it is run
+from `crates/nodus`; and it **runs `cargo clean` on the workspace's own packages first**
+(`Removed 38392 files, 2.8GiB total` on this run), so expect a full rebuild afterwards.
+
+```
+$ cd crates/nodus && cargo geiger
+
+Functions  Expressions  Impls  Traits  Methods  Dependency
+
+0/0        0/0          0/0    0/0     0/0      :) nodus 0.0.0
+0/0        0/0          0/0    0/0     0/0      ?  ├── nodus-algo 0.0.0
+1/1        713/713      7/7    0/0     3/3      !  │   ├── graphblas 0.0.0
+0/0        0/14         0/0    0/0     0/0      ?  │   │   └── graphblas-sys 0.0.0
+0/0        66/66        0/0    0/0     12/12    !  │   └── nodus-core 0.0.0
+1/1        713/713      7/7    0/0     3/3      !  │       ├── graphblas 0.0.0
+0/0        0/14         0/0    0/0     0/0      ?  │       └── graphblas-sys 0.0.0
+0/0        66/66        0/0    0/0     12/12    !  ├── nodus-core 0.0.0
+0/0        2/2          0/0    0/0     0/0      !  ├── nodus-store 0.0.0
+1/1        713/713      7/7    0/0     3/3      !  │   ├── graphblas 0.0.0
+0/0        66/66        0/0    0/0     12/12    !  │   ├── nodus-core 0.0.0
+1/93       11/738       2/10   0/0     5/101    !  │   └── libc 0.2.189
+0/0        75/80        0/0    0/0     0/1      !  └── serde_json 1.0.151
+0/0        0/85         0/0    0/0     0/0      ?      ├── indexmap 2.14.2
+0/0        0/0          0/0    0/0     0/0      ?      │   ├── equivalent 1.0.2
+0/1        0/1612       0/23   0/1     0/99     ?      │   ├── hashbrown 0.17.1
+0/0        0/0          0/0    0/0     0/0      ?      │   │   ├── equivalent 1.0.2
+0/0        5/5          0/0    0/0     0/0      !      │   │   └── serde_core 1.0.229
+0/0        5/5          0/0    0/0     0/0      !      │   └── serde_core 1.0.229
+1/1        145/145      0/0    0/0     0/0      !      ├── itoa 1.0.18
+34/48      1712/2440    2/2    0/0     83/148   !      ├── memchr 2.8.3
+2/2        18/18        1/1    0/0     0/0      !      │   └── log 0.4.34
+0/0        5/5          0/0    0/0     0/0      !      │       └── serde_core 1.0.229
+0/0        5/5          0/0    0/0     0/0      !      ├── serde_core 1.0.229
+3/3        612/620      0/0    0/0     6/6      !      └── zmij 1.0.23
+
+42/149     3359/6538    12/43  0/1     109/370
+```
+
+Reading it: the **facade itself is `:)`** — zero `unsafe`, with `#![forbid(unsafe_code)]`
+declared, which is the number that matters for an embedder. `nodus-algo` is `0/0`. Everything
+`nodus` reaches that does use `unsafe` is either this workspace's own FFI layer
+(`graphblas` 713 expressions, `nodus-core` 66, `nodus-store` 2) or a well-known dependency,
+and the largest *external* contributors are `memchr` (1712 of 2440 expressions reachable),
+`libc` (11 of 738) and `zmij` (612 of 620) — all three pulled in only by `serde_json`, which
+is there for HIF import/export (T-091).
+
+Note the two metrics disagree and both are right about different things: geiger counts
+`unsafe` **expressions** reachable through the build (3359 used of 6538 found across the whole
+graph, dependencies included), §1 counts hand-written `unsafe` **blocks/items** in this
+workspace's own crates (168/44/8). Neither is a soundness claim.

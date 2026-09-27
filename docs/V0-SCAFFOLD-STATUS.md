@@ -7467,18 +7467,32 @@ re-stating. Outside those crates, **no `unsafe` block lacks a `// SAFETY:` comme
 
 **Miri — what it ran, and what it cannot cover and why.** Miri interprets MIR and cannot
 execute a foreign function; `-Zmiri-disable-isolation` does not change that. So **every one of
-the 168 blocks in `graphblas`/`graphblas-sys`, the 9 in `relation.rs`, the 5 in `check.rs`, the
-1 in `fsync.rs` and the 1 in `nodus-py` is outside Miri's reach by construction — they *are*
-the FFI.** Miri cannot validate this workspace's `unsafe`; it can validate the pure-Rust code
-those blocks hand data to and from, which is where the index arithmetic lives. (This machine's
-default `cargo` is Homebrew's, so `cargo +nightly` does not work; the nightly toolchain's own
-`cargo-miri` is invoked directly.) Results are in `docs/unsafe-audit.md` §8.2. Not covered:
-every FFI call; `PublishedMatrix`'s `Sync` (real library + real threads — that is TSan's job,
-§32); `fsync.rs`; `nodus-py`; and every `nodus-core`/`nodus-algo`/`nodus`/`nodus-oracle` test
-that touches a relation, since all of those reach GraphBLAS transitively.
+the 168 blocks in `graphblas`/`graphblas-sys`, the 9 in `relation.rs`, the 5 in `check.rs` and the 1 in
+`nodus-py` is outside Miri's reach by construction — they *are* the FFI.** Demonstrated, not
+asserted: including one `level.rs` test that goes through `Level::from_csr` produced
+`error: unsupported operation: can't call foreign function 'GrB_init' on OS 'macos'`. Miri
+cannot validate this workspace's `unsafe`; it can validate the pure-Rust code those blocks hand
+data to and from, which is where the index arithmetic lives. (This machine's default `cargo` is
+Homebrew's, so `cargo +nightly` does not work; the nightly toolchain's own `cargo-miri` is
+invoked directly with its `bin` on `PATH`.)
 
-**`cargo geiger` 0.13.0** installs cleanly and runs (it needs a real package, not the virtual
-workspace manifest — `cd crates/nodus && cargo geiger`). Its metric is `unsafe`
+**Ran: 68 tests, 0 failures, 0 UB reports** — `nodus-core` 47 (`id`, `columns`, the pure-Rust
+`level` merge and `CompactionPolicy`, `check`'s allocator parity; 136 s) and `nodus-store` 21
+(`crc32c`, `record`, `segment`, `log` with real file I/O, `fsync`; 16 s). One surprise worth
+recording: **`fsync.rs`'s block does run under Miri** — Miri shims `fcntl` on macOS — so the
+raw-fd handling and the fallback path are exercised, though the real `F_FULLFSYNC` syscall
+obviously is not. **Not run to completion and excluded:**
+`id::tests::property_random_allocate_free_sequence_preserves_resolve_invariant` — 20 000 ops
+each followed by a full model scan is O(n²), and it had not finished after ~35 minutes under
+Miri. Every other test in that module ran. Not covered at all: every GraphBLAS FFI call;
+`PublishedMatrix`'s `Sync` (real library + real threads — that is TSan's job, §32); `nodus-py`;
+and every `nodus-core`/`nodus-algo`/`nodus`/`nodus-oracle` test that touches a relation, since
+all of those reach GraphBLAS transitively.
+
+**`cargo geiger` 0.13.0** installs cleanly and runs, with two operational notes for whoever
+puts it in CI: it needs a **real package**, not the virtual workspace manifest (`cd crates/nodus
+&& cargo geiger`), and it runs `cargo clean` on the workspace's own packages first (2.8 GiB
+removed here), so a full rebuild follows. Its metric is `unsafe`
 expressions/items per crate *including transitive dependencies*, which is coarser than the
 table above and makes no soundness claim; its value is the dependency half. Full output in
 `docs/unsafe-audit.md` §8.3. Summary: the `nodus` facade itself is `:)` (0/0, with
