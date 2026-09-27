@@ -366,6 +366,78 @@ that dominates is *id and set materialisation in traversal*, not property column
 row-interleaved store would address the 90 ns half of a 147 ns query; replacing `k_hop`'s
 `HashSet<VertexId>` with a slot-indexed bitmap would address the 94 µs half of a 104 µs one.
 
+### 7a. The same split after the frontier fix — a *later* measurement (T-026/T-027/T-029/T-031)
+
+**This subsection was added after §7's table was published, by the pass that acted on it. The
+table above is left exactly as it was measured; nothing in it has been rewritten.** What
+follows is a second measurement of the same query class on the same machine after
+`nodus-algo` gained a slot-indexed frontier (`frontier.rs`) and an allocation-free CSR view
+(`topology.rs`). §7's own code is still live and still measured here — it is the "before"
+column — because `nodus_core::traversal` was not modified (another lane owns that crate).
+
+```sh
+cargo run --release -q -p nodus-bench -- readpath --edges 1000000 --calls 64 --hops 3
+cargo run --release -q -p nodus-bench -- readpath --edges 1000000 --calls 64 --hops 3 \
+    --policy tiered:1:8 --commits 5
+```
+
+| query class | levels | before (§7's path) | after | speed-up |
+|---|---:|---:|---:|---:|
+| BFS-style 3-hop traversal | 1 | 88 635 ns | **4 937 ns** | 18.0× |
+| BFS-style 3-hop traversal | 5 | 113 395 ns | **20 145 ns** | 5.6× |
+| 1-hop **via `k_hop`** (not §7's `neighbours_out` row -- a different call) | 1 | 953 ns | 531 ns | 1.8× |
+| unbounded reach (`min = 1`) | 1 | 40 454 828 ns | **5 023 729 ns** | 8.1× |
+| property gather, 10⁵ rows, 1 `I64` column | 1 | 3 417 264 ns | **433 111 ns** | 7.9× |
+
+**Did the split move as predicted? Yes, and further than the subtraction can express.**
+§7 defined the topology half as "the identical expansion over raw slots with a `Vec<bool>`
+mask", coded as a loop of `level::levels_row` calls — which allocates a `Vec<u64>` *per row
+read*. The new path does not, so it is now **faster than §7's own topology baseline**, and
+`total − topology` goes negative:
+
+| class | levels | total | §7's topology baseline | gather share by §7's definition |
+|---|---:|---:|---:|---|
+| BFS 3-hop, §7's path | 1 | 83 901 ns | 6 760 ns | 91.9 % (reproduces §7's 90 %) |
+| BFS 3-hop, new path | 1 | 4 135 ns | 7 473 ns | **not computable — total < baseline** |
+| BFS 3-hop, §7's path | 5 | 109 922 ns | 27 635 ns | 74.9 % (reproduces §7's 74 %) |
+| BFS 3-hop, new path | 5 | 22 151 ns | 30 630 ns | **not computable — total < baseline** |
+
+Against an honest floor for the new path — the same expansion through `CsrView::row_into`
+into a reused buffer with a bitset mask and **no id materialisation** — the split is:
+
+| class | levels | total | topology floor | gather | gather share | gather-bound? |
+|---|---:|---:|---:|---:|---:|---|
+| BFS-style 3-hop traversal (new) | 1 | 3 697 ns | 3 088 ns | 609 ns | **16.5 %** | **no** |
+| BFS-style 3-hop traversal (new) | 5 | 21 630 ns | 20 833 ns | 797 ns | **3.7 %** | **no** |
+
+So the prediction holds: **BFS-style traversal is no longer gather-bound.** 90 % → 16.5 % at
+one level, 74 % → 3.7 % at five, and the residue is the `id_from_index` shift over the result
+set, which is what §7 said the cost was.
+
+**Which classes remain gather-bound after the fix:**
+
+- **Property gather still is**, and for the reason §7 named only in passing. At 10⁵ rows and
+  one `I64` column the query is 433 µs of gather against a 1.9 µs 1-hop matrix half — 99.6 %
+  gather. Batching it column-major took it from 29.3 M to 230.9 M rows/s, but the floor is
+  `Column::get`, `nodus-core`'s only column read, which builds an `Option<Value>` per entry
+  and clones the string for an interned `String` column (3 columns including one `String`:
+  11.6 M → 39.1 M rows/s, still 5.9× below the 1-column rate). This is the one place where
+  `06-concurrency-v1.md` §6's "hot row-interleaved property store" option would now bite —
+  §7's verdict that it addressed the wrong half was right *then*, and the halves have since
+  swapped.
+- **Predicate evaluation is gather-bound for the same reason**: compiling the predicate
+  (T-031) bought 1.33–1.44× on `I64`/`Bool`/null-heavy columns and **nothing at all** on an
+  interned `String` column (0.99×), because the per-row `String` clone inside `Column::get`
+  is the cost and the interned id never escapes the column.
+- **1-hop, reverse-neighbour and co-membership reads remain matrix/topology-bound**, as §7
+  found; the frontier fix improves 1-hop by 1.8× (the `HashSet` insert per neighbour) without
+  changing which half dominates.
+
+Machine and configuration for every number above: 14-core arm64 (Darwin), `--release`,
+vendored SuiteSparse:GraphBLAS with OpenMP ON, Erdős–Rényi, 10⁶ entries over 10⁵ vertices,
+64 probes (8 for BFS), both halves warmed before either is timed. Full tables, including the
+two GraphBLAS-arm crossover sweeps, are in `docs/V0-SCAFFOLD-STATUS.md` §37.
+
 ## 8. What contradicts or refines the design docs
 
 1. **`02-data-model.md` §2: "Both keep 32-bit indices (dims and nvals < 2³¹)" is not what is

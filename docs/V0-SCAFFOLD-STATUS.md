@@ -6551,3 +6551,269 @@ profile in which its numbers mean anything (the binary says so on stderr in a de
   most of it, but the remainder was not decomposed.
 - Memory constants were measured on Erdős–Rényi only; `--family pa|grid` and
   `--hyper-sizes zipf:…` are implemented and tested but not swept.
+
+## 37. Read-path performance: frontier representation, gather (T-026), ExpandRows (T-029), small-frontier fast path (T-027), predicate masks (T-031)
+
+**What this section is.** T-085 §7 measured where a query's time goes and named one dominant
+cost: BFS-style traversal is **90 % gather-bound at one level and 74 % at five**, and the
+cause is not property materialisation but `nodus_core::traversal::k_hop`'s
+`HashSet<VertexId>` frontier — "ten times the topology cost, to hash ids the engine minted
+itself". This pass acted on that finding and on the four read-path tasks around it. Every
+number below was measured on **14-core arm64 (Darwin 25.5.0), `--release`, vendored
+SuiteSparse:GraphBLAS 10.5.1 with OpenMP ON**, Erdős–Rényi, seed 1, both halves of every
+comparison warmed before either is timed.
+
+### 37.1 Scope boundary, and why the fix lives in `nodus-algo`
+
+`k_hop`, `reach` and `expand_frontier` are in **`crates/nodus-core/src/traversal.rs`**, which
+another lane owns and this pass was instructed not to modify. So the fix is a new, additive
+operator layer in `nodus-algo` that the query builder now compiles to, with `nodus-core`'s
+path left untouched and still live. That constraint turned out to be a benefit: the old path
+is the differential oracle, not a re-implementation of one.
+
+Four new modules in `crates/nodus-algo/src/`:
+
+| module | what | task |
+|---|---|---|
+| `topology.rs` | `CsrView`: borrowed, allocation-free, newest-wins CSR view over a published level list | T-027/T-029 |
+| `frontier.rs` | slot-indexed `k_hop`/`Reach`/expand — `Vec<u64>` frontiers plus bitset masks | T-085 §7 |
+| `gather.rs` | the batched, column-major gather pipeline; `CompiledPredicate` | T-026/T-031 |
+| `expand_rows.rs` | `(row, nbr)` morsel unroll and small-frontier expand, each with a Rust and a GraphBLAS arm | T-029/T-027 |
+
+`query::set_fast_read_path(bool)` switches the builder between the new layer and the old one
+at runtime. It exists so the oracle tests compare two *running* implementations, and so a
+field regression can be bisected against the slow path. The two paths are required to agree;
+the one difference is stated in `frontier.rs`'s module doc (a stale frontier vertex is an
+error on both paths, wrapped as `QueryError::StaleId` on the new one and
+`QueryError::Traversal(..RelationError::StaleId..)` on the old).
+
+### 37.2 The frontier fix — the headline, and it is large
+
+`CsrView` decodes each level's `Ap`/`Ah`/`Ai` to `&[u64]` **once per view** instead of
+dispatching through `IndexArray` per access, and `row_into(r, &mut buf)` appends into a
+caller-owned buffer — where `level::levels_row(levels, r)` returns a fresh `Vec<u64>` *per
+row read*. For a single tombstone-free level (the `EveryCommit` steady state)
+`row_slice(r)` is a **sub-slice borrow of the level's own `Ai`**: zero copy. The frontier
+itself is a compact `Vec<u64>` of slot indices with a slot-indexed bitset for
+visited/dedup membership; `VertexId`s are minted only at the API boundary.
+
+D-29'' semantics are preserved exactly: WALK for bounded `max` (frontiers are *not* masked
+against earlier iterations; per-step dedup uses an epoch-stamp array, endpoints are
+deduplicated per endpoint), the visited-mask closure for `Unbounded` **including its
+documented `min > 0` under-count** (reproduced, not silently fixed, so the two paths stay
+each other's oracle), seeds excluded from `k_hop`, `min == 0` contributing the sources.
+
+```sh
+cargo run --release -q -p nodus-bench -- readpath --edges 1000000 --calls 64 --hops 3
+cargo run --release -q -p nodus-bench -- readpath --edges 100000  --calls 64 --hops 3
+cargo run --release -q -p nodus-bench -- readpath --edges 1000000 --calls 64 --hops 3 \
+    --policy tiered:1:8 --commits 5
+```
+
+| traversal | 10⁵ edges / 10⁴ vertices | 10⁶ edges / 10⁵ vertices | 10⁶ edges, 5 levels |
+|---|---:|---:|---:|
+| 1-hop (`k_hop(k=1)`) | 923 ns → **200 ns** (4.6×) | 953 ns → **531 ns** (1.8×) | 1.16 µs → **734 ns** (1.6×) |
+| 3-hop | 99.3 µs → **5.47 µs** (18.1×) | 88.6 µs → **4.94 µs** (18.0×) | 113 µs → **20.1 µs** (5.6×) |
+| unbounded reach (`min = 1`) | 7.25 ms → **527 µs** (13.8×) | 40.5 ms → **5.02 ms** (8.1×) | 134 ms → **55.0 ms** (2.4×) |
+
+Result sizes are identical on both sides (994.2 vertices mean at 3 hops, 99 996 for unbounded
+reach at 10⁶ edges), so this is not a faster path answering a smaller question. The 5-level
+column shows the honest limit of the fix: at five levels the k-way newest-wins merge is real
+work that no frontier representation removes, so the speed-up falls from 18× to 5.6×.
+
+### 37.3 T-085 §7's split, re-measured — the prediction held, and then some
+
+§7 predicted that replacing the `HashSet` frontier would address the 94 µs half of a 104 µs
+query. It did. But the split as §7 defined it **stopped being computable**, and that is worth
+stating rather than papering over: §7's "topology" baseline was the same expansion coded as a
+loop of `level::levels_row` calls, which allocates a `Vec<u64>` per row. The new path does
+not, so it is now *faster than §7's own topology baseline*:
+
+| class | levels | total | §7's topology baseline | gather share |
+|---|---:|---:|---:|---|
+| BFS 3-hop, old path | 1 | 83 901 ns | 6 760 ns | 91.9 % (reproduces §7's 90 %) |
+| BFS 3-hop, new path | 1 | **4 135 ns** | 7 473 ns | **not computable — total < baseline** |
+| BFS 3-hop, old path | 5 | 109 922 ns | 27 635 ns | 74.9 % (reproduces §7's 74 %) |
+| BFS 3-hop, new path | 5 | **22 151 ns** | 30 630 ns | **not computable — total < baseline** |
+
+Against an honest floor for the new path — the identical expansion through
+`CsrView::row_into` into a reused buffer with a bitset mask and **no id materialisation**:
+
+| class | levels | total | topology floor | gather | gather share | gather-bound? |
+|---|---:|---:|---:|---:|---:|---|
+| BFS-style 3-hop traversal | 1 | 3 697 ns | 3 088 ns | 609 ns | **16.5 %** | **no** |
+| BFS-style 3-hop traversal | 5 | 21 630 ns | 20 833 ns | 797 ns | **3.7 %** | **no** |
+
+**90 % → 16.5 % at one level, 74 % → 3.7 % at five.** Traversal is now topology-bound, and
+what remains of the gather half is the `id_from_index` shift over the result set — exactly
+what §7 said the cost was. `docs/memory-model.md` §7a carries this table, appended below §7's
+original and clearly marked as a later measurement; §7's own table is unchanged.
+
+### 37.4 T-026, gather — 7.9× at one column, and the floor named
+
+Pipeline as built (`04-query-and-operators.md` §7): the result stays a **slot list** and is
+sorted as `u64` (the old path sorted `VertexId`s by re-resolving each through the allocator
+*inside the sort comparator*); slots become ids in one `shift+gen` pass; then one pass **per
+column** over the whole slot list, so a column's chunk stays hot and its name `String` is
+cloned once per column rather than once per row per column. `RowBatch` is the column-major
+result; `into_rows()` transposes to the public row-major `Row`.
+
+| gather (10⁵ rows) | levels | before | after | rows/s before | rows/s after | matrix half (1-hop) |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 column (`I64`) | 1 | 3.42 ms | **433 µs** | 29.3 M | **230.9 M** | 1.90 µs |
+| 3 columns (`I64`, `Bool`, interned `String`) | 1 | 8.63 ms | **2.56 ms** | 11.6 M | **39.1 M** | 1.79 µs |
+| 1 column (`I64`) | 5 | 7.82 ms | **1.06 ms** | 12.8 M | **94.4 M** | 12.9 µs |
+| 3 columns | 5 | 14.3 ms | **2.61 ms** | 7.0 M | **38.3 M** | 12.4 µs |
+
+**Which classes remain gather-bound.** Property gather does, decisively: 433 µs of gather
+against a 1.9 µs matrix half is **99.6 % gather**. The floor is
+`nodus_core::columns::Column::get` — the only read that store exposes — which builds an
+`Option<Value>` per entry and **clones the string** for an interned `String` column. That is
+why three columns cost 5.9× one, and it is inside `nodus-core`, which this pass did not own.
+Traversal, 1-hop, reverse-neighbour and co-membership reads are all topology-bound after this
+pass.
+
+### 37.5 T-029 `ExpandRows` — the GraphBLAS arm never wins here
+
+`CsrView::expand_rows(&rows, &mut out)` unrolls `(row, nbr)` pairs for a whole morsel, taking
+the zero-copy slice path where the relation is one tombstone-free level. The GraphBLAS arm is
+`GrB_Matrix_extract(C, A, I, GrB_ALL)` + `extractTuples`, remapping `C`'s row index back
+through `I`. `graphblas::ops::extract` takes an owned `&Matrix<T>` and a snapshot's levels are
+`PublishedMatrix<T>`, so `expand_rows.rs` carries the one `*_published`-shaped raw wrapper
+(`crates/graphblas` is another lane's file); `graphblas-sys` was added to `nodus-algo`'s
+manifest for it — a workspace path dependency already in the graph, **no new third-party
+crate and no new licence**.
+
+Swept `|I| ∈ {1, 2, 4, 8, 16, 64, 256, 512, 1 024, 1 536, 2 048, 3 072, 4 096, 8 192, 16 384,
+65 536}` at both scales. Extract from the 10⁶-edge sweep:
+
+| `|I|` | out pairs | Rust | `GrB_extract` | winner |
+|---:|---:|---:|---:|---|
+| 1 | 4 | 33 ns | 3.07 µs | Rust, 93× |
+| 64 | 636 | 350 ns | 6.27 µs | Rust, 18× |
+| 1 024 | 10 156 | 5.89 µs | 48.6 µs | Rust, 8.2× |
+| 4 096 | 41 202 | 23.1 µs | 186 µs | Rust, 8.1× |
+| 16 384 | 164 466 | 112 µs | 614 µs | Rust, 5.5× |
+| 65 536 | 655 451 | 620 µs | 1.96 ms | Rust, 3.2× |
+
+**`ROW_EXTRACT_CROSSOVER` = none found**, at either scale, at any swept `|I|`. The margin
+narrows with `|I|` (93× → 3.2×) but never crosses: creating the output `GrB_Matrix`,
+materialising it and `extractTuples`-ing it back out costs more than the CSR slicing it
+replaces, and OpenMP does not close that gap. The constant and the arm are kept — both are
+real, tested and swept — so a machine where OpenMP does pay needs only the number changed.
+
+### 37.6 T-027 small-frontier fast path — a threshold that reverses, so none was taken
+
+For a *set-valued* expand (no pairing) the GraphBLAS arm is one multi-hot `vxm` against the
+published level (`ops::vxm_published`, the call `relation.rs`'s pre-D-33'' neighbour read
+used) plus `extractTuples`; the Rust arm reads the arrays through `CsrView` into a bitset.
+"Small frontiers skip vector construction entirely" is exactly what is being priced.
+
+| `|I|` | 10⁵ edges, Rust | 10⁵ edges, `vxm` | 10⁶ edges, Rust | 10⁶ edges, `vxm` |
+|---:|---:|---:|---:|---:|
+| 1 | 1.24 µs | 3.38 µs | 399 ns | 3.96 µs |
+| 256 | 17.4 µs | 30.1 µs | 20.8 µs | 59.3 µs |
+| 1 024 | 69.3 µs | 78.1 µs | 83.7 µs | 242 µs |
+| **1 536** | 98.6 µs | **81.6 µs** | 135 µs | 302 µs |
+| 4 096 | 147 µs | **96.1 µs** | 377 µs | 682 µs |
+| 8 192 | 218 µs | **142 µs** | 751 µs | 1.07 ms |
+| 65 536 | — | — | 2.40 ms | 4.73 ms |
+
+(10⁵ edges is 10⁴ vertices; 10⁶ edges is 10⁵ vertices.)
+
+At 10⁵ edges the `vxm` arm **does** overtake, from `|I| ≈ 1 536` — 15 % of the vertex space.
+At 10⁶ edges it **never** overtakes, losing at `|I| = 65 536` (65 % of the vertex space) by
+4.73 ms to 2.40 ms. A threshold that reverses direction between two scales of the same graph
+family is not a threshold, and adopting the 10⁵ value would make the larger, more important
+case ~2× slower. **`VXM_FRONTIER_THRESHOLD` = none taken**: read the arrays always. That is a
+measured decision, recorded with the sweep that produced it, not a default.
+
+Both GraphBLAS arms are correct **only for a single level** — `GrB_extract`/`vxm` see one
+matrix and know nothing about newest-wins tombstone shadowing across levels, which is
+precisely why D-33'''s Rust merge exists. The dispatchers fall back to Rust on a multi-level
+relation, and `nodus-bench readpath` reports "not measured" rather than a wrong number when
+run under a multi-level policy.
+
+### 37.7 T-031 predicate → mask — it barely pays, and the reason is not this crate's
+
+`Predicate` is compiled **once** per operator into a `CompiledPredicate` (variant matched,
+comparison target unpacked to a primitive), so the row loop is one typed comparison rather
+than a `Predicate::matches` dispatch per row. `label_scan` and `filter_mask` both use it.
+
+| column (10⁵ live rows) | before | after | speed-up |
+|---|---:|---:|---:|
+| `I64`, `Eq` | 300 µs | 225 µs | 1.33× |
+| `Bool`, `Eq` | 325 µs | 225 µs | 1.44× |
+| interned `String`, `Eq` | 1.79 ms | 1.80 ms | **0.99× — no gain** |
+| null-heavy `I64` (1 slot in 32 written), `IsNotNull` | 250 µs | 173 µs | 1.44× |
+
+**Stated plainly: this is the one item of the five that did not really pay.** The predicate
+dispatch was never the expensive part. `Column::get`'s per-row `Value` construction is, and
+for a `String` column its per-row `String` clone swamps everything — note that the `String`
+column is 6–8× slower *in absolute terms* than the `I64` one for the same row count. The
+interned representation lives inside `Column` and never escapes it, so a query-side
+"vectorised" comparison has nothing to vectorise over. A genuinely vectorised predicate mask
+needs `nodus-core` to expose a typed, slot-ranged column read comparing interned ids rather
+than materialised strings. The compiled form is kept because it is strictly faster, never
+slower, and costs nothing in complexity; no further machinery was built on top of a 1.4×.
+
+### 37.8 Correctness: the oracle-differential suite
+
+`crates/nodus-algo/tests/read_path_oracle.rs` — 13 tests, each comparing two live
+implementations, over **25 seeds × 6 shapes** (sparse, dense, star, path, self-loops,
+isolated/edge-free):
+
+| requirement | how it is covered |
+|---|---|
+| `CsrView` vs `levels_row`/`levels_col` | every row in `0..capacity + 2`, entry for entry, order included, under both policies |
+| slot frontier vs `traversal::k_hop`/`reach` | `k ∈ {0,1,2,3,5}`, `min ∈ {0,1,2}`, `max ∈ {Bounded(0), Bounded(1), Bounded(3), Unbounded}`, both directions |
+| empty frontiers | `empty_frontier_produces_an_empty_result_on_both_paths`, plus `Shape::Isolated` throughout |
+| self-loops | `Shape::SelfLoops` (every vertex, plus a random edge) |
+| deleted vertices | `deleted_vertices_agree_on_both_paths` — both paths succeed with the same answer, or both fail |
+| tombstones across ≥ 2 levels under `SizeTiered { fanout: 3, min_levels: 3 }` | `tombstones_across_two_levels_under_size_tiered_agree` (a delete commit whose level shadows older adds, including tombstone-over-nothing) |
+| hyper-relations | `csr_view_agrees_over_a_hyper_relations_incidence_levels` |
+| both `ExpandRows` arms | pair for pair, `|I| ∈ {0,1,3,17,40}` |
+| both small-frontier arms | union for union, same `|I|` sweep |
+| builder, fast path on vs off | `label_scan`, `filter_mask`, `expand`, bounded/unbounded `reach`, `gather` at 1 and 3 columns |
+| compiled vs interpreted predicate | 7 value types × 16 predicates × 8 samples, exhaustively |
+
+Three new `nodus-bench` unit tests cover the harness itself (both `ExpandRows` arms agree on
+output size, both small-frontier arms agree, a traversal pair is measured and non-empty).
+
+### 37.9 Gate results
+
+```text
+$ cargo test --workspace -- --test-threads=1               all pass (see the run below)
+$ cargo clippy --workspace --all-targets                   10 warnings, all pre-existing
+                                                           (graphblas / graphblas-sys)
+$ cargo deny check                                         advisories ok, bans ok,
+                                                           licenses ok, sources ok
+```
+
+No new third-party dependency was added. `graphblas-sys` was added to `nodus-algo`'s manifest
+(§37.5) and is a workspace path crate already in that crate's dependency graph, so
+`cargo deny`'s licence set is unchanged.
+
+### 37.10 What was not done, and what the measurement points to next
+
+- **`nodus_core::traversal` was not modified**, per the lane boundary. The old
+  `HashSet<VertexId>` path is still what a direct `nodus_core::k_hop` caller gets; only
+  `nodus-algo`'s builder (and therefore the `nodus` facade) takes the fast path. Folding
+  `frontier.rs` down into `nodus-core` and deleting the old path is the obvious follow-up and
+  needs that crate's owner.
+- **`Identified` relations gain the frontier improvement but not the row-read one.** Their
+  adjacency lives in the private side tables, not the levels, so `Expander::Tables` still
+  calls `neighbours_out`/`neighbours_in` and converts ids to slots. Not measured separately.
+- **The gather floor (`Column::get`) was not touched** — see §37.4/§37.7. A typed,
+  slot-ranged column read is the single highest-value follow-up the measurement points to,
+  and it is a `nodus-core` change.
+- **No real datasets**, as §35 and `memory-model.md` §9 already record: every figure here is
+  from generated Erdős–Rényi graphs, and the read-path split is fan-out sensitive.
+- **Reverse-direction and co-membership traversal were not swept** across scales; only the
+  forward `Structural` path has a full before/after table (the reverse path is implemented,
+  goes through the same `CsrView` over the D-08 transposes, and is covered by the oracle
+  tests).
+- **Parallelism was not explored.** Every Rust arm here is single-threaded. The measurements
+  say the serial Rust arm beats the OpenMP GraphBLAS arm at both scales tried, which raises
+  the question of whether a morsel-parallel Rust arm would beat it further; that was not
+  attempted and is not claimed.

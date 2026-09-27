@@ -15,8 +15,8 @@ pattern extension, D-31, and makes no compatibility claim).
 | reachability `*min..max` | set | D-29'' below |
 | hyper-expand | set | `mxv(H_{T,to}, vxm(v, H_{T,from}))` |
 | co-membership | set / matrix | D-13'' below |
-| `ExpandRows` | binding | Rust row slicing on `TopologyRead` |
-| gather | terminal | ids → column gathers → typed rows (T-026) |
+| `ExpandRows` | binding | Rust row slicing on `TopologyRead` (`CsrView`, §6 — built) |
+| gather | terminal | ids → batched column gathers → typed row batches (T-026, §7 — built) |
 | project · limit · count | terminal | Rust |
 
 Excluded from v0: joins, aggregation beyond count, path enumeration, text language.
@@ -78,7 +78,7 @@ intersection is a set operation over edge slots. Any number of role constraints
 compose this way. Generalising: a conjunction of role constraints on one hyperedge type
 is a chain of `eWiseMult`; a disjunction is `eWiseAdd`.
 
-## 6. `ExpandRows` and the small-frontier path (T-027, T-029)
+## 6. `ExpandRows` and the small-frontier path (T-027, T-029) — built, and the crossovers measured
 
 For binding-preserving 1–2-hop patterns (`(a)-[R]->(b)` where both `a` and `b` are
 returned), the set algebra loses the pairing. `ExpandRows` unrolls `(row, nbr)` pairs
@@ -87,17 +87,119 @@ Above a **measured crossover** in |I| it switches to `GrB_extract A(I,:)` so Ope
 pays. Small frontiers (a handful of slots) skip vector construction entirely and read
 the arrays (T-027).
 
-## 7. Gather (T-026)
+**As built** (`nodus-algo`: `topology.rs`, `expand_rows.rs`; §37 of
+`V0-SCAFFOLD-STATUS.md`). `TopologyRead` is `CsrView` — a borrowed, allocation-free,
+newest-wins view over a published level list, decoding `Ap`/`Ah`/`Ai` to `&[u64]` once per
+view rather than once per row. `CsrView::row_slice(r)` is T-027 taken to its limit: for a
+single tombstone-free level (the `EveryCommit` steady state) a row read is a **sub-slice
+borrow of the level's own `Ai`**, no copy at all. `CsrView::expand_rows(&rows, &mut out)`
+is the morsel unroll.
+
+**Both crossovers were swept and both came out "never switch."** 14-core arm64, `--release`,
+vendored SuiteSparse:GraphBLAS with OpenMP ON, Erdős–Rényi, `|I| ∈ {1 … 65 536}`:
+
+| what | Rust arm | GraphBLAS arm | crossover |
+|---|---|---|---|
+| `ExpandRows`, 10⁶ edges, `\|I\| = 1` | 33 ns | 3.07 µs | — |
+| `ExpandRows`, 10⁶ edges, `\|I\| = 4 096` | 23.1 µs | 186 µs | — |
+| `ExpandRows`, 10⁶ edges, `\|I\| = 65 536` | 620 µs | 1.96 ms | **none found** |
+| small-frontier expand, 10⁵ edges, `\|I\| = 1 024` | 69.3 µs | 78.1 µs | |
+| small-frontier expand, 10⁵ edges, `\|I\| = 1 536` | 98.6 µs | 81.6 µs | **≈ 1 536 (15 % of \|V\|)** |
+| small-frontier expand, 10⁶ edges, `\|I\| = 65 536` | 2.40 ms | 4.73 ms | **none found (65 % of \|V\|)** |
+
+So `ROW_EXTRACT_CROSSOVER` is **none**: `GrB_extract A(I,:)` lost at every swept `|I|` at
+both scales, by 3–9×, and its margin *grows* with `|I|` — creating, materialising and
+`extractTuples`-ing the output matrix costs more than the CSR slicing it replaces, and
+OpenMP does not close that gap. And `VXM_FRONTIER_THRESHOLD` is **none**, for a different
+reason worth stating: a `vxm` crossover does exist at 10⁵ edges (≈ 15 % of the vertex space)
+but has vanished by 10⁶ edges, where the Rust arm still wins at 65 % of the vertex space. A
+threshold that reverses direction between two scales of the same graph family is not a
+threshold, and adopting the 10⁵ number would make the larger case slower.
+
+Both GraphBLAS arms are kept, tested (`nodus-algo/tests/read_path_oracle.rs` checks each
+against its Rust twin over 25 seeds × 6 shapes) and swept by `nodus-bench readpath`, so a
+machine or build where OpenMP does pay needs only the two constants changed. Note that both
+arms are correct **only for a single level**: `GrB_extract`/`vxm` see one matrix and know
+nothing about newest-wins tombstone shadowing across levels, which is precisely why D-33'''s
+Rust merge exists.
+
+## 7. Gather (T-026) — built
 
 ```
-result vector ──(container view: indices)──► slots ──(shift+gen)──► ids
-      ──(batched column gathers, one per projected property)──► typed row batch
+result pattern ──(slot list, sorted as u64)──► ids (shift+gen, one pass)
+      ──(batched column gathers, one pass per projected property)──► typed row batch
 ```
 
-Multi-edge expansion (if `Identified` survives S-05) happens here via the side tables.
-Gather time is reported separately from matrix time in every benchmark; the engine's
-value is k-hop, reachability, co-membership and analytics, and the plan does not
-pretend otherwise for gather-bound point queries.
+As built (`nodus-algo/src/gather.rs`): the result stays a **slot list** and is sorted as
+`u64` (the old path sorted `VertexId`s by re-resolving each through the allocator *inside the
+comparator*); slots become ids in one `shift+gen` pass; each column is then gathered in its
+own pass over the whole slot list, so a column's chunk stays hot and its name `String` is
+cloned once per **column** instead of once per row per column. `RowBatch` is the column-major
+result; `into_rows()` transposes it to the row-major `Row` shape the public API returns.
+Multi-edge expansion for `Identified` relations still goes through the side tables.
+
+Measured (14-core arm64, `--release`, 10⁵ vertices / 10⁶ edges, one level):
+
+| gather | rows/s before | rows/s after | matrix half (1-hop expand) |
+|---|---:|---:|---:|
+| 1 column (`I64`) | 29.3 M | **230.9 M** | 1.90 µs |
+| 3 columns (`I64`, `Bool`, interned `String`) | 11.6 M | **39.1 M** | 1.79 µs |
+
+Gather time is reported separately from matrix time in every benchmark
+(`nodus-bench readpath`); the engine's value is k-hop, reachability, co-membership and
+analytics, and the plan does not pretend otherwise for gather-bound point queries.
+
+**The remaining floor is `Column::get`.** It is the only read `nodus-core`'s column store
+exposes, it builds an `Option<Value>` per entry, and for an interned `String` column it
+**clones the string**. That is why the 3-column figure is 5.9× below the 1-column figure and
+why T-031's compiled predicate gains nothing at all on a `String` column (§8a). Removing it
+needs a typed, slot-ranged column read inside `nodus-core`, which this pass did not own.
+
+## 7a. Frontier representation (T-085 §7's headline finding) — fixed
+
+`nodus_core::traversal`'s `k_hop`/`reach` carry the frontier, the visited set and the result
+as `HashSet<VertexId>`. T-085 §7 measured a 3-hop BFS spending **90 %** of its time outside
+the topology read at one level and **74 %** at five, and identified the cause as hashing ids
+the engine minted itself — not property materialisation.
+
+`nodus-algo/src/frontier.rs` is the fix: the frontier is a compact `Vec<u64>` of slot indices
+plus a slot-indexed bitset for visited/dedup membership; topology comes from `CsrView`, so a
+hop over the `EveryCommit` steady state allocates nothing per row; `VertexId`s exist **only
+at the API boundary**. D-29'' semantics are preserved exactly — WALK for bounded `max`
+(frontiers are not masked against earlier iterations, endpoints deduplicated per endpoint via
+an epoch-stamp array), the visited-mask closure for `Unbounded` including its documented
+`min > 0` under-count, seeds excluded from `k_hop`, `min == 0` contributing the sources.
+
+Measured (14-core arm64, `--release`, Erdős–Rényi, one level unless stated):
+
+| | 10⁵ edges / 10⁴ vertices | 10⁶ edges / 10⁵ vertices | 10⁶ edges, 5 levels |
+|---|---:|---:|---:|
+| 1-hop (via `k_hop`, not `neighbours_out`) | 923 ns → 200 ns (**4.6×**) | 953 ns → 531 ns (**1.8×**) | 1.16 µs → 734 ns (**1.6×**) |
+| 3-hop | 99.3 µs → 5.47 µs (**18.1×**) | 88.6 µs → 4.94 µs (**18.0×**) | 113 µs → 20.1 µs (**5.6×**) |
+| unbounded reach | 7.25 ms → 527 µs (**13.8×**) | 40.5 ms → 5.02 ms (**8.1×**) | 134 ms → 55.0 ms (**2.4×**) |
+
+## 8a. Predicate → mask (T-031) — built, and it barely pays
+
+`mask filter` and `label scan` compile their `Predicate` **once** into a `CompiledPredicate`
+(the variant matched, the comparison target unpacked to a primitive) so the row loop is one
+typed comparison rather than a `Predicate::matches` dispatch per row. Measured at 10⁵ live
+rows (10⁶-edge configuration, 14-core arm64, `--release`):
+
+| column | before | after | speed-up |
+|---|---:|---:|---:|
+| `I64`, `Eq` | 300 µs | 225 µs | 1.33× |
+| `Bool`, `Eq` | 325 µs | 225 µs | 1.44× |
+| interned `String`, `Eq` | 1.79 ms | 1.80 ms | **0.99× (no gain)** |
+| null-heavy `I64` (1 in 32 written), `IsNotNull` | 250 µs | 173 µs | 1.44× |
+
+The honest reading: the predicate dispatch was never the expensive part. `Column::get`'s
+per-row `Value` construction is, and for a `String` column its per-row `String` clone swamps
+everything — the interned representation is *inside* the column and never escapes it, so a
+query-side "vectorised" comparison has nothing to vectorise over. A genuinely vectorised
+predicate mask needs `nodus-core` to expose a typed, slot-ranged column read (ideally
+comparing interned ids, not materialised strings). Until then, 1.3–1.4× on primitives and
+nothing on strings is what is on the table, and the simpler code was kept where it did not
+pay.
 
 ## 8. Analytics (T-070 – T-072) — built on `v0-engine`, `crates/nodus-algo`
 

@@ -39,16 +39,30 @@ use crate::topology::CsrView;
 /// **T-029's measured crossover**: the frontier size `|I|` at or above which
 /// `GrB_extract A(I,:)` beats Rust CSR slicing for `(row, nbr)` unrolling.
 ///
-/// `u64::MAX` means **no crossover was found**: see `docs/design/04-query-and-operators.md`
-/// §6 and `docs/V0-SCAFFOLD-STATUS.md` §37 for the sweep this machine produced. The constant
-/// is kept (rather than the GraphBLAS arm deleted) because the arm is real, tested and
-/// measured — a machine where OpenMP pays would only need this number changed.
+/// `u64::MAX` means **no crossover was found on this machine** (14-core arm64, `--release`,
+/// vendored SuiteSparse:GraphBLAS with OpenMP ON). Swept `|I| ∈ {1 … 65 536}` at 10⁵ and 10⁶
+/// edges: `GrB_extract` lost at **every** point, by 3–9× (e.g. at 10⁶ edges, `|I| = 65 536`:
+/// 620 µs Rust vs 1.96 ms GraphBLAS; at `|I| = 1`: 33 ns vs 3.07 µs). The per-call cost of
+/// creating the output `GrB_Matrix`, materialising it and `extractTuples`-ing it back out is
+/// simply larger than the CSR slicing it replaces, and it grows with `|I|` too, so there is
+/// no size at which it turns over. See `docs/design/04-query-and-operators.md` §6 and
+/// `docs/V0-SCAFFOLD-STATUS.md` §37 for the full sweeps.
+///
+/// The constant and the arm are kept rather than deleted because both are real, tested
+/// (`tests/read_path_oracle.rs`) and measured — a machine or a build where OpenMP pays would
+/// need only this number changed.
 pub const ROW_EXTRACT_CROSSOVER: u64 = u64::MAX;
 
-/// **T-027's measured threshold**: the frontier size below which a set expand reads the
-/// Rust-owned arrays directly instead of building a `GrB_Vector` and calling `vxm`.
+/// **T-027's measured threshold**: the frontier size at or above which a set expand builds a
+/// `GrB_Vector` and calls `vxm` instead of reading the Rust-owned arrays directly.
 ///
-/// Set from the sweep in `docs/V0-SCAFFOLD-STATUS.md` §37.
+/// `u64::MAX` means **read the arrays always**, and that is a measured result, not a default.
+/// The sweep found *no stable* crossover: at 10⁵ edges / 10⁴ vertices the `vxm` arm does
+/// overtake, from `|I| ≈ 1 536` (99 µs vs 135 µs) — 15 % of the vertex space — but at 10⁶
+/// edges / 10⁵ vertices it never overtakes at all, losing at `|I| = 65 536` (65 % of the
+/// vertex space) by 4.73 ms to 2.40 ms. A threshold that reverses direction between two
+/// scales of the same graph family is not a threshold; taking it would make the larger,
+/// more important case slower. See `docs/V0-SCAFFOLD-STATUS.md` §37.
 pub const VXM_FRONTIER_THRESHOLD: u64 = u64::MAX;
 
 /// `(row, nbr)` pairs for `rows`, choosing the arm by `|rows|` against
@@ -117,6 +131,11 @@ fn extract_rows_raw(
     rows: &[u64],
     ncols: u64,
 ) -> Result<()> {
+    // SAFETY: see this function's doc comment — `a` is an input-only operand (the same role
+    // `mxv_published`/`vxm_published` pass a published matrix in, and the role T-015-P's TSan
+    // harness exercised); `c` is a private, exclusively-owned output matrix; `rows` outlives
+    // the call; `GrB_ALL` is the library's own read-only static; no container
+    // publish/unpublish/dup lifecycle call is made, so the T-034 guard hazard does not apply.
     let info = unsafe {
         graphblas_sys::GrB_Matrix_extract(
             c.as_raw(),
