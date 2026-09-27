@@ -5565,6 +5565,217 @@ Environment: rustc 1.98.1 (Homebrew), Python 3.12.14 in a worktree-local `.venv`
   untested.
 - Wheel: Linux, OpenMP runtime, second-machine import, CI wiring (T-017).
 - `cargo about` NOTICE combining the vendored C sources is still not done (§2).
+## 32. Guard-removal gates, sanitizers, CI, and two core fixes — `graphblas-sys`, `ci/`, `nodus-core`, `nodus-algo`
+
+Worktree lane on a detached checkout of `v0-engine` (`18dfe8d`). **Headline: §29.5's gate (a)
+fails.** TSan, with the vendored C itself instrumented, reports a **reader-vs-reader data race
+on a shared published matrix** on the `GRAPHBLAS_OPENMP=off` build — and it reports it *with
+the T-034 database-wide guard held*, because both racing threads are readers under `read()`.
+So the guard was **not** removed. It was also never a defence against this; the remedy is
+elsewhere (§32.4). ASan is clean on both builds, TSan is clean on the OpenMP-ON build, and
+gate (b) (the process-per-test CI job) is built and passes locally.
+
+### 32.1 What was built for gate (a)
+
+- **`GRAPHBLAS_SANITIZE=thread|address`** (`crates/graphblas-sys/build.rs`): passes
+  `-fsanitize=<san> -fno-omit-frame-pointer -g` to the vendored GraphBLAS CMake build through
+  the existing `cmake::Config`, so a sanitizer run instruments GraphBLAS's own code instead of
+  treating `libgraphblas.dylib` as an opaque blob. Unset (or `off`/`none`) leaves the build
+  byte-identical to before. Cargo cannot tell the C build changed shape, so each setting needs
+  its own `CARGO_TARGET_DIR`.
+- **`ci/sanitizers.sh <thread|address> <on|off>`**: the runner, one test per process, over the
+  four `openmp_hazard` probes and the two `nodus-core` concurrency tests, at
+  `HAZARD_NNZ=200 HAZARD_ROUNDS=5000`. It classifies each report by whether any frame names
+  one of our source files. (The first version of that classifier matched `crates/…` paths,
+  which sanitizer frames never print — it reported "none" for a report whose stack was half
+  our own frames. Recorded because it would have turned a failing gate into a passing one.)
+- Three platform obstacles had to be solved before any run produced a datum; all three are in
+  the committed scripts, and each one silently produced a *misleading* result first:
+  1. `GRAPHBLAS_OPENMP=on` sets `SUITESPARSE_USE_STRICT=ON`, which makes **every**
+     `SUITESPARSE_USE_*` a hard requirement — configure failed with "CUDA required for
+     SuiteSparse but not found". Fixed by also passing `SUITESPARSE_USE_CUDA=OFF` (and, under
+     a sanitizer, `SUITESPARSE_USE_FORTRAN=OFF`: CMake's Fortran compiler test inherits the
+     linker flags and gfortran rejects `-fno-sanitize-link-runtime`). **`GRAPHBLAS_OPENMP=on`
+     did not work on this machine before this lane**; §29's runs used `auto`.
+  2. Two sanitizer runtimes in one process. The instrumented dylib links Apple clang's
+     runtime; the Rust test binary links rustc's. TSan aborts with "Interceptors are not
+     working … loaded too late". For **TSan** the fix is `-fno-sanitize-link-runtime` +
+     `-Wl,-undefined,dynamic_lookup` on the C, so the dylib's 39 undefined `__tsan_*` symbols
+     bind to the executable's runtime (`nm -u` confirms). For **ASan** that does not work: the
+     instrumented dylib's module initialiser calls `__asan_init` during dyld load, before any
+     executable-supplied runtime exists, and the process dies at `pc 0x0` in
+     `findAndRunAllInitializers`. So the ASan configuration is **C-instrumented, Rust
+     uninstrumented**, with Apple's `libclang_rt.asan_osx_dynamic.dylib` preloaded.
+  3. Nightly refuses to link `-Zsanitizer` crates against a prebuilt std ("mixing
+     `-Zsanitizer` will cause an ABI mismatch"), so the TSan runs use `-Zbuild-std`.
+
+### 32.2 Gate (a) results
+
+`nightly-aarch64-apple-darwin` installed alongside the machine's `stable`. Reports are TSan
+`WARNING:` / ASan `ERROR:` blocks; `rc` is `cargo test`'s exit code.
+
+| run | probes (4) | `nodus-core` concurrency tests (2) | verdict |
+|---|---|---|---|
+| **TSan, OpenMP ON** | 0 reports, rc=0 each | 0 reports, rc=0 each | clean |
+| **TSan, OpenMP OFF** | counter 0; unrelated-readers 0; **superseded-generation *unguarded*: 5 reports, rc=101**; **superseded-generation *guarded*: 2 reports, rc=101** | 0 reports, rc=0 each | **FAIL** |
+| **ASan, OpenMP ON** | 0 reports, rc=0 each | 0 reports, rc=0 each | clean (C only) |
+| **ASan, OpenMP OFF** | 0 reports, rc=0 each | 0 reports, rc=0 each | clean (C only) |
+
+**The report, verbatim** (`target-san-out/thread-off/probe-lifecycle_vs_readers_of_superseded_
+generation_guarded.log`, i.e. the run **with** the guard; frames abridged only where marked):
+
+```
+WARNING: ThreadSanitizer: data race (pid=64827)
+  Read of size 8 at 0x00010f003208 by thread T5:
+    #0 GB_nvec_nonempty_update GB_hyper.h:54      (libgraphblas.10.5.1.dylib)
+    #1 GB_AxB_dot2_control GB_AxB_dot2_control.c:44
+    #2 GB_AxB_meta_adotb_control GB_AxB_meta_adotb_control.c:83
+    #3 GB_AxB_meta GB_AxB_meta.c:389
+    #4 GB_mxm GB_mxm.c:147
+    #5 GrB_mxv GrB_mxv.c:58
+    #7 openmp_hazard::reader_step            openmp_hazard.rs:120
+    #8 openmp_hazard::superseded_generation  openmp_hazard.rs:272     [reader closure]
+  Previous write of size 8 at 0x00010f003208 by thread T6:
+    #0 GB_nvec_nonempty_set GB_hyper.h:41         (libgraphblas.10.5.1.dylib)
+    #1 GB_nvec_nonempty_update GB_hyper.h:59
+    #2 GB_AxB_dot2_control GB_AxB_dot2_control.c:44
+    ...                                       [the same stack, the other reader thread]
+SUMMARY: ThreadSanitizer: data race GB_hyper.h:54 in GB_nvec_nonempty_update
+```
+
+The *unguarded* run adds the same race reached from the writer's
+`GrB_Matrix_dup → GB_dup GB_dup.c:57 → GB_dup_worker GB_dup_worker.c:84 →
+GB_nvec_nonempty_update` (`openmp_hazard.rs:287`) against a reader's `GrB_mxv`.
+
+### 32.3 What that race is, and why it is not "GraphBLAS's OpenMP runtime being noisy"
+
+`GrB_Matrix` caches `A->nvec_nonempty` lazily: a *read* operation that needs it
+(`GB_AxB_dot2_control` on the `mxv`/`mxm` path, `GB_dup_worker` on `dup`) computes it and
+writes it back into the **matrix header** (`Source/hyper/GB_hyper.h`, `GB_nvec_nonempty_get` /
+`_set` / `_update`). Those accesses are wrapped in `GB_ATOMIC_READ`/`GB_ATOMIC_WRITE`, which
+expand to `#pragma omp atomic read`/`write` — **and to nothing at all when GraphBLAS is built
+without OpenMP.** That is the entire ON/OFF asymmetry: on the ON build the accesses are atomic
+and TSan says nothing; on the OFF build they are plain 8-byte loads/stores on an object two
+threads share, and TSan is right.
+
+Consequences, stated plainly:
+
+1. It is a **same-object** hazard — the exact residual risk §29.5 item 5 named — on an object
+   that is shared by construction: one `Arc<Level>`/`PublishedMatrix` read by every reader of
+   a snapshot. It is not inside libomp and not an artefact of an uninstrumented runtime: the
+   racing code is instrumented C in `libgraphblas`, and the ON build corroborates the reading
+   by being the configuration that synchronises exactly these two accesses.
+2. **The database-wide guard does not prevent it.** Both racing threads are readers holding
+   `guard.read()`; an `RwLock` lets them run together, which is the point of it. The guarded
+   probe reports the race twice. So "keep the guard" is the status quo, not a mitigation.
+3. Product read paths that reach it on an OpenMP-OFF build: `level::levels_col_mxv`
+   (`mxv_published` on a shared level — the column-read fallback when the D-08 transpose cache
+   is disabled) and `PublishedHyperRelation::role_matrix_owned` (`GrB_Matrix_dup` of a shared
+   level, used by `nodus-algo`'s matrix-form co-membership). `has_edge`/`extract_element` and
+   the D-08 transpose path (a pure-Rust row merge) did not trip it — consistent with the two
+   `nodus-core` concurrency tests coming back clean on every run.
+4. §29.5 item 1 cited "GraphBLAS's own contract (concurrent *reads* of one object are fine
+   once it has no pending work)" in support of removal. On the OpenMP-OFF build that does not
+   hold for `mxv`/`dup`, because those "reads" write a cache field. That sentence is corrected
+   by this section.
+
+### 32.4 Decision, and the options actually on the table
+
+**The guard stays.** §29.5 gated removal on (a) and (b) both passing; (a) did not. The
+guard-removal patch was written and does compile (the whole workspace builds with the
+`Arc<RwLock<()>>` removed from `Snapshot`/`WorkingSnapshot`/the four published and working
+relation types, `Snapshot::guard()` and `LiveView::with_guard` gone, and `CommitStats`'s
+`guarded`/`unguarded` renamed to `container_load`/`rust_build`) — but it is **not applied and
+not committed**. It was reverted the moment the TSan-OFF result came in.
+
+What would actually close this, for whoever picks it up — none of these was built here:
+
+- **Build with OpenMP ON.** GraphBLAS makes the access atomic there. This turns D-03/D-04's
+  OpenMP default into a *correctness* argument, not only a performance one, which is new.
+- **Materialise `nvec_nonempty` at publication.** `container::publish` / `Level::from_arenas`
+  could force the field to be computed once, single-threaded, before the object is shared, so
+  the lazy update never fires on a shared matrix. Cheapest real fix; needs whatever triggers
+  or sets it added to the `graphblas-sys` allow-list.
+- **An exclusive per-relation mutex** — D-17's recorded fallback, but *exclusive*, not the
+  "reader mutex" phrasing: a shared reader lock does not help against reader-vs-reader.
+- Upstream: `GB_ATOMIC_*` compiling to nothing in a serial build is arguably a SuiteSparse bug
+  for multi-threaded users of a serial-built library. Not reported upstream from this lane.
+
+### 32.5 Gate (b) — the CI job
+
+`.github/workflows/concurrency.yml` (jobs on `macos-14` and `ubuntu-24.04`) is a thin wrapper
+around two shell scripts, which are the tested artefacts:
+
+- `ci/hazard-probes.sh` — for each of `GRAPHBLAS_OPENMP=on` and `off` (own target dir per
+  setting): build the workspace, then run every `openmp_hazard` probe **one process per test**
+  (`cargo test -p graphblas --test openmp_hazard -- --ignored --exact <name>`) 5× each, the
+  two `nodus-core` concurrency tests 5× each the same way, then the workspace suite serial and
+  parallel. Any exit code ≥ 128, or a `signal:` line from cargo, is counted as a signal death
+  and fails the run; the summary prints `failures=` and `signal-deaths=`.
+- `ci/sanitizers.sh` — §32.1, as a sanitizer × OpenMP × OS matrix job.
+
+**The YAML itself has never been executed** — no GitHub Actions runner was available on this
+machine. What was executed is the scripts, locally, which is why every command lives in them
+and the YAML only calls them. The **Linux leg is likewise unexercised**: the CUDA/Fortran CMake
+knobs and the `DYLD_INSERT_LIBRARIES` handling were only run on macOS arm64 (the script guards
+the Darwin-specific part with `uname -s`, and Linux would need `LD_PRELOAD` instead if the
+same two-runtime problem appears there).
+
+### 32.6 Two core bugs
+
+**(1) `nodus-algo::comembership::comembership_matrix_set` ran unguarded** (§22). Since the
+guard was kept, this was made consistent rather than resolving itself: the `transpose` + `mxm`
+now run inside one `guard.read()` stretch and each frontier vertex's `vxm` inside its own, so
+the lock is released between vertices (the bounded-stretch discipline `LiveView::with_guard`
+uses). This does **not** protect against §32.2's race, which is reader-vs-reader; it removes an
+inconsistency, nothing more.
+
+**(2) `SlotAllocator::resolve` accepted ids minted by an aborted transaction** (§31). Fixed in
+`nodus-core/src/id.rs` with D-05's own machinery: the generation is now bumped **twice per
+free/reuse cycle** — once by `free` (live `g` → free `g+1`) and once by `allocate` when it pops
+that slot off the free list (free `g+1` → live `g+2`). So **every id ever minted carries an
+even generation, and an odd generation means "free or retired"**; `resolve` checks the parity
+as well as the match. A transaction that reuses a slot the committed snapshot had freed, mints
+an id and then aborts leaves the committed allocator at `g+1` while the orphan id carries
+`g+2` — stale, rejected, with no free-list scan anywhere. It costs half the generation space
+per slot (2²³ free/reuse cycles instead of 2²⁴); since `MAX_GEN` is odd, `free` now retires a
+slot when its bump lands exactly on `MAX_GEN` (no room for `allocate`'s second bump) — the case
+that used to be "reusable once more". New public `SlotAllocator::is_live_slot(idx)` reads that
+parity in O(1).
+
+Tests added: `id::tests::a_freed_slot_resolves_for_nobody`,
+`…::an_id_minted_by_an_aborted_reuse_does_not_resolve_against_the_pre_abort_allocator`,
+`…::the_same_holds_for_edge_ids`, `…::generation_one_below_max_is_retired_on_free_not_reused`
+(replacing `generation_one_below_max_can_still_be_reused_once`, whose assertion *was* the old
+policy); `snapshot::tests::a_vertex_id_minted_by_an_aborted_transaction_that_reused_a_freed_slot_is_stale`,
+its `an_edge_id…` twin, and `…::a_committed_reuse_of_a_freed_slot_yields_a_live_id` (the fix
+must not reject legitimate reuse). `nodus-core` lib tests: 109 → 115.
+
+The facade workaround is now dead and was removed: `nodus::snapshot::is_live` is gone,
+`Snapshot::contains_vertex` and `WriteTxn::contains_vertex` are plain `resolve(..).is_ok()`,
+and `Snapshot::vertices`/`vertex_at_slot` use `is_live_slot` instead of an O(free-list) scan.
+
+### 32.7 Verification
+
+```
+$ git checkout --detach v0-engine && git rev-parse --short HEAD   # 18dfe8d
+$ git submodule update --init --depth 1 vendor/GraphBLAS
+
+$ cargo test --workspace -- --test-threads=1
+$ ci/hazard-probes.sh          # gate (b): both OpenMP settings, 5 iterations, process-per-test
+$ ci/sanitizers.sh thread on   # clean
+$ ci/sanitizers.sh thread off  # 5 + 2 reports, GB_nvec_nonempty_update  -> gate (a) FAILS
+$ ci/sanitizers.sh address on  # clean (C instrumented, Rust not)
+$ ci/sanitizers.sh address off # clean (C instrumented, Rust not)
+$ cargo clippy --workspace --all-targets
+$ cargo deny check
+```
+
+Guardrail grep over this lane's added `nodus-core` lines
+(`eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|\.clear\(`, comments excluded): no matches. The only
+`nodus-core` changes are `id.rs`'s integer generation arithmetic and new tests in `id.rs` /
+`snapshot.rs`.
+
 ## 33. Packaging (T-017), fork/multiprocessing (S-01), JIT-off audit (T-018) — `graphblas-sys`, `nodus-py`, `scripts/`
 
 Worktree lane on a detached checkout of `v0-engine` (`18dfe8d`). Commits, in order:
@@ -6340,213 +6551,3 @@ profile in which its numbers mean anything (the binary says so on stderr in a de
   most of it, but the remainder was not decomposed.
 - Memory constants were measured on Erdős–Rényi only; `--family pa|grid` and
   `--hyper-sizes zipf:…` are implemented and tested but not swept.
-## 32. Guard-removal gates, sanitizers, CI, and two core fixes — `graphblas-sys`, `ci/`, `nodus-core`, `nodus-algo`
-
-Worktree lane on a detached checkout of `v0-engine` (`18dfe8d`). **Headline: §29.5's gate (a)
-fails.** TSan, with the vendored C itself instrumented, reports a **reader-vs-reader data race
-on a shared published matrix** on the `GRAPHBLAS_OPENMP=off` build — and it reports it *with
-the T-034 database-wide guard held*, because both racing threads are readers under `read()`.
-So the guard was **not** removed. It was also never a defence against this; the remedy is
-elsewhere (§32.4). ASan is clean on both builds, TSan is clean on the OpenMP-ON build, and
-gate (b) (the process-per-test CI job) is built and passes locally.
-
-### 32.1 What was built for gate (a)
-
-- **`GRAPHBLAS_SANITIZE=thread|address`** (`crates/graphblas-sys/build.rs`): passes
-  `-fsanitize=<san> -fno-omit-frame-pointer -g` to the vendored GraphBLAS CMake build through
-  the existing `cmake::Config`, so a sanitizer run instruments GraphBLAS's own code instead of
-  treating `libgraphblas.dylib` as an opaque blob. Unset (or `off`/`none`) leaves the build
-  byte-identical to before. Cargo cannot tell the C build changed shape, so each setting needs
-  its own `CARGO_TARGET_DIR`.
-- **`ci/sanitizers.sh <thread|address> <on|off>`**: the runner, one test per process, over the
-  four `openmp_hazard` probes and the two `nodus-core` concurrency tests, at
-  `HAZARD_NNZ=200 HAZARD_ROUNDS=5000`. It classifies each report by whether any frame names
-  one of our source files. (The first version of that classifier matched `crates/…` paths,
-  which sanitizer frames never print — it reported "none" for a report whose stack was half
-  our own frames. Recorded because it would have turned a failing gate into a passing one.)
-- Three platform obstacles had to be solved before any run produced a datum; all three are in
-  the committed scripts, and each one silently produced a *misleading* result first:
-  1. `GRAPHBLAS_OPENMP=on` sets `SUITESPARSE_USE_STRICT=ON`, which makes **every**
-     `SUITESPARSE_USE_*` a hard requirement — configure failed with "CUDA required for
-     SuiteSparse but not found". Fixed by also passing `SUITESPARSE_USE_CUDA=OFF` (and, under
-     a sanitizer, `SUITESPARSE_USE_FORTRAN=OFF`: CMake's Fortran compiler test inherits the
-     linker flags and gfortran rejects `-fno-sanitize-link-runtime`). **`GRAPHBLAS_OPENMP=on`
-     did not work on this machine before this lane**; §29's runs used `auto`.
-  2. Two sanitizer runtimes in one process. The instrumented dylib links Apple clang's
-     runtime; the Rust test binary links rustc's. TSan aborts with "Interceptors are not
-     working … loaded too late". For **TSan** the fix is `-fno-sanitize-link-runtime` +
-     `-Wl,-undefined,dynamic_lookup` on the C, so the dylib's 39 undefined `__tsan_*` symbols
-     bind to the executable's runtime (`nm -u` confirms). For **ASan** that does not work: the
-     instrumented dylib's module initialiser calls `__asan_init` during dyld load, before any
-     executable-supplied runtime exists, and the process dies at `pc 0x0` in
-     `findAndRunAllInitializers`. So the ASan configuration is **C-instrumented, Rust
-     uninstrumented**, with Apple's `libclang_rt.asan_osx_dynamic.dylib` preloaded.
-  3. Nightly refuses to link `-Zsanitizer` crates against a prebuilt std ("mixing
-     `-Zsanitizer` will cause an ABI mismatch"), so the TSan runs use `-Zbuild-std`.
-
-### 32.2 Gate (a) results
-
-`nightly-aarch64-apple-darwin` installed alongside the machine's `stable`. Reports are TSan
-`WARNING:` / ASan `ERROR:` blocks; `rc` is `cargo test`'s exit code.
-
-| run | probes (4) | `nodus-core` concurrency tests (2) | verdict |
-|---|---|---|---|
-| **TSan, OpenMP ON** | 0 reports, rc=0 each | 0 reports, rc=0 each | clean |
-| **TSan, OpenMP OFF** | counter 0; unrelated-readers 0; **superseded-generation *unguarded*: 5 reports, rc=101**; **superseded-generation *guarded*: 2 reports, rc=101** | 0 reports, rc=0 each | **FAIL** |
-| **ASan, OpenMP ON** | 0 reports, rc=0 each | 0 reports, rc=0 each | clean (C only) |
-| **ASan, OpenMP OFF** | 0 reports, rc=0 each | 0 reports, rc=0 each | clean (C only) |
-
-**The report, verbatim** (`target-san-out/thread-off/probe-lifecycle_vs_readers_of_superseded_
-generation_guarded.log`, i.e. the run **with** the guard; frames abridged only where marked):
-
-```
-WARNING: ThreadSanitizer: data race (pid=64827)
-  Read of size 8 at 0x00010f003208 by thread T5:
-    #0 GB_nvec_nonempty_update GB_hyper.h:54      (libgraphblas.10.5.1.dylib)
-    #1 GB_AxB_dot2_control GB_AxB_dot2_control.c:44
-    #2 GB_AxB_meta_adotb_control GB_AxB_meta_adotb_control.c:83
-    #3 GB_AxB_meta GB_AxB_meta.c:389
-    #4 GB_mxm GB_mxm.c:147
-    #5 GrB_mxv GrB_mxv.c:58
-    #7 openmp_hazard::reader_step            openmp_hazard.rs:120
-    #8 openmp_hazard::superseded_generation  openmp_hazard.rs:272     [reader closure]
-  Previous write of size 8 at 0x00010f003208 by thread T6:
-    #0 GB_nvec_nonempty_set GB_hyper.h:41         (libgraphblas.10.5.1.dylib)
-    #1 GB_nvec_nonempty_update GB_hyper.h:59
-    #2 GB_AxB_dot2_control GB_AxB_dot2_control.c:44
-    ...                                       [the same stack, the other reader thread]
-SUMMARY: ThreadSanitizer: data race GB_hyper.h:54 in GB_nvec_nonempty_update
-```
-
-The *unguarded* run adds the same race reached from the writer's
-`GrB_Matrix_dup → GB_dup GB_dup.c:57 → GB_dup_worker GB_dup_worker.c:84 →
-GB_nvec_nonempty_update` (`openmp_hazard.rs:287`) against a reader's `GrB_mxv`.
-
-### 32.3 What that race is, and why it is not "GraphBLAS's OpenMP runtime being noisy"
-
-`GrB_Matrix` caches `A->nvec_nonempty` lazily: a *read* operation that needs it
-(`GB_AxB_dot2_control` on the `mxv`/`mxm` path, `GB_dup_worker` on `dup`) computes it and
-writes it back into the **matrix header** (`Source/hyper/GB_hyper.h`, `GB_nvec_nonempty_get` /
-`_set` / `_update`). Those accesses are wrapped in `GB_ATOMIC_READ`/`GB_ATOMIC_WRITE`, which
-expand to `#pragma omp atomic read`/`write` — **and to nothing at all when GraphBLAS is built
-without OpenMP.** That is the entire ON/OFF asymmetry: on the ON build the accesses are atomic
-and TSan says nothing; on the OFF build they are plain 8-byte loads/stores on an object two
-threads share, and TSan is right.
-
-Consequences, stated plainly:
-
-1. It is a **same-object** hazard — the exact residual risk §29.5 item 5 named — on an object
-   that is shared by construction: one `Arc<Level>`/`PublishedMatrix` read by every reader of
-   a snapshot. It is not inside libomp and not an artefact of an uninstrumented runtime: the
-   racing code is instrumented C in `libgraphblas`, and the ON build corroborates the reading
-   by being the configuration that synchronises exactly these two accesses.
-2. **The database-wide guard does not prevent it.** Both racing threads are readers holding
-   `guard.read()`; an `RwLock` lets them run together, which is the point of it. The guarded
-   probe reports the race twice. So "keep the guard" is the status quo, not a mitigation.
-3. Product read paths that reach it on an OpenMP-OFF build: `level::levels_col_mxv`
-   (`mxv_published` on a shared level — the column-read fallback when the D-08 transpose cache
-   is disabled) and `PublishedHyperRelation::role_matrix_owned` (`GrB_Matrix_dup` of a shared
-   level, used by `nodus-algo`'s matrix-form co-membership). `has_edge`/`extract_element` and
-   the D-08 transpose path (a pure-Rust row merge) did not trip it — consistent with the two
-   `nodus-core` concurrency tests coming back clean on every run.
-4. §29.5 item 1 cited "GraphBLAS's own contract (concurrent *reads* of one object are fine
-   once it has no pending work)" in support of removal. On the OpenMP-OFF build that does not
-   hold for `mxv`/`dup`, because those "reads" write a cache field. That sentence is corrected
-   by this section.
-
-### 32.4 Decision, and the options actually on the table
-
-**The guard stays.** §29.5 gated removal on (a) and (b) both passing; (a) did not. The
-guard-removal patch was written and does compile (the whole workspace builds with the
-`Arc<RwLock<()>>` removed from `Snapshot`/`WorkingSnapshot`/the four published and working
-relation types, `Snapshot::guard()` and `LiveView::with_guard` gone, and `CommitStats`'s
-`guarded`/`unguarded` renamed to `container_load`/`rust_build`) — but it is **not applied and
-not committed**. It was reverted the moment the TSan-OFF result came in.
-
-What would actually close this, for whoever picks it up — none of these was built here:
-
-- **Build with OpenMP ON.** GraphBLAS makes the access atomic there. This turns D-03/D-04's
-  OpenMP default into a *correctness* argument, not only a performance one, which is new.
-- **Materialise `nvec_nonempty` at publication.** `container::publish` / `Level::from_arenas`
-  could force the field to be computed once, single-threaded, before the object is shared, so
-  the lazy update never fires on a shared matrix. Cheapest real fix; needs whatever triggers
-  or sets it added to the `graphblas-sys` allow-list.
-- **An exclusive per-relation mutex** — D-17's recorded fallback, but *exclusive*, not the
-  "reader mutex" phrasing: a shared reader lock does not help against reader-vs-reader.
-- Upstream: `GB_ATOMIC_*` compiling to nothing in a serial build is arguably a SuiteSparse bug
-  for multi-threaded users of a serial-built library. Not reported upstream from this lane.
-
-### 32.5 Gate (b) — the CI job
-
-`.github/workflows/concurrency.yml` (jobs on `macos-14` and `ubuntu-24.04`) is a thin wrapper
-around two shell scripts, which are the tested artefacts:
-
-- `ci/hazard-probes.sh` — for each of `GRAPHBLAS_OPENMP=on` and `off` (own target dir per
-  setting): build the workspace, then run every `openmp_hazard` probe **one process per test**
-  (`cargo test -p graphblas --test openmp_hazard -- --ignored --exact <name>`) 5× each, the
-  two `nodus-core` concurrency tests 5× each the same way, then the workspace suite serial and
-  parallel. Any exit code ≥ 128, or a `signal:` line from cargo, is counted as a signal death
-  and fails the run; the summary prints `failures=` and `signal-deaths=`.
-- `ci/sanitizers.sh` — §32.1, as a sanitizer × OpenMP × OS matrix job.
-
-**The YAML itself has never been executed** — no GitHub Actions runner was available on this
-machine. What was executed is the scripts, locally, which is why every command lives in them
-and the YAML only calls them. The **Linux leg is likewise unexercised**: the CUDA/Fortran CMake
-knobs and the `DYLD_INSERT_LIBRARIES` handling were only run on macOS arm64 (the script guards
-the Darwin-specific part with `uname -s`, and Linux would need `LD_PRELOAD` instead if the
-same two-runtime problem appears there).
-
-### 32.6 Two core bugs
-
-**(1) `nodus-algo::comembership::comembership_matrix_set` ran unguarded** (§22). Since the
-guard was kept, this was made consistent rather than resolving itself: the `transpose` + `mxm`
-now run inside one `guard.read()` stretch and each frontier vertex's `vxm` inside its own, so
-the lock is released between vertices (the bounded-stretch discipline `LiveView::with_guard`
-uses). This does **not** protect against §32.2's race, which is reader-vs-reader; it removes an
-inconsistency, nothing more.
-
-**(2) `SlotAllocator::resolve` accepted ids minted by an aborted transaction** (§31). Fixed in
-`nodus-core/src/id.rs` with D-05's own machinery: the generation is now bumped **twice per
-free/reuse cycle** — once by `free` (live `g` → free `g+1`) and once by `allocate` when it pops
-that slot off the free list (free `g+1` → live `g+2`). So **every id ever minted carries an
-even generation, and an odd generation means "free or retired"**; `resolve` checks the parity
-as well as the match. A transaction that reuses a slot the committed snapshot had freed, mints
-an id and then aborts leaves the committed allocator at `g+1` while the orphan id carries
-`g+2` — stale, rejected, with no free-list scan anywhere. It costs half the generation space
-per slot (2²³ free/reuse cycles instead of 2²⁴); since `MAX_GEN` is odd, `free` now retires a
-slot when its bump lands exactly on `MAX_GEN` (no room for `allocate`'s second bump) — the case
-that used to be "reusable once more". New public `SlotAllocator::is_live_slot(idx)` reads that
-parity in O(1).
-
-Tests added: `id::tests::a_freed_slot_resolves_for_nobody`,
-`…::an_id_minted_by_an_aborted_reuse_does_not_resolve_against_the_pre_abort_allocator`,
-`…::the_same_holds_for_edge_ids`, `…::generation_one_below_max_is_retired_on_free_not_reused`
-(replacing `generation_one_below_max_can_still_be_reused_once`, whose assertion *was* the old
-policy); `snapshot::tests::a_vertex_id_minted_by_an_aborted_transaction_that_reused_a_freed_slot_is_stale`,
-its `an_edge_id…` twin, and `…::a_committed_reuse_of_a_freed_slot_yields_a_live_id` (the fix
-must not reject legitimate reuse). `nodus-core` lib tests: 109 → 115.
-
-The facade workaround is now dead and was removed: `nodus::snapshot::is_live` is gone,
-`Snapshot::contains_vertex` and `WriteTxn::contains_vertex` are plain `resolve(..).is_ok()`,
-and `Snapshot::vertices`/`vertex_at_slot` use `is_live_slot` instead of an O(free-list) scan.
-
-### 32.7 Verification
-
-```
-$ git checkout --detach v0-engine && git rev-parse --short HEAD   # 18dfe8d
-$ git submodule update --init --depth 1 vendor/GraphBLAS
-
-$ cargo test --workspace -- --test-threads=1
-$ ci/hazard-probes.sh          # gate (b): both OpenMP settings, 5 iterations, process-per-test
-$ ci/sanitizers.sh thread on   # clean
-$ ci/sanitizers.sh thread off  # 5 + 2 reports, GB_nvec_nonempty_update  -> gate (a) FAILS
-$ ci/sanitizers.sh address on  # clean (C instrumented, Rust not)
-$ ci/sanitizers.sh address off # clean (C instrumented, Rust not)
-$ cargo clippy --workspace --all-targets
-$ cargo deny check
-```
-
-Guardrail grep over this lane's added `nodus-core` lines
-(`eWiseAdd|eWiseMult|mxm|threshold|delta|Δ|\.clear\(`, comments excluded): no matches. The only
-`nodus-core` changes are `id.rs`'s integer generation arithmetic and new tests in `id.rs` /
-`snapshot.rs`.
