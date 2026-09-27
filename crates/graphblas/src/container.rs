@@ -668,6 +668,26 @@ impl<T: GraphBlasType> Drop for CsrArena<T> {
     }
 }
 
+/// Count the non-empty vectors of a row-major CSR arena: `#{ k in 0..nvec :
+/// Ap[k] < Ap[k+1] }`, which is exactly what `GB_nvec_nonempty`
+/// (`vendor/GraphBLAS/Source/hyper/GB_nvec_nonempty.c`) computes for a sparse or
+/// hypersparse matrix. `nvec` is `Ap.len() - 1` in both formats (for hypersparse the
+/// vectors are the ones listed in `Ah`). An empty arena counts 0.
+///
+/// §36: this is what lets publication hand GraphBLAS a materialised
+/// `A->nvec_nonempty` instead of leaving it `-1` for a *reader* to compute and write
+/// back on a shared object. See [`PublishedMatrix::nvec_nonempty`].
+fn count_nonempty_vectors(ap: &IndexArray) -> i64 {
+    let nvec = ap.len().saturating_sub(1);
+    let mut n: i64 = 0;
+    for k in 0..nvec {
+        if ap.get_u64(k) < ap.get_u64(k + 1) {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// A published, **read-only** GraphBLAS matrix (D-33''/T-019''): backed by
 /// a Rust-owned [`CsrArena`], with the read-only guarantee enforced by the
 /// library itself (`GxB_IS_READONLY`) and asserted at publication time
@@ -678,6 +698,12 @@ pub struct PublishedMatrix<T: GraphBlasType> {
     /// -- see `CsrArena::drop`'s comment.
     matrix: ffi::GrB_Matrix,
     arena: CsrArena<T>,
+    /// The `A->nvec_nonempty` value handed to `GxB_load_Matrix_from_Container`
+    /// at publication (§36). Always `>= 0`: publishing **materialises** that
+    /// field so GraphBLAS's lazy `GB_nvec_nonempty_update` can never fire --
+    /// and therefore never *write* -- on a matrix that is already shared.
+    /// See [`count_nonempty_vectors`] and [`Self::nvec_nonempty`].
+    nvec_nonempty: i64,
 }
 
 // SAFETY: an opaque, read-only, uniquely-owned handle plus arrays this
@@ -802,6 +828,23 @@ impl<T: GraphBlasType> PublishedMatrix<T> {
         self.matrix
     }
 
+    /// The number of non-empty vectors (rows, for this row-major arena) that was
+    /// **materialised into `A->nvec_nonempty` at publication** (§36). Never negative.
+    ///
+    /// GraphBLAS caches this field lazily *during reads*: `GB_AxB_dot2_control`
+    /// (`mxm`/`mxv`) and `GB_dup_worker` (`GrB_Matrix_dup`) call
+    /// `GB_nvec_nonempty_update`, which computes the value and writes it back into the
+    /// matrix header when it reads as `-1`. Those accesses are wrapped in
+    /// `GB_ATOMIC_READ`/`GB_ATOMIC_WRITE`, which expand to `#pragma omp atomic` -- and to
+    /// **nothing at all** when GraphBLAS is built without OpenMP. On a serial build, two
+    /// reader threads sharing one published matrix therefore raced on a plain 8-byte
+    /// store (`docs/V0-SCAFFOLD-STATUS.md` §32.2). Supplying the value through the
+    /// container at load time removes the write entirely: `GB_nvec_nonempty_update` finds
+    /// a non-negative value and returns without storing.
+    pub fn nvec_nonempty(&self) -> i64 {
+        self.nvec_nonempty
+    }
+
     /// Assert the read-only/no-pending-work/pinned-sparsity guarantees
     /// `docs/design/03-topology-storage.md` §8 requires at publication.
     /// [`publish`] already calls this before returning; exposed separately
@@ -845,6 +888,24 @@ impl<T: GraphBlasType> PublishedMatrix<T> {
         assert!(
             status == ffi::GxB_HYPERSPARSE as i32 || status == ffi::GxB_SPARSE as i32,
             "published matrix must be HYPERSPARSE or SPARSE, got status={status}"
+        );
+
+        // §36: `A->nvec_nonempty` must have been materialised *at publication*, before
+        // this object could be shared -- otherwise the first concurrent `mxv`/`mxm`/`dup`
+        // reader computes it and writes it back into the shared matrix header, and on an
+        // OpenMP-less build that write is not atomic (§32.2's TSan report). GraphBLAS
+        // exposes no getter for the field, so what is asserted here is the value
+        // publication supplied through the container, re-derived from the arena: if a
+        // future edit drops the `nrows_nonempty` assignment in `from_arena`, this fires.
+        let recount = count_nonempty_vectors(&self.arena.ap);
+        assert!(
+            self.nvec_nonempty >= 0,
+            "published matrix must carry a materialised nvec_nonempty, got {}",
+            self.nvec_nonempty
+        );
+        assert_eq!(
+            self.nvec_nonempty, recount,
+            "published matrix's materialised nvec_nonempty disagrees with its own Ap"
         );
         Ok(())
     }
@@ -928,6 +989,11 @@ impl<T: GraphBlasType> PublishedMatrix<T> {
     /// *contents*, so its cost does not depend on `nnz`. No arithmetic, no copy, no resize.
     pub fn from_arena(arena: CsrArena<T>) -> Result<Self> {
         disable_hyper_hash_globally()?;
+        // §36: materialise `nvec_nonempty` here, single-threaded, *before* the matrix can
+        // be shared -- see `Self::nvec_nonempty`. This is a plain Rust pass over `Ap`
+        // (O(nvec), no FFI), handed to the load through the container's public
+        // `nrows_nonempty` field.
+        let nvec_nonempty = count_nonempty_vectors(&arena.ap);
         // Rebuild a fresh read-only matrix from the arena, exactly as `docs/
         // design/03-topology-storage.md` §1 step 1-2 describes.
         // SAFETY: `arena`'s arrays are valid for their declared lengths and
@@ -966,6 +1032,14 @@ impl<T: GraphBlasType> PublishedMatrix<T> {
             (*container).x = vx;
             (*container).iso = arena.iso;
             (*container).jumbled = arena.jumbled;
+            // §36. `GxB_Container_new_arena` defaults `orientation` to `GrB_ROWMAJOR`
+            // and both `*_nonempty` fields to `-1` ("not computed"); this arena is
+            // row-major, so `GB_load_from_container` takes `nrows_nonempty` as
+            // `A->nvec_nonempty`. Set the orientation explicitly too, so the pairing of
+            // the two fields cannot silently invert if the default ever changes.
+            (*container).orientation = ffi::GrB_Orientation::GrB_ROWMAJOR as i32;
+            (*container).nrows_nonempty = nvec_nonempty;
+            (*container).ncols_nonempty = -1;
         }
 
         let mut matrix: ffi::GrB_Matrix = std::ptr::null_mut();
@@ -994,7 +1068,11 @@ impl<T: GraphBlasType> PublishedMatrix<T> {
             unsafe { ffi::GrB_Matrix_wait(matrix, ffi::GrB_WaitMode::GrB_MATERIALIZE as i32) };
         check(info)?;
 
-        let published = PublishedMatrix { matrix, arena };
+        let published = PublishedMatrix {
+            matrix,
+            arena,
+            nvec_nonempty,
+        };
         published.assert_invariants()?;
         Ok(published)
     }
@@ -1302,6 +1380,41 @@ mod tests {
         // this module's width-detection path picks that up correctly
         // rather than assuming 64-bit.
         assert!(published.arena().ai().as_u32_slice().is_some());
+    }
+
+    #[test]
+    fn publication_materialises_nvec_nonempty() {
+        // §36. `small_bool_matrix` fills rows 0, 2 and 4 of a 5x5 matrix and leaves
+        // rows 1 and 3 empty, so the row-major arena has exactly 3 non-empty vectors.
+        // Publishing must hand that number to `GxB_load_Matrix_from_Container` (via the
+        // container's `nrows_nonempty`), so no reader ever has to compute and write it
+        // back into a shared matrix header -- §32.2's race.
+        let ctx = Context::new();
+        let published = publish(&ctx, small_bool_matrix(&ctx)).unwrap();
+        assert_eq!(published.nvec_nonempty(), 3);
+        published.assert_invariants().unwrap();
+
+        // Round-tripping through `unpublish` + `publish` must keep it materialised.
+        let again = publish(&ctx, published.unpublish().unwrap()).unwrap();
+        assert_eq!(again.nvec_nonempty(), 3);
+        again.assert_invariants().unwrap();
+    }
+
+    #[test]
+    fn nvec_nonempty_counts_arena_rows_directly_from_csr() {
+        let ctx = Context::new();
+        // Rows 0 and 2 non-empty, rows 1 and 3 empty.
+        let arena = CsrArena::<bool>::from_csr(4, 4, &[0, 2, 2, 3, 3], &[0, 3, 1], &[true], true)
+            .unwrap();
+        let published = PublishedMatrix::from_arena(arena).unwrap();
+        assert_eq!(published.nvec_nonempty(), 2);
+
+        // An entirely empty arena materialises to 0, not -1.
+        let empty = CsrArena::<bool>::from_csr(3, 3, &[0, 0, 0, 0], &[], &[true], true).unwrap();
+        let published = PublishedMatrix::from_arena(empty).unwrap();
+        assert_eq!(published.nvec_nonempty(), 0);
+        published.assert_invariants().unwrap();
+        drop(ctx);
     }
 
     #[test]

@@ -388,6 +388,10 @@ fn generate_bindings(header_dir: &PathBuf, manifest_dir: &PathBuf, out_dir: &Pat
         .allowlist_type("GrB_Info")
         .allowlist_type("GrB_Mode")
         .allowlist_type("GrB_WaitMode")
+        // §36: `GxB_Container::orientation`, set explicitly at publication so the
+        // materialised `nvec_nonempty` goes into the field the load actually reads
+        // (`nrows_nonempty` for row-major).
+        .allowlist_type("GrB_Orientation")
         .allowlist_type("GrB_Type")
         .allowlist_type("GrB_Matrix")
         .allowlist_type("GrB_Vector")

@@ -410,6 +410,14 @@ unsafe extern "C" {
 }
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub enum GrB_Orientation {
+    GrB_ROWMAJOR = 0,
+    GrB_COLMAJOR = 1,
+    GrB_BOTH = 2,
+    GrB_UNKNOWN = 3,
+}
+#[repr(u32)]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum GrB_WaitMode {
     GrB_COMPLETE = 0,
     GrB_MATERIALIZE = 1,
