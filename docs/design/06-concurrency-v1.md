@@ -16,18 +16,21 @@ before v0 ships and Phase P's workload answer (Q-02) is known.
   disable knobs do not close it): a **per-relation mutex** — operations on one
   relation serialised, per relation, not per database. Long analytics are unaffected
   because they run on a live-induced copy and release the snapshot after the extract.
-  It must be **exclusive**, not a reader mutex: `V0-SCAFFOLD-STATUS.md` §32 found the one
-  demonstrated same-object hazard to be *reader against reader*
-  (`GB_nvec_nonempty_update` writing a lazily-cached field into a shared `GrB_Matrix`
-  header on an OpenMP-**off** build, where GraphBLAS's `GB_ATOMIC_READ/WRITE` compile to
-  nothing), which a shared read lock does not exclude at all.
-- **The database-wide guard T-034 added is still in place.** §29 withdrew its original
-  justification (the crash was a double free in `container::publish`, since fixed) and
-  §29.5 planned removal behind two gates; §32 ran them and gate (a) failed on the TSan
-  OpenMP-off run above, so the guard was kept as-is. Note the guard does not address that
-  failure either — the plan is *not* "keep the guard because it protects us". The real
-  candidates are: build with OpenMP on (where the access is atomic), materialise
-  `nvec_nonempty` before a matrix is shared, or the exclusive per-relation mutex above.
+  **No longer motivated (2026-09-27, §36).** The one demonstrated same-object hazard was
+  *reader against reader* — `GB_nvec_nonempty_update` writing a lazily-cached field into a
+  shared `GrB_Matrix` header on an OpenMP-**off** build, where GraphBLAS's
+  `GB_ATOMIC_READ/WRITE` compile to nothing (`V0-SCAFFOLD-STATUS.md` §32) — which is why this
+  row was re-worded to *exclusive*: a shared read lock does not exclude it. That hazard is now
+  removed at its source (§5 below), so the row reverts to a dormant fallback.
+- **The database-wide guard T-034 added is still in place, and now for no engine reason.**
+  §29 withdrew its original justification (the crash was a double free in
+  `container::publish`, since fixed); §29.5 planned removal behind two gates; §32 ran them
+  and gate (a) failed on the reader-vs-reader race above, so the guard was kept — while
+  never addressing that failure, since both racing threads were readers holding `read()`.
+  §36 (2026-09-27) closed the race at its source and **gate (a) now passes on the exact
+  command that failed**, verified against a control run of the pre-fix code. Removal is
+  blocked only on gate (b), which is currently red for an unrelated reason in
+  `nodus-bench`'s allocator-metering tests (§36.5).
 
 ## 2. Immutable levels per relation (D-15', D-16') — v1 design, ****
 
@@ -78,8 +81,9 @@ applied to a privileged base, because there is no privileged base: levels are pe
    in Rust from the batch (O(changes)), loaded read-only via the container path (O(1),
    under the T-034 database-wide guard). That guard's original justification was withdrawn
    in §29 (the crash was a double free in `publish`, since fixed) and §29.5 planned its
-   removal behind two gates; §32 ran them, **gate (a) failed**, and the guard was kept —
-   see §1 above for what the failure actually was and why the guard is not the answer to it.
+   removal behind two gates; §32 ran them and gate (a) failed on a reader-vs-reader race the
+   guard never addressed. §36 removed that race at its source and gate (a) now passes, so the
+   guard survives on gate (b) alone — see §1 and §5.
 3. Publish a new `Snapshot` whose level list is `[new] ++ old` — old levels are `Arc`-shared,
    so this is O(#levels) pointer copies, never O(state).
 4. Pointer swap. Readers holding the previous `Arc<Snapshot>` keep exactly their levels.
@@ -206,10 +210,43 @@ Global analytics: open snapshot → `GrB_extract` live view → **drop the snaps
 LAGraph on the private copy → remap results. This is what makes epoch retirement safe
 against long-running readers.
 
+### The `nvec_nonempty` hazard, and how "many readers" became true again (2026-09-27, §36)
+
+§32 (2026-09-23) found the one thing that made concurrent reads of a shared published matrix
+unsafe on a serial-built GraphBLAS, and it was not the publish lifecycle: `GrB_Matrix` caches
+`A->nvec_nonempty` **lazily, on the read path** (`GB_AxB_dot2_control` for `mxv`/`mxm`,
+`GB_dup_worker` for `GrB_Matrix_dup`), guarding the access with `GB_ATOMIC_READ`/`_WRITE` —
+which expand to nothing when the library is built without OpenMP. Two *reader* threads sharing
+one matrix therefore raced on a plain 8-byte store, with or without the T-034 guard held (an
+`RwLock` admits readers together; that is its purpose).
+
+**Closed at the source, 2026-09-27 (§36.1).** Publication now computes that field itself and
+hands it to `GxB_load_Matrix_from_Container` through the container's public
+`nrows_nonempty` — one Rust pass over `Ap`, single-threaded, before the object can be shared.
+`GB_nvec_nonempty_update` then finds a non-negative value and returns **without storing**, so
+there is no write left to race with. `GrB_Matrix_wait(MATERIALIZE)` does *not* achieve this
+(`GB_will_wait` does not count an uncomputed `nvec_nonempty` as pending work), which is why
+`publish`'s existing `wait` never helped. TSan on the OpenMP-**off** build is now clean on the
+exact command that reported the race, verified against a same-target-dir control run of the
+pre-fix code that still reports it.
+
+Consequences for this document:
+
+- "Single writer, **many readers**" holds on both OpenMP settings again, not only on `on`. §32's
+  correction to that sentence is itself superseded.
+- The D-08 per-level cached transpose (§2, `docs/V0-SCAFFOLD-STATUS.md` §28) is covered by the
+  same change without a second mechanism: it is a `Level` published through the same
+  `PublishedMatrix::from_arena` chokepoint.
+- **The T-034 database-wide guard is now retained for no engine reason at all.** It is not a
+  GraphBLAS necessity and never was (§29 found the original evidence was a double free in
+  `container::publish`); the one genuine hazard that outlived that finding is gone. Removal is
+  blocked only on gate (b) going green again — which it currently does not, for a reason in
+  `nodus-bench`'s allocator-metering tests and nothing to do with concurrency (§36.5).
+
 ## 6. Recorded options
 
 | Option | Adopt only if |
 |---|---|
 | Hot row-interleaved store (2–4 hottest properties per label) | T-026/T-085 show gather-bound workloads matter to real users. **T-085 (2026-09-23) does not support this row as written** (`docs/memory-model.md` §7): at 10⁶ edges the classes that are gather-bound are BFS-style traversal (90 % of its time at one level, 74 % at five) and, only while the relation is compacted to one level, property gather (61 %). 1-hop, reverse-neighbour and co-membership reads are topology-bound at every level count measured. And the dominant gather cost is **not** property access: it is `traversal::k_hop`'s `HashSet<VertexId>` frontier and visited-set bookkeeping, ~10× the cost of the same expansion over raw slots with a `Vec<bool>` mask. Adopt a slot-indexed frontier before a row-interleaved store. |
 | mmap/arena-backed matrices | someone is willing to own every GraphBLAS allocation via 10.4 arenas |
-| Per-relation **exclusive** mutex | **Promoted from fallback to a live candidate (2026-09-23).** History: T-034 (2026-09-20) replaced it with a database-wide guard on the claim that the container lifecycle races *any* concurrent GraphBLAS work; §29 (2026-09-22) found that claim's evidence was a double free in `container::publish`, now fixed, and planned removal behind two gates. §32 (2026-09-23) ran them: gate (b) (process-per-test CI) passes, ASan is clean on both builds, TSan is clean on OpenMP-**on**, and TSan on OpenMP-**off** reports a genuine same-object race — two *reader* threads racing on `A->nvec_nonempty`, a field GraphBLAS lazily caches inside the matrix header from `mxv`/`dup` and only makes atomic when built with OpenMP. So the guard was not removed, and the option is no longer a *reader* mutex: a shared read lock does not exclude reader-vs-reader. Cheaper alternatives first: build with OpenMP on, or materialise `nvec_nonempty` before publication (`docs/V0-SCAFFOLD-STATUS.md` §20, §29, §32) |
+| Per-relation **exclusive** mutex | **Promoted from fallback to a live candidate (2026-09-23).** History: T-034 (2026-09-20) replaced it with a database-wide guard on the claim that the container lifecycle races *any* concurrent GraphBLAS work; §29 (2026-09-22) found that claim's evidence was a double free in `container::publish`, now fixed, and planned removal behind two gates. §32 (2026-09-23) ran them: gate (b) (process-per-test CI) passes, ASan is clean on both builds, TSan is clean on OpenMP-**on**, and TSan on OpenMP-**off** reports a genuine same-object race — two *reader* threads racing on `A->nvec_nonempty`, a field GraphBLAS lazily caches inside the matrix header from `mxv`/`dup` and only makes atomic when built with OpenMP. So the guard was not removed, and the option is no longer a *reader* mutex: a shared read lock does not exclude reader-vs-reader. **Superseded 2026-09-27 (§36): do not adopt.** The cheapest alternative was built -- publication now materialises `nvec_nonempty` through the container, the race is gone, and TSan on the OpenMP-off build is clean on the command that reported it. There is no longer a reader-vs-reader hazard for a per-relation mutex to exclude, so this row goes back to being a fallback with no live motivation (`docs/V0-SCAFFOLD-STATUS.md` §20, §29, §32, §36) |

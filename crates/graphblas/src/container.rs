@@ -1402,7 +1402,9 @@ mod tests {
 
     #[test]
     fn nvec_nonempty_counts_arena_rows_directly_from_csr() {
-        let ctx = Context::new();
+        // `from_arena` needs `GrB_init` to have run; `Context::new` is the token that
+        // guarantees it (it carries no state, so it is only held, never used).
+        let _ctx = Context::new();
         // Rows 0 and 2 non-empty, rows 1 and 3 empty.
         let arena = CsrArena::<bool>::from_csr(4, 4, &[0, 2, 2, 3, 3], &[0, 3, 1], &[true], true)
             .unwrap();
@@ -1414,7 +1416,7 @@ mod tests {
         let published = PublishedMatrix::from_arena(empty).unwrap();
         assert_eq!(published.nvec_nonempty(), 0);
         published.assert_invariants().unwrap();
-        drop(ctx);
+
     }
 
     #[test]

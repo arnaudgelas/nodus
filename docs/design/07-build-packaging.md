@@ -222,7 +222,12 @@ available on the machine it was written on):
 - `ci/hazard-probes.sh` runs the `crates/graphblas/tests/openmp_hazard.rs` probes
   **one process per test**, 5 iterations each, for `GRAPHBLAS_OPENMP=on` and `off`, plus
   the workspace suite serial and parallel; any signal death fails the job. This is
-  §29.5's gate (b).
+  §29.5's gate (b). **Red at `2499ffe` (2026-09-27, `V0-SCAFFOLD-STATUS.md` §36.5):** the
+  `on` leg's 30 process-per-test runs and its serial suite all pass with zero signal deaths,
+  but the **parallel** workspace suite fails in four `nodus-bench` tests that measure
+  process-wide allocator deltas (one reports a *negative* heap total) — they cannot be correct
+  under `cargo test --workspace` and are unrelated to concurrency, the guard, or GraphBLAS.
+  Fix them, or mark them serial-only, before reading this job's result as a concurrency signal.
 - `ci/sanitizers.sh <thread|address> <on|off>` runs TSan and ASan over the same probes and
   the two `nodus-core` concurrency tests. The **vendored C is instrumented too**, via
   `GRAPHBLAS_SANITIZE=thread|address`, which `crates/graphblas-sys/build.rs` turns into
@@ -235,6 +240,15 @@ available on the machine it was written on):
   with the Rust side plain and Apple's ASan runtime preloaded — it therefore covers
   GraphBLAS's allocations and accesses (where §29's double free lived) and not pure-Rust
   memory errors. Only macOS arm64 has actually been exercised.
+
+  **Two bugs in this script were fixed 2026-09-27 (`V0-SCAFFOLD-STATUS.md` §36.2), and both
+  made it report PASS while running nothing:** `run()` ended on a `tee`, so its exit status was
+  always 0 and the `|| exit 1` after the build could never fire; and the TSan leg needs nightly
+  while the script invoked a bare `cargo`, which on a machine whose default channel is `stable`
+  failed at every step. The rc is now propagated, a non-zero test run fails the gate on its own,
+  and the toolchain is resolved explicitly (`rustup which`, not `cargo +nightly` — the `cargo`
+  on PATH may be Homebrew's, which rejects `+toolchain`; nightly `cargo` also needs `RUSTC` and
+  PATH pointed at the same toolchain). Overridable with `CARGO`/`RUSTC`.
 
 ## 5. Public API hygiene (T-090) and Python packaging (T-094) — built
 
