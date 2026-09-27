@@ -27,8 +27,9 @@ before v0 ships and Phase P's workload answer (Q-02) is known.
   `container::publish`, since fixed); §29.5 planned removal behind two gates; §32 ran them
   and gate (a) failed on the reader-vs-reader race above, so the guard was kept — while
   never addressing that failure, since both racing threads were readers holding `read()`.
-  §36 (2026-09-27) closed the race at its source and **gate (a) now passes on the exact
-  command that failed**, verified against a control run of the pre-fix code. Removal is
+  §36 (2026-09-27) closed the race at its source and **gate (a) now passes in all four
+  configurations, including the exact command that failed**, verified against a control run of
+  the pre-fix code that still reports it. Removal is
   blocked only on gate (b), which is currently red for an unrelated reason in
   `nodus-bench`'s allocator-metering tests (§36.5).
 

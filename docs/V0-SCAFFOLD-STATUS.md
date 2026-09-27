@@ -6911,7 +6911,9 @@ gate **report PASS while executing nothing**. Neither changes which tests the ga
 | **TSan, OpenMP OFF** | 0 reports, rc=0 each | 0 reports, rc=0 each | **PASS** (was 5 + 2) |
 | **TSan, OpenMP ON** | 0 reports, rc=0 each | 0 reports, rc=0 each | PASS |
 | **ASan, OpenMP OFF** | 0 reports, rc=0 each | 0 reports, rc=0 each | PASS (C instrumented, Rust not) |
-| **ASan, OpenMP ON** | — | — | **not completed** (see below) |
+| **ASan, OpenMP ON** | 0 reports, rc=0 each | 0 reports, rc=0 each | PASS (C instrumented, Rust not) |
+
+**All four configurations pass.** §29.5's gate (a) is closed.
 
 **The control, because "it passes now" is worth nothing without it.** With `container.rs`
 reverted to its pre-fix state (`git checkout 2499ffe -- crates/graphblas/src/container.rs`) and
@@ -6931,11 +6933,12 @@ and with the fix in place the identical command reports `rc=0 reports=0` on all 
 **No other race surfaced** in any completed configuration — no report at all, ours or
 GraphBLAS-internal.
 
-**ASan / OpenMP ON is the one configuration not completed.** It was started, built ~2000 of
-~7000 objects, and was killed to free CPU for gate (b); this machine is shared and ran at load
-30–66 throughout from processes outside this lane, and a sanitizer-instrumented `-O3` build of
-the vendored C was taking hours. Its artefacts are in `target-san-address-on/` and the run
-resumes from there. It is recorded as **not run**, not as passing.
+Cost note, since it shapes what CI can be asked to do: each configuration needs its own
+sanitizer-instrumented build of the vendored C (~7 600 objects at `-O3`), and on this machine —
+shared, at load 30–66 throughout from processes outside this lane — a single configuration took
+between forty minutes and three hours. ASan/OpenMP-ON was started, killed once to free CPU for
+gate (b), and finished afterwards from its cached objects in `target-san-address-on/`; it is
+reported above only because it actually completed.
 
 ### 36.4 §34.1's `GxB_JIT_ERROR`, diagnosed and fixed
 
@@ -7055,7 +7058,7 @@ $ git submodule update --init --depth 1 vendor/GraphBLAS
 $ ci/sanitizers.sh thread off    # PASS, 0 reports   (pre-fix control: 5 + 2, rc=101)
 $ ci/sanitizers.sh thread on     # PASS, 0 reports
 $ ci/sanitizers.sh address off   # PASS, 0 reports
-$ ci/sanitizers.sh address on    # NOT COMPLETED -- machine saturated, see §36.3
+$ ci/sanitizers.sh address on    # PASS, 0 reports
 $ ci/hazard-probes.sh            # failures=2 signal-deaths=0: 60/60 process-per-test runs ok
                                  # on both OpenMP settings, both serial suites ok; the two
                                  # PARALLEL suites fail in nodus-bench (§36.5)
