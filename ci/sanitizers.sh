@@ -53,12 +53,24 @@ else
   export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0 abort_on_error=0}"
 fi
 
+# §36: the TSan leg needs nightly (`-Zsanitizer`, `-Zbuild-std`). The script used to
+# call a bare `cargo`, which works only if nightly happens to be the active toolchain;
+# on a fresh checkout with `stable` as the default every run died with "the `-Z` flag is
+# only accepted on the nightly channel" -- and, because of the `run` bug fixed above,
+# still printed PASS. Select the channel explicitly instead of depending on the ambient
+# default. Override with `CARGO_TOOLCHAIN=` (empty) to use whatever is active.
+if [ "$SAN" = thread ]; then
+  CARGO_TOOLCHAIN="${CARGO_TOOLCHAIN-+nightly}"
+else
+  CARGO_TOOLCHAIN="${CARGO_TOOLCHAIN-}"
+fi
+
 # macOS: the vendored dylib is itself sanitizer-instrumented, so it pulls in Apple
 # clang's own runtime at load time and the Rust runtime then reports "Interceptors are
 # not working ... loaded too late (e.g. via dlopen)". Forcing the Rust runtime in first
 # via DYLD_INSERT_LIBRARIES is the documented remedy (the abort message itself says so).
 if [ "$(uname -s)" = Darwin ]; then
-  RT_DIR="$(rustc --print sysroot)/lib/rustlib/$HOST_TARGET/lib"
+  RT_DIR="$(rustc ${CARGO_TOOLCHAIN:-} --print sysroot)/lib/rustlib/$HOST_TARGET/lib"
   case "$SAN" in
     thread)  RT="$(echo "$RT_DIR"/librustc-*_rt.tsan.dylib)" ;;
     address) RT="$(echo "$(dirname "$(xcrun --find clang)")"/../lib/clang/*/lib/darwin/libclang_rt.asan_osx_dynamic.dylib)" ;;
@@ -85,24 +97,34 @@ CORE_TESTS=(
   snapshot::tests::concurrent_first_column_reads_build_each_transpose_once_with_correct_results
 )
 
+RUN_RC=0
 run() { # run <label> <cargo test args...>
   local label="$1"; shift
   # -Zbuild-std (TSan only): nightly refuses to link sanitizer-instrumented crates
   # against an uninstrumented prebuilt std ("mixing -Zsanitizer will cause an ABI
   # mismatch"), and an instrumented std is what we want anyway.
-  cargo test $BUILD_STD --target "$HOST_TARGET" "$@" > "$OUT/$label.log" 2>&1
+  cargo $CARGO_TOOLCHAIN test $BUILD_STD --target "$HOST_TARGET" "$@" > "$OUT/$label.log" 2>&1
   local rc=$?
   local reports
   reports=$(grep -c 'WARNING: ThreadSanitizer\|ERROR: AddressSanitizer' "$OUT/$label.log")
   printf 'rc=%-4s reports=%-3s %s\n' "$rc" "$reports" "$label" | tee -a "$OUT/summary.txt"
+  # §36: `run` used to end on the `tee`, so its own exit status was always 0 and
+  # `run build-only ... || exit 1` below could never fire. A `cargo test` that failed
+  # to even *build* (on this machine: `cargo -Zbuild-std` under the default `stable`
+  # toolchain -- "the `-Z` flag is only accepted on the nightly channel") then printed
+  # `rc=101 reports=0` for every line and the script ended with "PASS". A gate that
+  # passes when nothing ran is worse than no gate, so the rc is now propagated.
+  RUN_RC=$rc
+  return $rc
 }
 
 run build-only -p graphblas -p nodus-core --no-run || { cat "$OUT/build-only.log"; exit 1; }
+FAILED=0
 for t in "${PROBES[@]}"; do
-  run "probe-$t" -p graphblas --test openmp_hazard -- --ignored --exact "$t" --nocapture
+  run "probe-$t" -p graphblas --test openmp_hazard -- --ignored --exact "$t" --nocapture || FAILED=$((FAILED+1))
 done
 for t in "${CORE_TESTS[@]}"; do
-  run "core-${t##*::}" -p nodus-core --lib -- --exact "$t" --nocapture
+  run "core-${t##*::}" -p nodus-core --lib -- --exact "$t" --nocapture || FAILED=$((FAILED+1))
 done
 
 # --- classification -------------------------------------------------------
@@ -125,5 +147,9 @@ done
 
 echo "--- $SAN / OpenMP=$OMP: reports whose stacks name our code: $([ $OURS -eq 1 ] && echo YES || echo none)" \
   | tee -a "$OUT/summary.txt"
+echo "--- $SAN / OpenMP=$OMP: test runs with a non-zero exit code: $FAILED" | tee -a "$OUT/summary.txt"
 [ "$OURS" -eq 0 ] || exit 1
+# §36: a sanitizer abort (or a plain test failure) is a gate failure even when the
+# classifier finds no frame of ours -- see the `run` comment above.
+[ "$FAILED" -eq 0 ] || exit 1
 echo "sanitizer gate ($SAN, OpenMP=$OMP): PASS"
