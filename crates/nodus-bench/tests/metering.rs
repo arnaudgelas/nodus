@@ -71,7 +71,10 @@ fn the_metering_record_is_coherent_for_every_kind() {
         s.rust_heap_bytes
     );
 
-    // (3) the harness's own input list is excluded from the engine figures
+    // (3) the allocator itself tracks a known allocation and its free
+    the_allocator_tracks_a_known_allocation_and_its_free();
+
+    // (4) the harness's own input list is excluded from the engine figures
     let r = run(small(Kind::Structural, false));
     // The generator's own Vec<(u64,u64)> is ~16 B/edge plus the rejection HashSet.
     assert_eq!(r.input_bytes, 8_000 * 16, "the input is the edge Vec exactly: 16 B per edge");
@@ -83,9 +86,10 @@ fn the_metering_record_is_coherent_for_every_kind() {
     );
 }
 
-#[test]
+/// Called from the single `#[test]` in this file rather than being one itself: two tests in this binary
+/// still run on two threads, and this one asserts that a *global* counter returns to within
+/// 4 KiB of where it started, which the sibling's database teardown can break.
 fn the_allocator_tracks_a_known_allocation_and_its_free() {
-    let _g = nodus_bench::meter::meter_guard();
     let before = nodus_bench::meter::live_bytes();
     let v: Vec<u64> = Vec::with_capacity(1 << 16);
     let during = nodus_bench::meter::live_bytes();

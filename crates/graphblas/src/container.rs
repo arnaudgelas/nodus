@@ -1198,7 +1198,7 @@ impl<T: GraphBlasType> Drop for PublishedMatrix<T> {
 /// T015P-REPORT.md, the real mechanism is `GrB_Global_set_Scalar` with an
 /// `INT64` scalar (the plain `GrB_get`/`GrB_set` macros have no direct
 /// `int64` case for this global option).
-fn disable_hyper_hash_globally() -> Result<()> {
+pub(crate) fn disable_hyper_hash_globally() -> Result<()> {
     static ONCE: std::sync::Once = std::sync::Once::new();
     static RESULT: std::sync::atomic::AtomicI32 =
         std::sync::atomic::AtomicI32::new(ffi::GrB_Info::GrB_SUCCESS as i32);

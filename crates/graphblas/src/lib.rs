@@ -91,6 +91,25 @@ pub(crate) fn ensure_init() {
                 ffi::GxB_Option_Field::GxB_JIT_C_CONTROL as std::os::raw::c_int,
             )
         };
+
+        // D-32'': disable the global hyper-hash here, at init, rather than only on the first
+        // publication.
+        //
+        // `container::publish`/`from_arena` already call this before publishing anything, so
+        // no *published* object could ever trigger a lazy hash rebuild. But that left the
+        // global at GraphBLAS's default (`1024`) in a process that had initialised the engine
+        // and not yet published: T-082's `Database::check()` reads the global and reported
+        // `HyperHashPolicy` on `Database::new().check()`, deterministically, while the same
+        // rule passed in a full serial test run because some earlier test had already
+        // published. The rule is right and the invariant was order-dependent, so the
+        // invariant moved here: after this line, `GxB_HYPER_HASH == 0` for the life of the
+        // process, from the first GraphBLAS call onwards. The publication-path calls stay
+        // (they are `Once`-guarded and idempotent) so publication keeps asserting its own
+        // precondition rather than trusting this one.
+        //
+        // A failure is not fatal for the same reason the JIT set above is not: it means the
+        // library does not know the option.
+        let _ = container::disable_hyper_hash_globally();
     });
 }
 
