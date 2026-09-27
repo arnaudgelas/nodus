@@ -178,24 +178,10 @@ pub fn meter_guard() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_allocator_tracks_a_known_allocation_and_its_free() {
-        let _g = meter_guard();
-        let before = live_bytes();
-        let v: Vec<u64> = Vec::with_capacity(1 << 16);
-        let during = live_bytes();
-        assert!(
-            during - before >= (1 << 16) * 8,
-            "a 512 KiB Vec should have moved the counter by at least its size ({} -> {during})",
-            before
-        );
-        drop(v);
-        let after = live_bytes();
-        assert!(
-            (after - before).abs() < 4096,
-            "dropping the Vec should return the counter to ~its start ({before} -> {after})"
-        );
-    }
+    // `the_allocator_tracks_a_known_allocation_and_its_free` lives in
+    // `tests/metering.rs`, not here: it asserts on the process-global counters, and the 38
+    // other tests in this binary allocate concurrently with it (it failed roughly one run in
+    // three under a parallel `cargo test`). See that file's header.
 
     #[test]
     fn alloc_count_and_peak_are_monotone() {

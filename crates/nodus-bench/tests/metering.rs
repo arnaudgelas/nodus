@@ -82,3 +82,21 @@ fn the_metering_record_is_coherent_for_every_kind() {
         r.input_bytes
     );
 }
+
+#[test]
+fn the_allocator_tracks_a_known_allocation_and_its_free() {
+    let _g = nodus_bench::meter::meter_guard();
+    let before = nodus_bench::meter::live_bytes();
+    let v: Vec<u64> = Vec::with_capacity(1 << 16);
+    let during = nodus_bench::meter::live_bytes();
+    assert!(
+        during - before >= (1 << 16) * 8,
+        "a 512 KiB Vec should have moved the counter by at least its size ({before} -> {during})"
+    );
+    drop(v);
+    let after = nodus_bench::meter::live_bytes();
+    assert!(
+        (after - before).abs() < 4096,
+        "dropping the Vec should return the counter to ~its start ({before} -> {after})"
+    );
+}
