@@ -4,8 +4,9 @@
 //! Python-facing conventions:
 //! - Vertex and edge ids are Python `int`s (the packed `gen << 40 | slot` raw id).
 //! - Property values map `None`/`bool`/`int`/`float`/`str`/`bytes` to the engine's
-//!   `Null`/`Bool`/`I64`/`F64`/`String`/`Bytes`; an engine `Timestamp` reads back as `int`
-//!   (milliseconds since the Unix epoch) and cannot be written from Python in this pass.
+//!   `Null`/`Bool`/`I64`/`F64`/`String`/`Bytes`, plus [`Timestamp`] (milliseconds since the
+//!   Unix epoch), which both reads back and writes as a `nodus.Timestamp` -- `int` already
+//!   means `Value::I64`, so the instant type needs a wrapper to be expressible at all.
 //! - Directions are `"out"` (forward) / `"in"` (reverse); `max_hops=None` is unbounded.
 //! - `Database.write()` is a context manager: commit on normal exit, abort on exception.
 //! - The query builder ([`Query`]) is immutable: each method returns a new `Query` carrying an
@@ -185,6 +186,10 @@ fn value_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         Ok(Value::Null)
     } else if let Ok(b) = obj.cast::<pyo3::types::PyBool>() {
         Ok(Value::Bool(b.is_true()))
+    } else if let Ok(t) = obj.extract::<PyTimestamp>() {
+        // Before the `i64` branch: `Timestamp.__index__` would otherwise make `extract::<i64>`
+        // succeed and silently demote the instant to a plain integer.
+        Ok(Value::Timestamp(t.millis))
     } else if let Ok(i) = obj.extract::<i64>() {
         Ok(Value::I64(i))
     } else if let Ok(f) = obj.extract::<f64>() {
@@ -195,7 +200,7 @@ fn value_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         Ok(Value::Bytes(b.as_bytes().to_vec()))
     } else {
         Err(PyTypeError::new_err(format!(
-            "unsupported property value {}: expected None, bool, int, float, str or bytes",
+            "unsupported property value {}: expected None, bool, int, float, str, bytes or Timestamp",
             obj.get_type().name()?
         )))
     }
@@ -205,7 +210,8 @@ fn value_to_py<'py>(py: Python<'py>, v: Option<Value>) -> PyResult<Bound<'py, Py
     Ok(match v {
         None | Some(Value::Null) => py.None().into_bound(py),
         Some(Value::Bool(b)) => b.into_pyobject(py)?.to_owned().into_any(),
-        Some(Value::I64(i)) | Some(Value::Timestamp(i)) => i.into_pyobject(py)?.into_any(),
+        Some(Value::I64(i)) => i.into_pyobject(py)?.into_any(),
+        Some(Value::Timestamp(ms)) => PyTimestamp { millis: ms }.into_pyobject(py)?.into_any(),
         Some(Value::F64(f)) => f.into_pyobject(py)?.into_any(),
         Some(Value::String(s)) => s.into_pyobject(py)?.into_any(),
         Some(Value::Bytes(b)) => PyBytes::new(py, &b).into_any(),
@@ -233,6 +239,69 @@ fn kind_name(k: RelationKind) -> &'static str {
         RelationKind::Identified => "identified",
         RelationKind::Hyper => "hyper",
     }
+}
+
+/// An engine `Value::Timestamp`: milliseconds since the Unix epoch, distinguishable from a
+/// plain `int` so a property can be written back as the instant type it was read as.
+///
+/// Python has no builtin that maps onto the engine's `Timestamp` -- `int` already means
+/// `Value::I64` and `datetime` carries a timezone the engine does not store -- so this is a
+/// thin wrapper rather than a conversion. `Timestamp(ms)` or `nodus.timestamp(ms)` builds
+/// one; `set_property`, `eq` and `ne` accept it; `get_property` and `gather` return one for a
+/// `Value::Timestamp` column. `int(ts)` is the millisecond value.
+#[pyclass(name = "Timestamp", frozen, from_py_object)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PyTimestamp {
+    millis: i64,
+}
+
+#[pymethods]
+impl PyTimestamp {
+    #[new]
+    fn new(millis: i64) -> Self {
+        PyTimestamp { millis }
+    }
+
+    /// Milliseconds since the Unix epoch.
+    #[getter]
+    fn millis(&self) -> i64 {
+        self.millis
+    }
+
+    fn __int__(&self) -> i64 {
+        self.millis
+    }
+
+    fn __index__(&self) -> i64 {
+        self.millis
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        if let Ok(t) = other.extract::<PyTimestamp>() {
+            return t.millis == self.millis;
+        }
+        false
+    }
+
+    fn __hash__(&self) -> i64 {
+        self.millis
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Timestamp({})", self.millis)
+    }
+}
+
+/// `Timestamp(millis)`, as a free function for symmetry with `eq`/`ne`.
+#[pyfunction]
+fn timestamp(millis: i64) -> PyTimestamp {
+    PyTimestamp { millis }
+}
+
+/// The `Bool` column name the facade stores `label` in (`@label:<label>`).
+#[pyfunction]
+fn label_column(label: &str) -> String {
+    nodus::label_column(label)
 }
 
 /// A mask-filter / label-scan predicate. Build with `eq`, `ne`, `is_null`, `is_not_null`.
@@ -600,6 +669,12 @@ impl PySnapshot {
         self.inner.hyperedge_slot_of(eid(e)).py()
     }
 
+    /// The `EdgeId` at hyperedge slot `index`, or `None` if the slot is free. The inverse of
+    /// `hyperedge_slot_of`.
+    fn hyperedge_at_slot(&self, index: u64) -> Option<u64> {
+        self.inner.hyperedge_at_slot(index).map(|e| e.to_raw())
+    }
+
     fn has_label(&self, v: u64, label: &str) -> PyResult<bool> {
         self.inner.has_label(vid(v), label).py()
     }
@@ -750,6 +825,32 @@ impl PySnapshot {
     /// One-shot hyperdegree over `hyper`'s `roles`.
     fn hyperdegree<'py>(&self, py: Python<'py>, hyper: &str, roles: Vec<String>) -> PyResult<Bound<'py, PyDict>> {
         self.hyper_live_view(hyper, roles)?.hyperdegree(py)
+    }
+
+    /// One-shot s-components over `hyper`'s `roles`. See `LiveView.s_components`.
+    #[pyo3(signature = (hyper, roles, s=1, side="vertices", budget=None))]
+    fn s_components<'py>(
+        &self,
+        py: Python<'py>,
+        hyper: &str,
+        roles: Vec<String>,
+        s: u64,
+        side: &str,
+        budget: Option<u64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.hyper_live_view(hyper, roles)?.s_components(py, s, side, budget)
+    }
+
+    /// One-shot hypergraph clustering coefficients over `hyper`'s `roles`.
+    #[pyo3(signature = (hyper, roles, budget=None))]
+    fn hyper_clustering<'py>(
+        &self,
+        py: Python<'py>,
+        hyper: &str,
+        roles: Vec<String>,
+        budget: Option<u64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.hyper_live_view(hyper, roles)?.hyper_clustering(py, budget)
     }
 
     fn csr(&self, relation: &str) -> PyResult<PyCsrMatrix> {
@@ -1491,10 +1592,13 @@ fn nodus_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCsrMatrix>()?;
     m.add_class::<PyLiveView>()?;
     m.add_class::<PyPredicate>()?;
+    m.add_class::<PyTimestamp>()?;
     m.add_function(wrap_pyfunction!(eq, m)?)?;
     m.add_function(wrap_pyfunction!(ne, m)?)?;
     m.add_function(wrap_pyfunction!(is_null, m)?)?;
     m.add_function(wrap_pyfunction!(is_not_null, m)?)?;
+    m.add_function(wrap_pyfunction!(timestamp, m)?)?;
+    m.add_function(wrap_pyfunction!(label_column, m)?)?;
     m.add_function(wrap_pyfunction!(import_hif, m)?)?;
     m.add_function(wrap_pyfunction!(export_hif, m)?)?;
     m.add_function(wrap_pyfunction!(import_matrix_market, m)?)?;
