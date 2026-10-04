@@ -99,7 +99,9 @@
 //! ## Versioning
 //!
 //! Every file (including `MANIFEST`) starts with a 4-byte magic tag identifying the file
-//! kind and a `u32` format version. [`FORMAT_VERSION`] is the only version this module
+//! kind and a `u32` format version, and (version 2, D-24 gap (b)) ends with a 4-byte CRC32C
+//! of everything before it, verified in [`read_file_bounded`] before any field is parsed
+//! (mismatch is [`CheckpointError::ChecksumMismatch`]). [`FORMAT_VERSION`] is the only version this module
 //! knows how to read; an unrecognized magic or a version other than
 //! [`FORMAT_VERSION`] is a [`CheckpointError`] (`BadMagic`/`UnsupportedVersion`), never a
 //! guess -- see [`wire::read_header`] and its call sites.
