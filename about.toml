@@ -16,9 +16,12 @@ accepted = [
 ]
 
 # Vendored C sources (vendor/GraphBLAS submodule, Apache-2.0) are not a Cargo
-# dependency and so are not covered by `cargo about`'s crate-graph scan;
-# their notice is carried separately (see docs/V0-SCAFFOLD-STATUS.md and the
-# submodule's own LICENSE file) until T-0xx wires a combined NOTICE
-# generator.
+# dependency and so are not covered by `cargo about`'s crate-graph scan. This
+# file and about.hbs produce only the *Rust-crate* half of NOTICE;
+# `scripts/gen-notice.sh` assembles the combined NOTICE (vendored C licences
+# read from vendor/GraphBLAS + this output) and `ci/check-notice.sh` verifies it.
+#
+# The workspace's own crates are nodus itself, not third-party: leave them out.
+private = { ignore = true }
 ignore-build-dependencies = false
 ignore-dev-dependencies = true
