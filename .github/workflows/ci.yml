@@ -50,7 +50,7 @@ jobs:
       # vendored C build changed shape (build.rs doc).
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-ci
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: false
       - name: Check out the vendored GraphBLAS submodule
@@ -71,10 +71,11 @@ jobs:
           echo "CC=${{ matrix.cc }}" >> "$GITHUB_ENV"
           echo "CXX=${{ matrix.cc == 'clang' && 'clang++' || 'g++' }}" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           # The vendored C build lives under target/; key it on everything that changes it.
           key: ${{ matrix.name }}-omp-${{ matrix.omp }}-${{ matrix.cc }}
@@ -102,11 +103,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
         with:
           tool: cargo-deny
       # advisories, bans, licenses, sources -- the T-002 gate. Platform-independent
@@ -128,15 +131,17 @@ jobs:
     env:
       GRAPHBLAS_OPENMP: "off"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: false
       - run: git submodule update --init --depth 1 vendor/GraphBLAS
       - name: Install libclang (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: bindings-${{ matrix.os }}
       # T-011: regenerates in OUT_DIR and diffs against the committed snapshot.
@@ -148,15 +153,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: false
       - run: git submodule update --init --depth 1 vendor/GraphBLAS
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
         with:
+          toolchain: nightly
           components: miri, rust-src
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: miri
           workspaces: ". -> target-miri"
@@ -176,18 +182,19 @@ jobs:
         os: [ubuntu-24.04-arm]
         omp: ["on", "off"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: false
       - run: git submodule update --init --depth 1 vendor/GraphBLAS
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev libomp-dev
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
         with:
+          toolchain: nightly
           components: rust-src
       - run: ci/sanitizers.sh address "${{ matrix.omp }}"
       - name: Upload sanitizer logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: asan-${{ matrix.os }}-${{ matrix.omp }}
           path: target-san-out/
