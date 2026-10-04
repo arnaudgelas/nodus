@@ -339,6 +339,16 @@ Failure handling:
 - Crash injection at every `fsync` and rename, plus loader fuzzing, are the WS5
   verification items. **Loader fuzzing is done (§1c); checkpoint-save crash injection is done (format.md §12); log-side crash injection, crash-during-replay and log fuzzing are done (§3a).**
 
+### 4a. What the facade wiring does (built; see `docs/REPOSITORY-STATUS.md`)
+
+`nodus::Database::open` implements the §3-§4 lifecycle with these concrete choices: one
+`Data` record per committed transaction carrying facade-level ops (`crates/nodus/src/wal.rs`);
+append + flush before publish; one retry of the apply after current readers drain, then
+`NeedsReopen`; checkpoint watermark = last committed transaction ID; log bound enforced by a
+synchronous checkpoint on the writer slot followed by `Log::reset`. Deviations from §3: the
+checkpoint is **not** run on a background thread (the writer waits, readers do not), and there
+is no group commit on this path. Evidence is simulated crashes only.
+
 ## 5. Options recorded, not adopted
 
 - **mmap / arena-backed matrices.** Would require owning every GraphBLAS allocation via

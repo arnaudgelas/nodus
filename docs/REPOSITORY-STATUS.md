@@ -1,8 +1,9 @@
 # Repository status — 2026-10-04
 
 The swarm consolidated the documentation lineage and all engine/follow-up lanes into `main`.
-This is an embedded in-memory engine with checkpoint save/load. Its log/recovery primitives
-are not yet connected to the public facade's commit path; it is not a durable v1 database.
+This is an embedded engine with checkpoint save/load and, via `Database::open`, an opt-in
+write-ahead log wired into the facade's commit path (see "Durable facade" below for exactly
+what is and is not demonstrated). `Database::open_in_memory`/`load`/`save` are unchanged.
 The explicit owner override of the Phase P engineering gate remains in `V0-SCAFFOLD-STATUS.md` §0.
 
 ## Completed in this consolidation
@@ -53,7 +54,7 @@ The opt-out is tested in isolation; real-fork and acquired Snapshot behavior rem
 |---|---|---|
 | Release | Run Linux x86-64/aarch64 and macOS wheel workflows | No remote or runner is configured here. Static validation cannot establish successful builds, repaired wheels, artifact layouts, or runtime coexistence. |
 | Product | P-005 user validation and mutation interviews | At least 3 of 5 external users validating the role model and actual workload evidence. Engineering is already authorized by override; funding/product validation is still incomplete. |
-| v1 | Connect WAL/recovery to facade commits | Operation encoding/apply target, durable-before-publish lifecycle, real replay into loaded state, log/checkpoint watermark, bounded log/backpressure, snapshot-drain retry and failure state. Do not expose durability claims until these are implemented and crash-verified together. |
+| v1 | Durable facade: remaining gaps | Checkpoints run synchronously on the writer slot (writers block, readers do not); the design's background-thread checkpoint with a per-segment watermark is not built. Fsync is per commit (no group commit on the facade path). Crash evidence is simulated (log-step injection in `nodus-store`, torn-tail/bit-flip sweeps and publish failpoints in `nodus`), never a real `kill -9` or power cut. Replay publishes once per logged transaction (not batched) and does not preserve `Snapshot::epoch`. `RecoveryMode::ReadOnly` is not exposed on `Database::open`. Python bindings do not expose `open`/`checkpoint`. Not yet mutation/fork tested with an inherited durable handle. |
 | v1 | Epoch retirement and background compaction | Default EveryCommit policy remains deliberate until workload evidence justifies OLTP tiering. |
 | Persistence | Compression | Zstd framing, decoder limits, compatibility/versioning and measurements; no new dependency was introduced here. |
 | Persistence | End-to-end streaming load and bounded recovery memory | Direct CSR reconstruction reduces rebuilding, but per-file buffering, allocator/column validation, total budget accounting and identified side-table memory still need attention. |
@@ -64,6 +65,43 @@ The opt-out is tested in isolation; real-fork and acquired Snapshot behavior rem
 | API | Scoped planner/statistics and indexes | Filter-before-expand is not mechanically enforced. Indexes remain deliberately deferred unless users need them. |
 | Interchange | Parquet and richer edge-property interchange | The evaluated Arrow tree conflicts with the licence allowlist. Reevaluate dependencies or explicitly change policy; CSV/MatrixMarket remain structural and HIF skips edge attrs. |
 | Data | Dataset provenance | Some benchmark source terms/provenance are unverified; inputs are preserved locally, not redistributed. |
+
+## Durable facade (v1 WAL, this lane)
+
+`Database::open(path)` / `open_with(path, DurableOptions)` load the latest checkpoint, replay
+every committed log transaction above the checkpoint watermark into the loaded state, and
+install the log. Implemented and tested:
+
+- **Operation encoding / apply target** (`crates/nodus/src/wal.rs`): one `Data` record per
+  committed transaction holding the ordered facade mutations; replay re-executes them through
+  the ordinary `WriteTxn` methods. Id-minting ops carry the id they minted and replay fails
+  with `Error::Recovery` if it mints a different one. Decoding is bounds-checked (truncation
+  and bit-flip sweeps, no panics). A transaction in which an engine fault (`Error::Internal`)
+  hit a mutating call is refused on a durable database rather than logged inexactly.
+- **Durable-before-publish**: the record is appended and flushed before the new snapshot is
+  swapped in. A log append failure leaves the previous snapshot published and puts the
+  database in `NeedsReopen`.
+- **Snapshot-drain retry and failure state**: if building the snapshot fails after the commit
+  is durable, the apply is retried once from the base snapshot after waiting (bounded by
+  `DurableOptions::drain_wait`) for readers of the current snapshot; a second failure gives
+  `Error::NeedsReopen` (reads continue on the last snapshot, writes refused, reopen replays).
+- **Watermark**: checkpoints record the last committed transaction ID; replay skips IDs at or
+  below it. A crash between the checkpoint's `MANIFEST` publish and the log reset replays
+  nothing twice (test).
+- **Bounded log / backpressure**: a commit that would push the log past
+  `max(min_log_bound_bytes, log_bound_percent of the checkpoint size)` first checkpoints and
+  discards the log (`Log::reset`, segments removed newest-first with a directory fsync each,
+  crash-tested at every step); that writer waits. A single transaction larger than the bound is
+  still accepted.
+- Guards: one opener per directory (lock file); `load` refuses a directory holding a log;
+  `save` to a log directory other than the open database's own is refused; a CRC-valid record
+  with a garbage body is `Error::Recovery`.
+- Tests against `nodus-oracle`'s model and generator: clean reopen after random commits,
+  checkpoint-plus-log recovery, torn final commit cut at every byte and flipped at sampled
+  bits (state is exactly pre- or post-commit), publish failpoints, bound/backpressure.
+
+Still not demonstrated: real process kill or power loss, a disk that lies about flush, the
+missing-final-segment case (below), and anything for Python bindings.
 
 ## Validation and cleanup
 
