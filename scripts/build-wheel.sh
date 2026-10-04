@@ -21,6 +21,10 @@
 #   GRAPHBLAS_OPENMP        on|off|auto   (default: on -- release builds are fail-loud)
 #   MACOSX_DEPLOYMENT_TARGET              (default: 11.0, matching pyo3's abi3-py39 floor)
 #   PYTHON                                interpreter maturin builds against
+#   WHEEL_LOCAL_LABEL       Linux only: PEP 440 local label appended to the version of an
+#                           OpenMP-on wheel (default `omp`, giving nodus-X.Y.Z+omp-...whl) so
+#                           it cannot collide with the OpenMP-off wheel, which keeps the clean
+#                           version. Set to the empty string to disable. macOS: never applied.
 #
 # Prerequisites: maturin >= 1.5, and on macOS `brew install libomp`.
 
@@ -175,4 +179,11 @@ if [ "${fail}" -ne 0 ]; then
   exit 1
 fi
 echo "==> self-contained: OK"
+
+# Distinct identity for the opt-in OpenMP-on Linux wheel (done after verification so the
+# check above ran on the maturin output unchanged). The OFF wheel keeps the clean version.
+if [ "$(uname -s)" = "Linux" ] && [ "${GRAPHBLAS_OPENMP}" = "on" ] && [ -n "${WHEEL_LOCAL_LABEL-omp}" ]; then
+  WHEEL="$("${PYTHON}" "${REPO_ROOT}/scripts/relabel-wheel.py" "${WHEEL}" "${WHEEL_LOCAL_LABEL-omp}")"
+  echo "==> relabelled to ${WHEEL}"
+fi
 echo "${WHEEL}"

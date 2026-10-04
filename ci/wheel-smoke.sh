@@ -6,15 +6,44 @@
 # scripts/build-wheel.sh's static check.
 #
 #   usage: ci/wheel-smoke.sh <wheel> [python]
+#          ci/wheel-smoke.sh --distinct <wheel> <wheel>...   (filenames only; no install)
 #
 # Environment: EXPECT_OPENMP=on|off (default off) -- with `off`, fails if the process maps
 # any OpenMP runtime after import (D-03: the default wheel carries none).
 
 set -euo pipefail
+
+# --distinct: the wheels of one release (OpenMP-on and -off, every arch) must have unique
+# basenames, or uploading them to one index silently drops all but one.
+if [ "${1:-}" = "--distinct" ]; then
+  shift
+  [ $# -ge 2 ] || { echo "--distinct needs at least two wheels" >&2; exit 2; }
+  dups="$(for w in "$@"; do basename "$w"; done | sort | uniq -d)"
+  if [ -n "${dups}" ]; then
+    echo "wheel filename collision:" >&2; echo "${dups}" >&2; exit 1
+  fi
+  echo "wheel names distinct: OK"
+  exit 0
+fi
+
 WHEEL="$(cd "$(dirname "${1:?usage: ci/wheel-smoke.sh <wheel> [python]}")" && pwd)/$(basename "$1")"
 PY="${2:-python3}"
 EXPECT_OPENMP="${EXPECT_OPENMP:-off}"
+WNAME="$(basename "$WHEEL")"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Identity checks (Linux wheels): the OFF wheel keeps the clean version and carries no
+# OpenMP runtime file; the ON wheel is labelled +omp (scripts/relabel-wheel.py).
+case "$WNAME" in
+  *manylinux*)
+    case "$EXPECT_OPENMP" in
+      on)  case "$WNAME" in nodus-*+omp-*) ;; *) echo "ON wheel is not labelled +omp: $WNAME" >&2; exit 1 ;; esac ;;
+      off) case "$WNAME" in *+*) echo "OFF wheel must keep the clean version: $WNAME" >&2; exit 1 ;; esac
+           if "$PY" -m zipfile -l "$WHEEL" | grep -E 'nodus\.libs/(libgomp|libomp|libiomp)'; then
+             echo "D-03: OFF wheel bundles an OpenMP runtime" >&2; exit 1
+           fi ;;
+    esac ;;
+esac
 
 VENV="$(mktemp -d)"
 trap 'rm -rf "$VENV"' EXIT
