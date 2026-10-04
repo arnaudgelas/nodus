@@ -1,0 +1,18 @@
+{
+  "nodus": {
+    "exprs": 0,
+    "forbids_unsafe": true,
+    "functions": 0,
+    "item_impls": 0,
+    "item_traits": 0,
+    "methods": 0
+  },
+  "nodus-algo": {
+    "exprs": 9,
+    "forbids_unsafe": false,
+    "functions": 0,
+    "item_impls": 0,
+    "item_traits": 0,
+    "methods": 0
+  }
+}

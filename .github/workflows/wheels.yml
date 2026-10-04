@@ -4,23 +4,21 @@
 #
 # D-03 / 07 sec. 3.2: the DEFAULT artefact is the OpenMP-OFF wheel, because an OpenMP-ON
 # wheel bundles its own runtime, which collides with PyTorch's. The ON wheel is an opt-in
-# extra. Both have the same filename (nodus-<ver>-cp39-abi3-manylinux_2_28_<arch>.whl), so
-# they are uploaded as separate artefacts and must never be published to one index together.
+# extra. The ON wheel carries the PEP 440 local label `+omp` (scripts/relabel-wheel.py, run by
+# scripts/build-wheel.sh): nodus-<ver>+omp-cp39-abi3-manylinux_2_28_<arch>.whl, while the OFF
+# wheel keeps the clean nodus-<ver>-... name. Artefacts are additionally named per variant and
+# the `distinct-names` job fails if any two wheel filenames collide.
+#
+# macOS arm64: OFF only (D-03 default), built by the macOS branch of scripts/build-wheel.sh.
 #
 # NOT RUN: no Docker and no runner were available when this was written. Validated with
-# actionlint only. Docker-in-runner and the native arm64 runner are assumed, not observed.
+# actionlint only. The macOS and distinct-names jobs likewise. Docker-in-runner and the native arm64 runner are assumed, not observed.
 name: wheels
 
 on:
   push:
     tags: ["v*"]
   pull_request:
-    paths:
-      - ".github/workflows/wheels.yml"
-      - "scripts/build-wheel.sh"
-      - "scripts/manylinux-build.sh"
-      - "ci/wheel-smoke.sh"
-      - "crates/nodus-py/**"
   workflow_dispatch:
 
 permissions:
@@ -46,7 +44,7 @@ jobs:
           - { arch: x86_64,  runner: ubuntu-24.04,     omp: "on" }
           - { arch: aarch64, runner: ubuntu-24.04-arm, omp: "on" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: false
       - run: git submodule update --init --depth 1 vendor/GraphBLAS
@@ -63,8 +61,9 @@ jobs:
       - name: Show the repaired wheel
         run: |
           ls -l wheelhouse
-          python3 -m pip install --quiet auditwheel
-          auditwheel show wheelhouse/nodus-*.whl
+          python3 -m venv "$RUNNER_TEMP/auditwheel"
+          "$RUNNER_TEMP/auditwheel/bin/pip" install --quiet auditwheel
+          "$RUNNER_TEMP/auditwheel/bin/auditwheel" show wheelhouse/nodus-*.whl
 
       # Self-containment beyond the static check: import in images that have neither the
       # build toolchain nor an OpenMP runtime. python:3.9-slim is the abi3 floor.
@@ -74,14 +73,67 @@ jobs:
             -e EXPECT_OPENMP="${{ matrix.omp }}" \
             python:3.9-slim \
             ci/wheel-smoke.sh "$(ls wheelhouse/nodus-*.whl)" python3
-      - name: Import smoke test on the bare runner (python 3.12)
+      - name: Import smoke test and default-wheel PyTorch coexistence on the bare runner (python 3.12)
+        env:
+          CHECK_TORCH: ${{ matrix.omp == 'off' && '1' || '0' }}
         run: |
           EXPECT_OPENMP="${{ matrix.omp }}" ci/wheel-smoke.sh "$(ls wheelhouse/nodus-*.whl)" python3
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           # off = the default artefact; on = opt-in extra. Name says which.
           name: nodus-wheel-linux-${{ matrix.arch }}-openmp-${{ matrix.omp }}
           path: wheelhouse/*.whl
           if-no-files-found: error
           retention-days: 30
+
+  # ------------------------------------------------------------------ macOS arm64 (OFF)
+  macos-wheel:
+    name: wheel macos-arm64 openmp-off
+    runs-on: macos-14
+    timeout-minutes: 90
+    env:
+      GRAPHBLAS_OPENMP: "off"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-wheel-macos
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: false
+      - run: git submodule update --init --depth 1 vendor/GraphBLAS
+      # Rust and cmake ship on the macos-14 image; maturin goes in a venv (PEP 668).
+      - name: Build and verify (build-wheel.sh macOS branch, otool self-containment)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet maturin
+          export PATH="$RUNNER_TEMP/venv/bin:$PATH"
+          PYTHON="$RUNNER_TEMP/venv/bin/python" scripts/build-wheel.sh -o wheelhouse-macos
+      - name: OFF wheel bundles no OpenMP runtime
+        run: |
+          ls -l wheelhouse-macos
+          if unzip -l wheelhouse-macos/nodus-*.whl | grep -E 'nodus\.dylibs/(libomp|libgomp|libiomp)'; then
+            echo "D-03: OFF wheel bundles an OpenMP runtime" >&2; exit 1
+          fi
+      - name: Import smoke test in a fresh venv
+        run: EXPECT_OPENMP=off ci/wheel-smoke.sh "$(ls wheelhouse-macos/nodus-*.whl)" python3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nodus-wheel-macos-arm64-openmp-off
+          path: wheelhouse-macos/*.whl
+          if-no-files-found: error
+          retention-days: 30
+
+  # ------------------------------------------------------------------ name collisions
+  distinct-names:
+    name: wheel filenames are distinct
+    needs: [linux-wheel, macos-wheel]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: nodus-wheel-*
+          path: all-wheels
+      - run: ci/wheel-smoke.sh --distinct all-wheels/*/*.whl

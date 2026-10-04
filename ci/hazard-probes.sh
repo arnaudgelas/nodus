@@ -79,27 +79,27 @@ for omp in $OMP_SETTINGS; do
   # One target dir per setting: the vendored C differs, and cargo cannot tell.
   export CARGO_TARGET_DIR="$REPO_ROOT/target-ci-$omp"
 
-  cargo test --workspace --no-run || { echo "build failed for GRAPHBLAS_OPENMP=$omp"; exit 1; }
+  cargo test --workspace --locked --no-run || { echo "build failed for GRAPHBLAS_OPENMP=$omp"; exit 1; }
 
   for probe in "${PROBES[@]}"; do
     for i in $(seq 1 "$ITERATIONS"); do
       run_one "openmp=$omp probe=$probe iter=$i" \
-        cargo test -p graphblas --test openmp_hazard -- --ignored --exact "$probe"
+        cargo test --locked -p graphblas --test openmp_hazard -- --ignored --exact "$probe"
     done
   done
 
   for t in "${CORE_TESTS[@]}"; do
     for i in $(seq 1 "$ITERATIONS"); do
       run_one "openmp=$omp core=${t##*::} iter=$i" \
-        cargo test -p nodus-core --lib -- --exact "$t"
+        cargo test --locked -p nodus-core --lib -- --exact "$t"
     done
   done
 
   if [ "${SKIP_SUITE:-0}" != "1" ]; then
     run_one "openmp=$omp workspace suite (serial)" \
-      cargo test --workspace -- --test-threads=1
+      cargo test --workspace --locked -- --test-threads=1 --skip generated_bindings_match_committed_snapshot
     run_one "openmp=$omp workspace suite (parallel)" \
-      cargo test --workspace
+      cargo test --workspace --locked -- --skip generated_bindings_match_committed_snapshot
   fi
 done
 

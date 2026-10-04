@@ -317,22 +317,32 @@ and no Docker. What was done: YAML checked with `actionlint` 1.7.12 (which also 
 `run:` blocks), the shell scripts checked with `shellcheck`, and the `readelf` NEEDED-parsing
 expression tested on a sample line. What was **not** done: no job has executed, no manylinux
 container was started, no Linux build of any kind was made, `auditwheel` never ran, and the
-action versions (`@v4`, `@v2`) are tags, not pinned SHAs. Expect first-run failures.
+first-run behaviour of anything below is unobserved. Every action is pinned to a full commit SHA
+(resolved with `git ls-remote`; `dtolnay/rust-toolchain` has only the moving `v1` tag, so its
+SHA is that tag's commit and the toolchain is passed as an input). Expect first-run failures.
 `ci/README.md` lists every job, what it gates, and how to run it locally.
 
 - `ci.yml`: `test` (x86-64 gcc and clang, aarch64 gcc, macOS arm64; each with `GRAPHBLAS_OPENMP`
   on and off; build, clippy, tests parallel and serial), `deny`, `bindings`, `miri`
   (`ci/miri.sh`, the exact filters of `docs/unsafe-audit.md` 8.2), `asan` (`ci/sanitizers.sh`, on
-  aarch64 Linux; macOS/x86-64 ASan and TSan stay in `concurrency.yml`). Clippy gates on errors
-  only (baseline warnings, 33.7). UBSan is **absent**: the sanitizer plumbing knows `thread` and
-  `address` only. The bindings test is skipped in the `test` legs and gated in its own job
+  aarch64 Linux; macOS/x86-64 ASan and TSan stay in `concurrency.yml`). Clippy gates on `-D warnings` following the warning cleanup. `ubsan` adds
+  vendored-C undefined-behaviour checks on macOS arm64 and both Linux architectures, OpenMP
+  on and off (requiring the sanitizer support from `lane/ubsan-clippy`). The bindings test is skipped in the `test` legs and gated in its own job
   (macOS gates; Linux informational) because bindgen output is not known to be platform-stable.
+  A `geiger` job (`ci/geiger.sh`, baseline `ci/geiger-baseline.json`) fails if the `nodus`
+  facade gains `unsafe` or `nodus-algo` exceeds its baseline (9 unsafe expressions, the one
+  block in `expand_rows.rs`; `unsafe-audit.md` 8.3 predates it and shows 0). The default Linux wheel also exercises CPU PyTorch in both import orders;
+  these workflow additions remain unrun. Dependabot proposes weekly action SHA updates.
 - `wheels.yml`: manylinux_2_28 x86_64 and aarch64 (native runners), `scripts/manylinux-build.sh`
   -> `scripts/build-wheel.sh` (`maturin --auditwheel=repair`, then an ELF check that every
   `DT_NEEDED` is a manylinux system library or inside `nodus.libs/`, no build-tree RPATH, libgomp
   present iff `GRAPHBLAS_OPENMP=on`) -> `ci/wheel-smoke.sh` (clean venv in `python:3.9-slim` and on
   the runner, import, mapped-OpenMP-runtime check, `pytest crates/nodus-py/tests`). Per D-03 and
-  3.2 the **OpenMP-off wheel is the default artefact; the on wheel is an opt-in extra.** Both have
-  the same filename and are uploaded as separate artefacts; they must not go to one index together
-  (a local version tag is an open item). Whether Linux PyTorch (libgomp) coexists with the on wheel
+  3.2 the **OpenMP-off wheel is the default artefact; the on wheel is an opt-in extra.** The on
+  wheel is relabelled `nodus-<ver>+omp-...whl` (PEP 440 local version; `scripts/relabel-wheel.py`
+  rewrites the dist-info and RECORD after the self-containment check); the off wheel keeps the
+  clean name, so they can no longer collide. `ci/wheel-smoke.sh` checks the label matches the
+  variant and that the off wheel carries no OpenMP runtime file, and `wheels.yml`'s
+  `distinct-names` job fails on any duplicate filename. A `macos-wheel` job builds the macOS arm64
+  off wheel through the unchanged macOS branch of `build-wheel.sh`. Whether Linux PyTorch (libgomp) coexists with the on wheel
   remains unmeasured (3.2).
