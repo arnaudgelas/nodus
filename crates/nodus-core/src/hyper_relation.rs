@@ -32,7 +32,7 @@
 //! from-scratch `GraphBlasType` impl, since `graphblas`'s own impls don't cover it and this
 //! task's scope boundary forbids widening `crates/graphblas` itself).
 //!
-//! ## The `EdgeId`-sharing decision (D-12) -- read this before calling [`create_hyperedge`]
+//! ## The `EdgeId`-sharing decision (D-12) -- read this before calling `create_hyperedge`
 //!
 //! D-12 says binary edges and hyperedges share **one** `EdgeId` space. T-021 already
 //! established the shape of "one space" in code, not just in the type system: `EdgeSlotAllocator`

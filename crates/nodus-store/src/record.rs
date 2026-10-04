@@ -19,13 +19,13 @@
 //! more bytes. `crc32c` is computed over `kind ++ payload` (not over the length field or
 //! itself), so a corrupted length prefix and a corrupted body are both caught: a bad length
 //! either reads garbage that fails the CRC or runs past the available bytes (both handled by
-//! [`crate::segment::scan_one`] as a torn record, never as a panic or an out-of-bounds read).
+//! `crate::segment::scan_one` as a torn record, never as a panic or an out-of-bounds read).
 //!
 //! # Record kinds
 //!
 //! - [`RecordKind::Begin`] / [`RecordKind::Commit`] carry a `txn_id: u64` payload (8 bytes)
 //!   and frame a transaction. A transaction's data records are only meaningful once its
-//!   `Commit` has been durably observed; see [`crate::log::Log::replay`] for how a torn tail
+//!   `Commit` has been durably observed; see `crate::log::Log::replay` for how a torn tail
 //!   (a `Begin` with no matching `Commit`, even if every individual record's bytes are
 //!   individually well-formed) is truncated away.
 //! - [`RecordKind::Data`] carries `txn_id: u64` followed by an opaque application payload

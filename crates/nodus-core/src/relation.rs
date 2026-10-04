@@ -453,7 +453,7 @@ impl StructuralRelation {
     /// require a live, already-restored `VertexSlotAllocator` whose ids resolve to these
     /// exact slots, which is circular during a fresh load. `capacity` is grown to at least
     /// [`INITIAL_CAPACITY`] and up to the next power of two >= `capacity` via the same
-    /// [`grown_capacity`] doubling policy every other constructor uses, so a restored
+    /// `grown_capacity` doubling policy every other constructor uses, so a restored
     /// relation's capacity invariant (always a power of two) still holds.
     pub fn from_entries(
         ctx: &Context,
@@ -1237,7 +1237,7 @@ impl IdentifiedRelation {
     /// already-restored `EdgeSlotAllocator` ([`crate::id::SlotAllocator::from_parts`]) before
     /// this is called. `by_st`/`by_ts` are populated in `entries`' iteration order, and each
     /// `(s_idx, t_idx)` pair's matrix cell ends up holding whichever edge for that pair was
-    /// inserted *last* -- exactly [`IdentifiedRelation::sync_matrix_cell`]'s own "the
+    /// inserted *last* -- exactly `IdentifiedRelation::sync_matrix_cell`'s own "the
     /// representative is the most-recently-inserted edge" rule, so a checkpoint round trip
     /// through [`PublishedIdentifiedRelation::edges`] (which preserves each pair's original
     /// insertion order, only pairs' relative order to each other is unspecified) reproduces
@@ -1277,7 +1277,7 @@ impl IdentifiedRelation {
 ///   a *new* `SideTables` in Rust from the base tables and the transaction's per-edge ops
 ///   (newest wins per edge id: this commit's removals delete entries, its adds append) and
 ///   publishes that -- the old tables drop when their last `Arc` does. That build is
-///   copy-on-write ([`SideTables::with_changes`], §27): the new tables share every untouched
+///   copy-on-write (`SideTables::with_changes`, §27): the new tables share every untouched
 ///   source's and target's data with the old ones by `Arc`, so it costs O(#chunks + touched
 ///   sources/targets + changes), not O(edges); a pinned reader's tables are never written.
 ///
@@ -1441,7 +1441,7 @@ impl PublishedIdentifiedRelation {
 ///   adds`. An edge added and then removed within the commit simply leaves `adds`. At
 ///   [`Self::publish`], a touched relation's new `SideTables` is derived copy-on-write from
 ///   `base_tables` by applying `removes` then `adds` (newest wins per edge id;
-///   [`SideTables::with_changes`]); an untouched one reuses the `Arc`.
+///   `SideTables::with_changes`); an untouched one reuses the `Arc`.
 ///
 /// Guardrail 1 applies to all three exactly as to `WorkingLevels::writes`: a transaction's
 /// uncommitted batch, consumed once by [`Self::publish`], never a delta to a base.
@@ -1671,7 +1671,7 @@ impl WorkingIdentifiedRelation {
     /// else build + merge by policy outside the guard, O(1) container load inside it), and
     /// the side tables are
     /// either the base `Arc<SideTables>` reused (untouched) or a **new** `SideTables` built in
-    /// Rust by [`SideTables::with_changes`] -- a copy-on-write derivation from the base plus
+    /// Rust by `SideTables::with_changes` -- a copy-on-write derivation from the base plus
     /// this commit's per-edge ops (removals first, then adds -- newest wins per edge id) that
     /// shares every untouched source's and target's data with the base by `Arc` and costs
     /// O(#chunks + touched sources/targets + changes), not O(edges). Nothing GraphBLAS touches

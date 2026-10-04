@@ -135,7 +135,7 @@ pub enum ViolationKind {
     /// epoch, so a lower-positioned (older) level can legitimately carry a higher epoch than
     /// the level above it. An earlier draft asserted monotonicity and the T-080 sweep found
     /// the false positive (seed 42, `SizeTiered { fanout: 1, min_levels: 2 }`, an identified
-    /// relation whose level[1] was epoch 8 and level[2] epoch 11).
+    /// relation whose level\[1\] was epoch 8 and level\[2\] epoch 11).
     LevelEpochOrder,
     /// A stored row/column index or column slot names a dead (freed or retired) slot.
     DeadSlotReferenced,

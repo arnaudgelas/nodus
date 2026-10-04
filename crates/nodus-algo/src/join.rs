@@ -5,7 +5,7 @@
 //!
 //! [`hash_join`] is an **inner join only**. A left row and a right row join iff both have a
 //! non-null value in their respective key columns and those values compare equal (after
-//! discriminant-preserving normalisation -- see [`JoinKey`]). A row on either side whose key
+//! discriminant-preserving normalisation -- see `JoinKey`). A row on either side whose key
 //! is `Null`, or has no matching partner on the other side, is dropped entirely -- there is
 //! no left-outer/right-outer/full-outer form here. This mirrors the design doc's D-13''/D-29''
 //! pattern of shipping the useful default form first and stating plainly what's deferred,

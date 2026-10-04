@@ -576,7 +576,7 @@ impl<T: GraphBlasType> CsrArena<T> {
     /// (`iso = false`).
     ///
     /// Cost: one `memcpy` per array into memory allocated by GraphBLAS's own arena-0
-    /// `malloc` (see [`graphblas_malloc_fn`]) -- O(`ap.len() + ai.len() + ax.len()`) and
+    /// `malloc` (see `graphblas_malloc_fn`) -- O(`ap.len() + ai.len() + ax.len()`) and
     /// **no GraphBLAS call**, so a caller can do this outside any exclusion it holds for
     /// the actual container load. Index arrays are stored 64-bit; the container load
     /// (`GB_load_from_container`) accepts either width per array and records what it was
