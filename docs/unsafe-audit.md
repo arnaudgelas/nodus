@@ -1,6 +1,6 @@
 # `unsafe` audit (T-087)
 
-Branch `v0-engine` at `2499ffe`, plus this lane's own commits. Covers every workspace crate;
+Original audit: branch `v0-engine` at `2499ffe`. Refreshed for the consolidated tree on 2026-10-04. Covers every workspace crate;
 `vendor/GraphBLAS` (the vendored C) is out of scope — it is audited, if at all, by the
 sanitizer gates in `V0-SCAFFOLD-STATUS.md` §32, not by this document.
 
@@ -19,15 +19,15 @@ output and is counted separately.
 | crate | `unsafe { }` blocks | `unsafe fn` | `unsafe impl` |
 |---|---:|---:|---:|
 | `graphblas-sys` (hand-written) | 1 | 0 | 0 |
-| `graphblas` | 146 | 28 | 7 |
+| `graphblas` | 147 | 28 | 7 |
 | `nodus-core` | 14 | 12 | 0 |
 | `nodus-store` | 1 | 0 | 0 |
-| `nodus-algo` | **0** | 0 | 0 |
+| `nodus-algo` | **1** | 0 | 0 |
 | `nodus` (facade) | **0** — `#![forbid(unsafe_code)]` | 0 | 0 |
 | `nodus-py` | 1 | 0 | 0 |
 | `nodus-bench` | 5 | 4 | 1 |
 | `nodus-oracle` (new, T-080) | **0** | 0 | 0 |
-| **total, hand-written** | **168** | **44** | **8** |
+| **total, hand-written** | **170** | **44** | **8** |
 
 Plus `crates/graphblas-sys/src/bindings_generated.rs`: **299** `unsafe extern "C"`
 declarations and one `unsafe` block, all bindgen output. That file is a *committed mirror* of
@@ -345,8 +345,13 @@ finding F1.
 | **F5 (resolved)** | `nodus-core/src/relation.rs` | low | `EdgeIdRaw::dup_op` now fails with `unreachable!()` before an invalid operator can reach FFI. |
 | **F6** | `07-build-packaging.md` §4 | doc | "FFI and the read-only container boundary are the only `unsafe` regions" omits `nodus-bench`'s global allocator and `nodus-store`'s libc `fcntl`. Corrected by this lane. |
 
-Nothing in `nodus-algo`, `nodus` or `nodus-oracle` to report: they contain no `unsafe` at all,
-and the facade enforces that with `#![forbid(unsafe_code)]`.
+`nodus-algo::expand_rows::extract_rows_raw` contains one unsafe block (9 expressions in the
+geiger baseline). It passes a shared, published matrix only as an input to `GrB_Matrix_extract`,
+with an exclusively owned output and a row slice that outlives the call. This is the same
+input-only FFI contract as `mxv_published`/`vxm_published`; publication materialises the
+shared header fields before any readers receive it. Changing output ownership or allowing
+pending work on the published input would invalidate this argument. `nodus` and `nodus-oracle`
+remain free of unsafe code; the facade enforces that with `#![forbid(unsafe_code)]`.
 
 ---
 
@@ -461,6 +466,12 @@ Two things worth recording about the run:
   Every other test in that module ran. Stated rather than quietly dropped.
 
 ### 8.3 `cargo geiger`
+
+**Current baseline (2026-10-04):** `ci/geiger-baseline.json` records 9 unsafe expressions in
+`nodus-algo` and 0 in `nodus` (which forbids unsafe). `ci/geiger.sh` enforces that baseline.
+The terminal transcript below is the original run, not a current count; no fresh geiger run
+was performed for this refresh. Source-block counts in §1 were recounted with the documented
+comment-filtered method.
 
 `cargo geiger` 0.13.0 installs cleanly (`cargo install cargo-geiger`) and runs. Two
 operational notes: it **requires a real package**, not the virtual workspace manifest

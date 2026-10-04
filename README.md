@@ -5,28 +5,28 @@ as sparse matrices and queried with semiring algebra on
 [SuiteSparse:GraphBLAS](https://github.com/DrTimothyAldenDavis/GraphBLAS). Rust core,
 Python first.
 
-> **Status: Phase P (prototype) done in the main docs; a v0 engine exists on this branch.**
-> A Rust engine over SuiteSparse:GraphBLAS (`crates/`: core, algo, store, facade `nodus`, Python
-> `nodus-py`) is built and tested here; it is a library, not a database. Its honest state,
-> including what is deferred, is [`docs/V0-SCAFFOLD-STATUS.md`](docs/V0-SCAFFOLD-STATUS.md).
+> Its honest state, including what is deferred, is [`docs/V0-SCAFFOLD-STATUS.md`](docs/V0-SCAFFOLD-
+> STATUS.md).
 
 ## Where things actually are
 
 | Phase | What it is | Status |
 |---|---|---|
-| **v0 — engine** | In-memory Rust engine + Python package. A library, not a database. | **Scaffold built (this branch).** Immutable-level storage, query IR with two executors, analytics (BFS, CC, PageRank, triangles, weighted SSSP), hash joins (inner/left/right/full), checkpoints with per-file CRC32C (format v2), facade and Python bindings. Still open: zstd and streaming save (D-24 a, c), Linux wheels, LDBC. Funding is still conditional on Phase P's exit criteria — see `docs/PLAN.md` Part 0. |
+| **v0 — engine** | In-memory Rust engine + Python package. A library, not a database. | **Scaffold built (this branch).** Immutable-level storage, query IR with two executors, analytics (BFS, CC, PageRank, triangles, weighted SSSP), hash joins (inner/left/right/full), checkpoints with per-file CRC32C (format v2), facade and Python bindings. Still open: zstd, release-runner validation, and LDBC. Checkpoint memory work and the current backlog are tracked in `docs/REPOSITORY-STATUS.md`. Funding is still conditional on Phase P's exit criteria — see `docs/PLAN.md` Part 0. |
 | **v1 — database** | Durable, concurrent, on evidence from v0. | Design only (`docs/design/06-concurrency-v1.md`), unfunded. |
 
 ## Branches
 
-- **`main`** — durable project knowledge: the plan, the design docs, decision records,
-  licence, and the Phase P execution report. Nothing here is throwaway.
-- **`phase-p-prototype`** (branched from `main`) — the actual Phase P code: the Python
-  prototype (`prototype/`) and the T-015-P C harness (`harness/`). Explicitly throwaway
-  per the plan's own framing; don't build on it expecting it to become v0.
-- **`v0-engine`** (branched from `main`) — the real (not throwaway) Rust engine scaffold.
-  Started before Phase P's exit criteria were fully met, per explicit owner override —
-  see `docs/V0-SCAFFOLD-STATUS.md` on that branch before assuming the gate was satisfied.
+- **`main`** — integrated Rust engine, Python bindings, permanent design records and measurements.
+  The repository was consolidated from the engine and follow-up lanes on 2026-10-04.
+- **`phase-p-prototype`** — the deliberately throwaway Python prototype and C harness.
+  Its experimental findings are retained in the design records; its code is not an engine dependency.
+- **`archive/reader-gates`** and **`archive/checkpoint-audit`** tags preserve the detached verification
+  snapshots before their worktrees were removed. Integrated lane history remains reachable from `main`.
+
+The original owner override allowing engineering before every Phase P exit criterion was met
+remains recorded in `docs/V0-SCAFFOLD-STATUS.md` §0. Consolidation does not satisfy those human gates.
+See [`docs/REPOSITORY-STATUS.md`](docs/REPOSITORY-STATUS.md) for current verification and remaining work.
 
 ## Start here
 
@@ -41,7 +41,7 @@ Python first.
   benchmark sweep and a real disconfirmation of one of the plan's own default choices.
   Start here if you want to know what's actually been verified vs. assumed.
 
-## Python quick start (v0 engine branch, `v0-engine`)
+## Python quick start
 
 The `nodus` Python module is built from `crates/nodus-py` with maturin. There is no
 published wheel. For a development install:
