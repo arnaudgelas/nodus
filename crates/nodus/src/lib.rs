@@ -88,8 +88,8 @@ pub mod query;
 pub mod snapshot;
 
 pub use analytics::{
-    Bfs, DegreeStats, DegreeSummary, HyperClustering, HyperDegrees, LiveView, PageRank, PageRankOptions,
-    SComponents, Side,
+    Bfs, DegreeStats, DegreeSummary, EdgeWeights, HyperClustering, HyperDegrees, LiveView, PageRank, PageRankOptions,
+    SComponents, Side, Sssp, WeightSide,
 };
 pub use database::{label_column, Database, RelationKind, WriteTxn, LABEL_COLUMN_PREFIX};
 pub use error::{Error, Result};
@@ -101,7 +101,8 @@ pub use io::matrix_market::{
 };
 pub use query::{
     explain, BridgeKind, ComembershipForm, Direction, Executor, HyperEdgeQuery, MaxHops, Plan, PlanOp, PlanStep,
-    Predicate, QueryResult, QuerySource, QuerySpec, QueryStep, RoleOp, Row, RowQuery, StepKind, VertexQuery,
+    JoinKind, JoinedRow, JoinedRows, Predicate, QueryResult, QuerySource, QuerySpec, QueryStep, RoleOp, Row, RowQuery,
+    StepKind, VertexQuery,
 };
 pub use snapshot::{CsrView, Snapshot};
 

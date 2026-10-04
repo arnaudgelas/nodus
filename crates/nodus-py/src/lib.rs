@@ -47,6 +47,7 @@ create_exception!(nodus, WriterBusyError, NodusError, "Another write transaction
 create_exception!(nodus, CardinalityGuardError, NodusError, "Matrix co-membership refused (estimate over budget).");
 create_exception!(nodus, HifError, NodusError, "A HIF document failed staged validation.");
 create_exception!(nodus, FormatError, NodusError, "An interchange file failed staged validation (MatrixMarket/CSV).");
+create_exception!(nodus, NegativeCycleError, NodusError, "A negative-weight cycle is reachable from the shortest-path source.");
 create_exception!(nodus, ViewError, NodusError, "An analytics kernel was given the wrong view, or an id not in it.");
 create_exception!(
     nodus,
@@ -143,7 +144,9 @@ fn to_py_err(e: Error) -> PyErr {
         Error::NameAlreadyExists(_)
         | Error::InvalidRoles(_)
         | Error::UngatheredColumn(_)
+        | Error::InvalidWeight(_)
         | Error::WrongRelationKind { .. } => PyValueError::new_err(msg),
+        Error::NegativeCycle => NegativeCycleError::new_err(msg),
         Error::CardinalityGuardExceeded { .. } => CardinalityGuardError::new_err(msg),
         Error::WriterBusy => WriterBusyError::new_err(msg),
         Error::TransactionFinished => PyRuntimeError::new_err(msg),
@@ -810,6 +813,29 @@ impl PySnapshot {
         max_iterations: u32,
     ) -> PyResult<Bound<'py, PyDict>> {
         self.live_view(relation)?.pagerank(py, damping, tolerance, max_iterations)
+    }
+
+    /// One-shot weighted single-source shortest paths over `relation`. Edge weights come from
+    /// the numeric (`int`/`float`) vertex property `column`: edge `u -> v` weighs the value at
+    /// `v` (`side="target"`, default) or at `u` (`side="source"`); edges whose endpoint has no
+    /// value are dropped. Negative weights are allowed. Returns `{"vertices", "distance",
+    /// "rounds"}` for every vertex reachable from `source` (unreachable ones are absent);
+    /// raises `NegativeCycleError` if a negative cycle is reachable and `ValueError` for a
+    /// non-numeric column.
+    #[pyo3(signature = (relation, column, source, side="target"))]
+    fn sssp<'py>(&self, py: Python<'py>, relation: &str, column: &str, source: u64, side: &str) -> PyResult<Bound<'py, PyDict>> {
+        let side = match side {
+            "target" => nodus::WeightSide::Target,
+            "source" => nodus::WeightSide::Source,
+            other => return Err(PyValueError::new_err(format!("side must be 'target' or 'source', got {other:?}"))),
+        };
+        let r = self.inner.sssp(relation, column, side, vid(source)).py()?;
+        let (ids, dist) = pairs_f64(py, &r.distance);
+        let d = PyDict::new(py);
+        d.set_item("vertices", ids)?;
+        d.set_item("distance", dist)?;
+        d.set_item("rounds", r.rounds)?;
+        Ok(d)
     }
 
     /// One-shot triangle count over `relation`.
@@ -1612,6 +1638,7 @@ fn nodus_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("HifError", py.get_type::<HifError>())?;
     m.add("FormatError", py.get_type::<FormatError>())?;
     m.add("ViewError", py.get_type::<ViewError>())?;
+    m.add("NegativeCycleError", py.get_type::<NegativeCycleError>())?;
     m.add("ForkUnsafeError", py.get_type::<ForkUnsafeError>())?;
     m.add("LABEL_COLUMN_PREFIX", nodus::LABEL_COLUMN_PREFIX)?;
     m.add("HIF_ID_COLUMN", nodus::hif::HIF_ID_COLUMN)?;

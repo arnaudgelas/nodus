@@ -65,6 +65,13 @@ pub enum QueryError {
     /// A vertex-graph kernel ([`crate::analytics`]) was run on a non-square (hyper-relation
     /// incidence) view; use [`crate::hyper_analytics`] for those.
     ViewNotSquare,
+    /// [`crate::analytics::edge_weights`] was pointed at a column holding something other
+    /// than a finite number (a `Bool`/`String`/`Bytes`/`Timestamp` value, or a NaN/infinite
+    /// float). Carries the column name.
+    NonNumericWeight(String),
+    /// [`crate::analytics::sssp`] found a negative-weight cycle reachable from the source, so
+    /// shortest distances are undefined.
+    NegativeCycle,
 }
 
 impl fmt::Display for QueryError {
@@ -85,6 +92,8 @@ impl fmt::Display for QueryError {
             }
             QueryError::SlotNotInView(slot) => write!(f, "slot {slot} is not in the live view"),
             QueryError::ViewNotSquare => write!(f, "kernel needs a square (vertex x vertex) view"),
+            QueryError::NonNumericWeight(c) => write!(f, "weight column {c:?} holds a non-numeric or non-finite value"),
+            QueryError::NegativeCycle => write!(f, "a negative-weight cycle is reachable from the source"),
         }
     }
 }

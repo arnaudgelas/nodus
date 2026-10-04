@@ -15,15 +15,17 @@
 //! - returns results **remapped to the original vertex slots** (`Vec<(slot, value)>`,
 //!   ascending by slot), never dense indices.
 //!
-//! **Weighted SSSP is deferred, not built.** The levels store no weight matrix (D-06: a
-//! value semiring needs an explicit typed `W_{R,prop}` matrix, which no task has created --
-//! the identified relation's `UINT64` cells are representative *edge ids*, not weights). An
-//! SSSP here would have to invent a weight source; it is recorded in
-//! `docs/design/04-query-and-operators.md` §8 as the next item once weight matrices exist.
+//! **Weighted SSSP** ([`edge_weights`] + [`sssp`]): the levels store no weight matrix (D-06),
+//! so the weights are *materialised* from a numeric property column over a view, then a
+//! Bellman-Ford min-plus relaxation runs on that private `FP64` matrix. See [`edge_weights`]
+//! for the weight definition (columns are keyed by vertex slot, so an edge's weight is the
+//! column value at its target or source vertex).
 
 use graphblas::descriptor::{Descriptor, Predefined};
 use graphblas::ops::{self, BinaryOp, Monoid, Semiring, UnaryOp};
 use graphblas::{Matrix, Scalar, Vector};
+use nodus_core::columns::Value;
+use nodus_core::snapshot::Snapshot;
 
 use crate::error::{QueryError, Result};
 use crate::live_view::LiveView;
@@ -478,4 +480,154 @@ pub fn degree_stats(view: &LiveView) -> Result<DegreeStats> {
         out: summarize(&out),
         in_: summarize(&inn),
     })
+}
+
+/// Which endpoint of an edge `(u -> v)` supplies its weight from a vertex property column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeightSide {
+    /// `w(u, v) = column[v]`: the cost of *entering* `v`.
+    Target,
+    /// `w(u, v) = column[u]`: the cost of *leaving* `u`.
+    Source,
+}
+
+/// A private `FP64` weight matrix with the same shape and pattern as the view it was built
+/// from, minus edges whose weight endpoint has no value in the column.
+pub struct EdgeWeights {
+    matrix: Matrix<f64>,
+    n: u64,
+    dropped: u64,
+}
+
+impl std::fmt::Debug for EdgeWeights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeWeights").field("n", &self.n).field("dropped", &self.dropped).finish()
+    }
+}
+
+impl EdgeWeights {
+    /// Edges of the view that were left out because the weight endpoint had no (or a `Null`)
+    /// value in the column. Such edges are **not traversable** by [`sssp`].
+    pub fn dropped_edges(&self) -> u64 {
+        self.dropped
+    }
+}
+
+/// Materialise an edge-weight matrix for `view` from the numeric property column `column` of
+/// `snapshot` (the snapshot the view was induced from, or any snapshot with the same slots).
+///
+/// Property columns are keyed by **vertex slot** (there are no edge columns), so
+/// `w(u, v)` is the column value at `v` ([`WeightSide::Target`]) or at `u`
+/// ([`WeightSide::Source`]); parallel edges were already collapsed by the view. `I64` values
+/// convert to `f64` (exact below 2^53); `F64` is taken as is; negative weights are allowed.
+/// An edge whose weight endpoint has no value is dropped (see
+/// [`EdgeWeights::dropped_edges`]). Errors: [`QueryError::UnknownColumn`],
+/// [`QueryError::NonNumericWeight`] (any other value type, NaN or infinity),
+/// [`QueryError::ViewNotSquare`]. Copies values; pins nothing.
+pub fn edge_weights(view: &LiveView, snapshot: &Snapshot, column: &str, side: WeightSide) -> Result<EdgeWeights> {
+    let n = require_square(view)?;
+    let col = snapshot.column(column).ok_or_else(|| QueryError::UnknownColumn(column.to_string()))?;
+    let mut by_slot: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
+    for (slot, v) in col.iter_entries() {
+        let w = match v {
+            Value::Null => continue,
+            Value::I64(i) => i as f64,
+            Value::F64(f) => f,
+            _ => return Err(QueryError::NonNumericWeight(column.to_string())),
+        };
+        if !w.is_finite() {
+            return Err(QueryError::NonNumericWeight(column.to_string()));
+        }
+        by_slot.insert(slot, w);
+    }
+    let ctx = view.ctx();
+    let (ri, ci, _) = view.with_guard(|| Ok(view.matrix().extract_tuples()?))?;
+    let (mut rows, mut cols, mut vals) = (Vec::new(), Vec::new(), Vec::new());
+    let mut dropped = 0u64;
+    for (&r, &c) in ri.iter().zip(&ci) {
+        let end = match side {
+            WeightSide::Target => view.row_slot(c),
+            WeightSide::Source => view.row_slot(r),
+        };
+        match by_slot.get(&end) {
+            Some(&w) => {
+                rows.push(r);
+                cols.push(c);
+                vals.push(w);
+            }
+            None => dropped += 1,
+        }
+    }
+    let matrix = view.with_guard(|| {
+        let mut m = Matrix::<f64>::new(ctx, n, n)?;
+        if !rows.is_empty() {
+            m.build(&rows, &cols, &vals)?;
+        }
+        m.wait()?;
+        Ok(m)
+    })?;
+    Ok(EdgeWeights { matrix, n, dropped })
+}
+
+/// Single-source shortest-path distances.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SsspResult {
+    /// `(vertex slot, distance from the source)` for every **reachable** vertex, ascending by
+    /// slot. Unreachable vertices are absent (distance +infinity), the source is at 0.0.
+    pub distance: Vec<(u64, f64)>,
+    /// Relaxation rounds run, including the final round that observed no change.
+    pub rounds: u32,
+}
+
+/// **Weighted single-source shortest paths**: Bellman-Ford over the `MIN_PLUS_FP64` semiring.
+///
+/// ```text
+/// d = {source: 0}
+/// repeat at most n times
+///     d' = d min (d min.+ W)          (vxm with accum MIN)
+///     stop when d' == d
+/// ```
+///
+/// Paths have at most `n - 1` edges, so without a negative cycle `d` is stable after `n - 1`
+/// changing rounds and round `n` changes nothing; if round `n` still changes, a negative cycle
+/// is reachable from `source` and [`QueryError::NegativeCycle`] is returned (a negative cycle
+/// *not* reachable from the source is invisible, as it should be). Unreachable vertices stay
+/// absent from the sparse distance vector. Float sums are accumulated in GraphBLAS's order;
+/// distances are exact for integer-valued weights. One guarded stretch per round, O(rounds *
+/// nnz). Errors: [`QueryError::SlotNotInView`] for a dead source.
+pub fn sssp(view: &LiveView, weights: &EdgeWeights, source_slot: u64) -> Result<SsspResult> {
+    let n = require_square(view)?;
+    if weights.n != n {
+        return Err(QueryError::ViewNotSquare);
+    }
+    let src = view.dense_row(source_slot).ok_or(QueryError::SlotNotInView(source_slot))?;
+    let ctx = view.ctx();
+    let min_plus = Semiring::min_plus_fp64(ctx);
+    let min = BinaryOp::min_fp64(ctx);
+    let mut d = view.with_guard(|| {
+        let mut d = Vector::<f64>::new(ctx, n)?;
+        d.set_element(src, 0.0)?;
+        d.wait()?;
+        Ok(d)
+    })?;
+    let mut rounds = 0u32;
+    loop {
+        rounds += 1;
+        let (next, changed) = view.with_guard(|| {
+            let mut next = d.dup(ctx)?;
+            ops::vxm_mixed(&mut next, None, Some(min), min_plus, &d, &weights.matrix, None)?;
+            let before = d.extract_tuples()?;
+            let after = next.extract_tuples()?;
+            Ok((next, before != after))
+        })?;
+        if !changed {
+            break;
+        }
+        if u64::from(rounds) >= n {
+            return Err(QueryError::NegativeCycle);
+        }
+        d = next;
+    }
+    let (idx, vals) = view.with_guard(|| Ok(d.extract_tuples()?))?;
+    Ok(SsspResult { distance: remap(view, idx, vals), rounds })
 }

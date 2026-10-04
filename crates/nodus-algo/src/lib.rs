@@ -21,13 +21,14 @@
 //!   set-valued) or [`plan::Executor::Relational`] (Rust row-valued), plus explicit
 //!   `Collect`/`Bind` bridge steps ([`plan::BridgeKind`]).
 //! - [`join`] (D-28): [`join::hash_join`], a real hash join between two
-//!   [`query::Query<query::RowSet>`] results on a shared key column -- inner join only, see
-//!   the module doc comment for exactly what's skipped.
+//!   [`query::Query<query::RowSet>`] results on a shared key column -- inner form plus
+//!   [`join::hash_join_with`] for left/right/full outer, building from the smaller side.
 //! - [`live_view`] (T-072): [`live_view::LiveView`], an owned, dense-re-indexed BOOL copy of
 //!   one relation's live structure that holds **no** `Arc<Snapshot>`/level after it is built
 //!   (06 §5: analytics never pin an epoch).
 //! - [`analytics`] (T-070): native GraphBLAS BFS, connected components, PageRank, triangle
-//!   count and degree statistics on a view; weighted SSSP deferred (no weight matrices).
+//!   count, degree statistics and weighted SSSP (weights materialised from a property column)
+//!   on a view.
 //! - [`topology`] (T-027/T-029): [`topology::CsrView`], a borrowed, allocation-free,
 //!   newest-wins CSR view over a published level list, with `row_slice` (zero-copy row read)
 //!   and `expand_rows` (`(row, nbr)` morsel unroll).
@@ -47,7 +48,7 @@
 //! `docs/V0-SCAFFOLD-STATUS.md`'s new section for exactly why. **D-28 (this pass) adds real
 //! joins** ([`join::hash_join`]) on top of that D-27 baseline -- see `docs/V0-SCAFFOLD-STATUS.md`'s
 //! D-28 section for what got full treatment vs. what's deferred (filter-before-expand
-//! enforcement, left/right-outer join forms).
+//! enforcement; the outer join forms landed later, see [`join::hash_join_with`]).
 //!
 //! Every operator here reads through one already-published, read-only [`nodus_core::Snapshot`] --
 //! there is no pending/delta/threshold concept anywhere in this module tree, no mutation path,
@@ -72,8 +73,8 @@ pub mod query;
 pub mod topology;
 
 pub use analytics::{
-    bfs, connected_components, degree_stats, pagerank, triangle_count, BfsResult, DegreeStats, DegreeSummary,
-    PageRankOptions, PageRankResult,
+    bfs, connected_components, degree_stats, edge_weights, pagerank, sssp, triangle_count, BfsResult, DegreeStats,
+    DegreeSummary, EdgeWeights, PageRankOptions, PageRankResult, SsspResult, WeightSide,
 };
 pub use error::{QueryError, Result};
 pub use expand_rows::{expand_union, ROW_EXTRACT_CROSSOVER, VXM_FRONTIER_THRESHOLD};
@@ -84,6 +85,8 @@ pub use hyper_analytics::{hyper_clustering, hyperdegree, s_components, HyperClus
 pub use live_view::{LiveView, SlotMap, ViewKind};
 pub use hyperedge::HyperEdgeQuery;
 pub use ir::{ComembershipForm, PlanOp, Predicate, RoleOp};
-pub use join::{hash_join, JoinResult, JoinedRow};
+pub use join::{
+    hash_join, hash_join_inner, hash_join_with, BuildSide, JoinKind, JoinResult, JoinedRow, OuterJoinResult, OuterRow,
+};
 pub use plan::{BridgeKind, Executor, Plan, PlanError, PlanStep, StepKind};
 pub use query::{Query, Row, RowSet, VertexSet};
