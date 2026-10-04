@@ -1,0 +1,194 @@
+# T-003 CI matrix. Every non-trivial command lives in a script or a documented cargo
+# invocation (ci/README.md lists each job and how to run it locally); this file is wiring.
+#
+# NOT RUN: written on a machine with no GitHub runner and no Docker. YAML-parsed and the
+# scripts shellchecked, nothing more. Expect first-run failures (see docs/lane-notes/ci.md).
+name: ci
+
+on:
+  push:
+    branches: [main, v0-engine]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: nothing here writes to the repo, issues, or packages.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  # ------------------------------------------------------------------ build + test
+  test:
+    name: test (${{ matrix.name }}, openmp ${{ matrix.omp }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64-gcc,     os: ubuntu-24.04,     cc: gcc,   omp: "on" }
+          - { name: linux-x86_64-gcc,     os: ubuntu-24.04,     cc: gcc,   omp: "off" }
+          - { name: linux-x86_64-clang,   os: ubuntu-24.04,     cc: clang, omp: "on" }
+          - { name: linux-x86_64-clang,   os: ubuntu-24.04,     cc: clang, omp: "off" }
+          - { name: linux-aarch64-gcc,    os: ubuntu-24.04-arm, cc: gcc,   omp: "on" }
+          - { name: linux-aarch64-gcc,    os: ubuntu-24.04-arm, cc: gcc,   omp: "off" }
+          - { name: macos-arm64,          os: macos-14,         cc: "",    omp: "on" }
+          - { name: macos-arm64,          os: macos-14,         cc: "",    omp: "off" }
+    env:
+      # `on` is fail-loud: a missing OpenMP runtime breaks the build instead of silently
+      # producing a serial library (07 sec. 2). `off` is the serial build.
+      GRAPHBLAS_OPENMP: ${{ matrix.omp }}
+      # A separate target dir per OpenMP setting and compiler: cargo cannot tell the
+      # vendored C build changed shape (build.rs doc).
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Check out the vendored GraphBLAS submodule
+        run: git submodule update --init --depth 1 vendor/GraphBLAS
+
+      - name: Install system packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake libclang-dev clang libomp-dev
+      - name: Install libomp (macOS)
+        if: runner.os == 'macOS' && matrix.omp == 'on'
+        run: brew install libomp
+
+      - name: Select C compiler
+        if: matrix.cc != ''
+        run: |
+          echo "CC=${{ matrix.cc }}" >> "$GITHUB_ENV"
+          echo "CXX=${{ matrix.cc == 'clang' && 'clang++' || 'g++' }}" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The vendored C build lives under target/; key it on everything that changes it.
+          key: ${{ matrix.name }}-omp-${{ matrix.omp }}-${{ matrix.cc }}
+          workspaces: ". -> target-ci"
+          # The submodule pin is part of the C build's identity.
+          cache-on-failure: true
+
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+      # clippy at its baseline: the workspace carries known warnings (07 sec. 4 / status
+      # 33.7), so this gates on errors, not on `-D warnings`. See ci/README.md.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+      # `generated_bindings_match_committed_snapshot` is skipped here and gated by the
+      # dedicated `bindings` job: its output depends on libclang + platform headers, so it
+      # is only meaningful against the platform the snapshot was committed from.
+      - name: Test (parallel, as developers run it)
+        run: cargo test --workspace --locked -- --skip generated_bindings_match_committed_snapshot
+      - name: Test (serial)
+        run: cargo test --workspace --locked -- --test-threads=1 --skip generated_bindings_match_committed_snapshot
+
+  # ----------------------------------------------------------------- licences/advisories
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      # advisories, bans, licenses, sources -- the T-002 gate. Platform-independent
+      # (deny.toml sets no `targets`), so one runner; not repeated per matrix leg.
+      - run: cargo deny check
+
+  # ------------------------------------------------------------------ bindings diff
+  bindings:
+    name: bindings up to date (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    # macOS arm64 is where bindings_generated.rs was committed from: that leg gates.
+    # The Linux leg is informational until someone shows bindgen output is platform-stable.
+    continue-on-error: ${{ matrix.os != 'macos-14' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-24.04]
+    env:
+      GRAPHBLAS_OPENMP: "off"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - run: git submodule update --init --depth 1 vendor/GraphBLAS
+      - name: Install libclang (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bindings-${{ matrix.os }}
+      # T-011: regenerates in OUT_DIR and diffs against the committed snapshot.
+      - run: cargo test -p graphblas-sys --locked --test bindings_up_to_date
+
+  # ------------------------------------------------------------------------------ Miri
+  miri:
+    name: miri (pure-Rust crates)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - run: git submodule update --init --depth 1 vendor/GraphBLAS
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri
+          workspaces: ". -> target-miri"
+      # Exact filters and the long-test exclusion: docs/unsafe-audit.md sec. 6 / 8.2.
+      - run: ci/miri.sh
+
+  # --------------------------------------------------- ASan over the vendored C build
+  asan:
+    name: ASan (${{ matrix.os }}, openmp ${{ matrix.omp }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux aarch64 only: macOS and Linux x86-64 ASan/TSan already run in
+        # concurrency.yml, and duplicating those would just double the C builds.
+        os: [ubuntu-24.04-arm]
+        omp: ["on", "off"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - run: git submodule update --init --depth 1 vendor/GraphBLAS
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev libomp-dev
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - run: ci/sanitizers.sh address "${{ matrix.omp }}"
+      - name: Upload sanitizer logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asan-${{ matrix.os }}-${{ matrix.omp }}
+          path: target-san-out/
+          retention-days: 7
