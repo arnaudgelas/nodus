@@ -611,6 +611,7 @@ fn generate_bindings(header_dir: &PathBuf, manifest_dir: &PathBuf, out_dir: &Pat
         .allowlist_var("GrB_PLUS_TIMES_SEMIRING_FP64")
         .allowlist_var("GrB_PLUS_TIMES_SEMIRING_INT64")
         .allowlist_var("GrB_MIN_PLUS_SEMIRING_INT64")
+        .allowlist_var("GrB_MIN_PLUS_SEMIRING_FP64")
         .allowlist_var("GxB_ANY_PAIR_BOOL")
         .allowlist_var("GxB_MIN_FIRSTI_INT32")
         .allowlist_var("GxB_MIN_FIRSTI_INT64")

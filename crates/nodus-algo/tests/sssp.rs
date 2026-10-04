@@ -106,7 +106,7 @@ fn oracle(f: &Fixture, side: WeightSide, source: u64) -> Oracle {
         let mut changed = false;
         for &(u, v, w) in &list {
             if let Some(&du) = dist.get(&u) {
-                if dist.get(&v).map_or(true, |&dv| du + w < dv) {
+                if dist.get(&v).is_none_or(|&dv| du + w < dv) {
                     dist.insert(v, du + w);
                     changed = true;
                 }

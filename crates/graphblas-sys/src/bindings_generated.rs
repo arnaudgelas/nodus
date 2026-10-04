@@ -483,6 +483,9 @@ unsafe extern "C" {
     pub static mut GrB_MIN_PLUS_SEMIRING_INT64: GrB_Semiring;
 }
 unsafe extern "C" {
+    pub static mut GrB_MIN_PLUS_SEMIRING_FP64: GrB_Semiring;
+}
+unsafe extern "C" {
     pub static mut GrB_MIN_SECOND_SEMIRING_INT64: GrB_Semiring;
 }
 unsafe extern "C" {

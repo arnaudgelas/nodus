@@ -217,6 +217,9 @@ impl OuterJoinResult {
     }
 }
 
+/// `(pairs, build side used, merged plan)` -- see [`match_pairs`].
+type MatchPairs = (Vec<(usize, usize)>, BuildSide, Vec<PlanOp>);
+
 /// Matched `(left index, right index)` pairs in canonical left-driven order
 /// (`left` ascending, then `right` ascending), the build side actually used, and the
 /// validated plan.
@@ -226,7 +229,7 @@ fn match_pairs(
     left_key: &str,
     right_key: &str,
     build: BuildSide,
-) -> Result<(Vec<(usize, usize)>, BuildSide, Vec<PlanOp>)> {
+) -> Result<MatchPairs> {
     if !left.columns().iter().any(|c| c == left_key) {
         return Err(QueryError::UngatheredColumn(left_key.to_string()));
     }
@@ -340,8 +343,8 @@ pub fn hash_join_with<'s>(
         JoinKind::Inner | JoinKind::Left | JoinKind::Full => {
             let keep_left = kind != JoinKind::Inner;
             let mut it = pairs.iter().peekable();
-            for li in 0..l.len() {
-                if left_hit[li] {
+            for (li, &hit) in left_hit.iter().enumerate() {
+                if hit {
                     while let Some(&&(pl, pr)) = it.peek() {
                         if pl != li {
                             break;
@@ -361,8 +364,8 @@ pub fn hash_join_with<'s>(
             let mut by_right = pairs.clone();
             by_right.sort_unstable_by_key(|&(li, ri)| (ri, li));
             let mut it = by_right.iter().peekable();
-            for ri in 0..r.len() {
-                if right_hit[ri] {
+            for (ri, &hit) in right_hit.iter().enumerate() {
+                if hit {
                     while let Some(&&(pl, pr)) = it.peek() {
                         if pr != ri {
                             break;
