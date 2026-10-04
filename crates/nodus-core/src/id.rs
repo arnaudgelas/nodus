@@ -283,7 +283,34 @@ pub struct SlotAllocator<K> {
     gens: Vec<u32>,
     /// Freed slots available for immediate reuse (v0 policy), most-recently-freed last.
     free: Vec<u64>,
+    /// Slots freed under [`SlotReusePolicy::EpochRetired`] that are not yet reusable, as
+    /// `(slot, retirement epoch)` in retirement order. Their generation is odd (free) exactly
+    /// like a free-listed slot's; they simply are not on `free` until
+    /// [`Self::release_retired`] moves them there. Always empty under the default policy.
+    retired: Vec<(u64, u64)>,
+    /// `Some(e)`: [`Self::free`] retires a slot at epoch `e` instead of making it reusable.
+    /// Set per commit by `WorkingSnapshot::begin_slot_retirement`; never set on a published
+    /// snapshot's allocator.
+    retire_at: Option<u64>,
     _kind: PhantomData<fn() -> K>,
+}
+
+/// **When a freed slot may be handed out again** (D-05 v1, `docs/design/06-concurrency-v1.md`
+/// section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SlotReusePolicy {
+    /// The default and the v0 behaviour: a freed slot is reusable by the very next
+    /// `allocate`. Stale ids are still rejected (generation check); a reader's snapshot keeps
+    /// its own allocator copy, so nothing a reader sees changes.
+    #[default]
+    Immediate,
+    /// Opt-in: a slot freed by the commit that produces epoch `E` is reusable only once the
+    /// oldest live snapshot (the current one or any a reader still holds, tracked through
+    /// `Arc` reference counts) has epoch `>= E`. A slot a pinned reader can still see live is
+    /// therefore never re-bound under it -- slot-keyed caches and derived views built from
+    /// that snapshot stay unambiguous. Costs slot-space growth while a reader is pinned
+    /// (bounded by the churn during the pin).
+    EpochRetired,
 }
 
 /// `SlotAllocator<VertexKind>`.
@@ -307,6 +334,8 @@ impl<K> Clone for SlotAllocator<K> {
         Self {
             gens: self.gens.clone(),
             free: self.free.clone(),
+            retired: self.retired.clone(),
+            retire_at: self.retire_at,
             _kind: PhantomData,
         }
     }
@@ -318,6 +347,8 @@ impl<K> SlotAllocator<K> {
         Self {
             gens: Vec::new(),
             free: Vec::new(),
+            retired: Vec::new(),
+            retire_at: None,
             _kind: PhantomData,
         }
     }
@@ -338,6 +369,8 @@ impl<K> SlotAllocator<K> {
         Self {
             gens,
             free,
+            retired: Vec::new(),
+            retire_at: None,
             _kind: PhantomData,
         }
     }
@@ -426,10 +459,47 @@ impl<K> SlotAllocator<K> {
             // so `*gen == MAX_GEN` here means the slot has just landed on its last free
             // generation: mark it dead (nothing can resolve it) but never reuse it.
             if *gen < MAX_GEN {
-                self.free.push(slot.0);
+                match self.retire_at {
+                    Some(epoch) => self.retired.push((slot.0, epoch)),
+                    None => self.free.push(slot.0),
+                }
             }
         }
         // else: retired, per the doc comment above — do not touch `gen`, do not requeue.
+    }
+
+    /// Slots freed under [`SlotReusePolicy::EpochRetired`] and not yet reusable, as
+    /// `(slot, retirement epoch)`. Not part of [`Self::free_list`]: a checkpoint written while
+    /// slots are pending records them as dead-forever (they are never reused after a reload).
+    pub fn retired_slots(&self) -> &[(u64, u64)] {
+        &self.retired
+    }
+
+    /// Make every pending slot whose retirement epoch is `<= oldest_live_epoch` reusable (in
+    /// retirement order, so the most recently retired is reused first, as with the immediate
+    /// policy). Returns how many were released. `oldest_live_epoch` must be the minimum epoch
+    /// over every snapshot a reader could still hold, including the current one.
+    pub fn release_retired(&mut self, oldest_live_epoch: u64) -> usize {
+        if self.retired.is_empty() {
+            return 0;
+        }
+        let before = self.retired.len();
+        let free = &mut self.free;
+        self.retired.retain(|&(slot, epoch)| {
+            if epoch <= oldest_live_epoch {
+                free.push(slot);
+                false
+            } else {
+                true
+            }
+        });
+        before - self.retired.len()
+    }
+
+    /// While `Some(e)`, [`Self::free`] retires slots at epoch `e` instead of making them
+    /// immediately reusable. `None` restores the immediate policy for subsequent frees.
+    pub fn set_retire_epoch(&mut self, epoch: Option<u64>) {
+        self.retire_at = epoch;
     }
 
     /// Whether slot `idx` is currently **live** — allocated, not freed, not retired.

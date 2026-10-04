@@ -1,0 +1,12 @@
+maintenance: 1000000 edges / 100000 vertices, 400 commits x 50 edge(s), 20000 one-hop probes
+configuration                           p50 us    p99 us     max us   total ms   lvls    max    1hop ns  bg(runs/applied/stale)
+every-commit (default)                  7589.8    8215.2     8589.0     3042.1      1      1       97.9  0/0/0
+tiered:4:4 (foreground)                  229.6    4278.7     6520.2      355.4      5     10      370.1  0/0/0
+deferred:8 + background full             235.2   27382.2    31096.2     1349.9      1      8      140.0  67/27/37
+deferred:8 + background tiered:4:2       228.2   26206.9    26736.1     1320.1      1      8      109.0  744/96/0
+
+slot churn: 10000 live vertices, 50 rounds x (1000 freed + 1000 minted); slots minted while pinned / after release / pending after
+immediate, no pin                   10000    10000        0
+immediate, reader pinned            10000    10000        0
+epoch-retired, no pin               11000    11000        0
+epoch-retired, reader pinned        60000    60000        0

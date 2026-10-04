@@ -67,13 +67,15 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use graphblas::Context;
 
 use crate::columns::Column;
 use crate::hyper_relation::{HyperRelation, HyperRelationError, PublishedHyperRelation, WorkingHyperRelation};
-use crate::id::{EdgeSlotAllocator, VertexSlotAllocator};
+use crate::id::{EdgeSlotAllocator, SlotReusePolicy, VertexSlotAllocator};
 use crate::level::CompactionPolicy;
+use crate::maintenance::{compact_pass, CompactionReport, Compactor, SnapshotRegistry};
 use crate::relation::{
     CommitStats, IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation,
     RelationError, StructuralRelation, WorkingIdentifiedRelation, WorkingStructuralRelation,
@@ -138,15 +140,15 @@ pub type Result<T> = std::result::Result<T, SnapshotError>;
 /// indexed by a plain `String` name here — a real catalog would replace this indexing, not
 /// the snapshot/commit mechanism itself.
 pub struct Snapshot {
-    vertex_allocator: VertexSlotAllocator,
-    edge_allocator: EdgeSlotAllocator,
-    structural: HashMap<String, PublishedStructuralRelation>,
-    identified: HashMap<String, PublishedIdentifiedRelation>,
-    hyper: HashMap<String, PublishedHyperRelation>,
-    columns: HashMap<String, Column>,
+    pub(crate) vertex_allocator: VertexSlotAllocator,
+    pub(crate) edge_allocator: EdgeSlotAllocator,
+    pub(crate) structural: HashMap<String, PublishedStructuralRelation>,
+    pub(crate) identified: HashMap<String, PublishedIdentifiedRelation>,
+    pub(crate) hyper: HashMap<String, PublishedHyperRelation>,
+    pub(crate) columns: HashMap<String, Column>,
     /// Number of commits that produced this snapshot (0 for [`Snapshot::empty`]). Stamped on
     /// every level a commit creates (`Level::epoch`, D-15').
-    epoch: u64,
+    pub(crate) epoch: u64,
 }
 
 impl fmt::Debug for Snapshot {
@@ -310,6 +312,22 @@ impl WorkingSnapshot {
         }
     }
 
+    /// Opt-in **epoch retirement** for this commit (see [`SlotReusePolicy::EpochRetired`]).
+    /// Call right after [`Snapshot::to_working`], before the mutation closure: slots retired
+    /// by earlier commits whose epoch is `<= oldest_live_epoch` become reusable, and every
+    /// slot this commit frees is retired at the epoch it will publish as. A no-op for
+    /// [`SlotReusePolicy::Immediate`]. `oldest_live_epoch` is
+    /// [`SnapshotRegistry::oldest_live_epoch`] (the current snapshot included).
+    pub fn begin_slot_retirement(&mut self, policy: SlotReusePolicy, oldest_live_epoch: u64) {
+        if policy != SlotReusePolicy::EpochRetired {
+            return;
+        }
+        self.vertex_allocator.release_retired(oldest_live_epoch);
+        self.edge_allocator.release_retired(oldest_live_epoch);
+        self.vertex_allocator.set_retire_epoch(Some(self.epoch + 1));
+        self.edge_allocator.set_retire_epoch(Some(self.epoch + 1));
+    }
+
     /// Publishes every relation in this working copy (D-33''/T-019'' publication) into a
     /// fresh, immutable, genuinely-`Sync` [`Snapshot`] — the reverse of
     /// [`Snapshot::to_working`], and the last step of [`Database::commit`]'s write lifecycle.
@@ -339,8 +357,11 @@ impl WorkingSnapshot {
     /// [`Database::commit`] calls with the database's policy. **Compaction runs here, on the
     /// committing thread, after each touched relation's new level is built** (inside each
     /// working form's `publish`); a background compactor is out of scope for Stage 2.
-    pub fn publish_with_policy(self, _ctx: &Context, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<Snapshot> {
+    pub fn publish_with_policy(mut self, _ctx: &Context, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<Snapshot> {
         let epoch = self.epoch + 1;
+        // Retirement is a per-commit mode; a published allocator never carries it.
+        self.vertex_allocator.set_retire_epoch(None);
+        self.edge_allocator.set_retire_epoch(None);
         let mut structural = HashMap::with_capacity(self.structural.len());
         for (name, rel) in self.structural {
             structural.insert(name, rel.publish(epoch, stats, policy)?);
@@ -520,7 +541,12 @@ pub struct Database {
     /// level per relation, nothing observable changes for existing callers). The design gates
     /// enabling [`CompactionPolicy::SizeTiered`] by default on P-005; until then it is opt-in
     /// via [`Database::with_policy`].
-    policy: CompactionPolicy,
+    policy: Mutex<CompactionPolicy>,
+    /// **When a freed slot may be reused** (D-05 v1). Default [`SlotReusePolicy::Immediate`].
+    slot_reuse: Mutex<SlotReusePolicy>,
+    /// Weak references to every snapshot this database published: the reader-pinning ledger
+    /// epoch retirement consults. Writer-side only; reads never touch it.
+    registry: SnapshotRegistry,
 }
 
 impl Default for Database {
@@ -538,24 +564,62 @@ impl Database {
 
     /// A fresh database with an explicit [`CompactionPolicy`].
     pub fn with_policy(policy: CompactionPolicy) -> Self {
+        let first = Arc::new(Snapshot::empty());
+        let registry = SnapshotRegistry::new();
+        registry.register(&first);
         Self {
-            current: Mutex::new(Arc::new(Snapshot::empty())),
+            current: Mutex::new(first),
             ctx: Context::new(),
-            policy,
+            policy: Mutex::new(policy),
+            slot_reuse: Mutex::new(SlotReusePolicy::Immediate),
+            registry,
         }
+    }
+
+    /// A fresh database with an explicit compaction policy and slot-reuse policy. Use this
+    /// (rather than [`Self::set_slot_reuse`] later) to opt into epoch retirement from the
+    /// start.
+    pub fn with_options(policy: CompactionPolicy, slot_reuse: SlotReusePolicy) -> Self {
+        let db = Self::with_policy(policy);
+        db.set_slot_reuse(slot_reuse);
+        db
+    }
+
+    /// The slot-reuse policy every commit applies.
+    pub fn slot_reuse(&self) -> SlotReusePolicy {
+        *self.slot_reuse.lock().expect("policy lock poisoned")
+    }
+
+    /// Change the slot-reuse policy for subsequent commits. Slots already pending retirement
+    /// stay pending until a later commit under `EpochRetired` releases them; switching back to
+    /// `Immediate` leaves them pending (they are never lost, only delayed).
+    pub fn set_slot_reuse(&self, slot_reuse: SlotReusePolicy) {
+        *self.slot_reuse.lock().expect("policy lock poisoned") = slot_reuse;
+    }
+
+    /// The oldest epoch any reader can still observe: the minimum over the current snapshot
+    /// and every earlier one some reader still holds an `Arc` to.
+    pub fn oldest_live_epoch(&self) -> u64 {
+        self.registry.oldest_live_epoch().unwrap_or_else(|| self.read().epoch())
+    }
+
+    /// How many distinct published snapshots are alive (the current one included): 1 means no
+    /// reader is pinning anything older.
+    pub fn live_snapshots(&self) -> usize {
+        self.registry.live_snapshots()
     }
 
     /// The compaction policy every commit applies.
     pub fn policy(&self) -> CompactionPolicy {
-        self.policy
+        *self.policy.lock().expect("policy lock poisoned")
     }
 
     /// Change the compaction policy for subsequent commits. Switching to `EveryCommit` makes
     /// the next commit that touches a relation fully compact it (a relation with several
     /// levels and no changes is compacted too, since `EveryCommit`'s reuse rule requires a
     /// single level).
-    pub fn set_policy(&mut self, policy: CompactionPolicy) {
-        self.policy = policy;
+    pub fn set_policy(&self, policy: CompactionPolicy) {
+        *self.policy.lock().expect("policy lock poisoned") = policy;
     }
 
     /// Returns the current snapshot, shared. O(1): a `Mutex`-protected `Arc::clone`, not a
@@ -617,11 +681,55 @@ impl Database {
         let current = self.read();
         let mut working = current.to_working();
         drop(current);
+        let (policy, slot_reuse) = (self.policy(), self.slot_reuse());
+        if slot_reuse == SlotReusePolicy::EpochRetired {
+            working.begin_slot_retirement(slot_reuse, self.oldest_live_epoch());
+        }
         mutate(&mut working)?;
-        let published = working.publish_with_policy(&self.ctx, &mut stats, self.policy)?;
+        let published = Arc::new(working.publish_with_policy(&self.ctx, &mut stats, policy)?);
+        self.registry.register(&published);
         let mut guard = self.current.lock().expect("snapshot lock poisoned");
-        *guard = Arc::new(published);
+        *guard = published;
         Ok(stats)
+    }
+
+    /// **Opt-in compaction off the commit path.** Plans `policy`'s merges against the current
+    /// snapshot in Rust with no lock held, then publishes a snapshot with the merged levels
+    /// spliced in (same epoch, same logical content; readers pinned on older snapshots are
+    /// unaffected and keep the replaced levels alive until they drop). Merges a concurrent
+    /// commit invalidated are discarded (reported as `merges_stale`). Safe to call from any
+    /// thread concurrently with commits and reads.
+    ///
+    /// `CompactionPolicy::EveryCommit` here means *full compaction* of every multi-level list.
+    pub fn compact_with(&self, policy: CompactionPolicy) -> Result<CompactionReport> {
+        compact_pass(
+            || self.read(),
+            |expected, next| {
+                let mut guard = self.current.lock().expect("snapshot lock poisoned");
+                if Arc::ptr_eq(&guard, expected) {
+                    self.registry.register(&next);
+                    *guard = next;
+                    true
+                } else {
+                    false
+                }
+            },
+            policy,
+        )
+    }
+
+    /// Full compaction of every relation: [`Self::compact_with`]`(EveryCommit)`.
+    pub fn compact(&self) -> Result<CompactionReport> {
+        self.compact_with(CompactionPolicy::EveryCommit)
+    }
+
+    /// Start a background [`Compactor`] that runs [`Self::compact_with`]`(policy)` every
+    /// `interval` (and on [`Compactor::wake`]). It holds only a `Weak` reference: dropping the
+    /// last `Arc<Database>` ends the thread. Pair with [`CompactionPolicy::Deferred`] so
+    /// commits stay O(changes).
+    pub fn spawn_compactor(self: &Arc<Self>, policy: CompactionPolicy, interval: Duration) -> Compactor {
+        let weak = Arc::downgrade(self);
+        Compactor::spawn(interval, move || weak.upgrade().map(|db| db.compact_with(policy)))
     }
 }
 
@@ -2974,7 +3082,7 @@ mod tests {
     /// no accessor may report it.
     #[test]
     fn newer_tombstone_shadows_older_add_across_the_full_read_api_then_compaction_agrees() {
-        let mut db = Database::with_policy(EQUAL_SIZES_ONLY);
+        let db = Database::with_policy(EQUAL_SIZES_ONLY);
         let ctx = Context::new();
         let mut ids = Vec::new();
         db.commit(|w| {
@@ -3114,7 +3222,7 @@ mod tests {
     /// level's add -- and the read API must keep honouring it; a full compaction drops it.
     #[test]
     fn partial_compaction_keeps_a_shadowing_tombstone_full_compaction_drops_it() {
-        let mut db = Database::with_policy(EQUAL_SIZES_ONLY);
+        let db = Database::with_policy(EQUAL_SIZES_ONLY);
         let ctx = Context::new();
         let mut ids = Vec::new();
         db.commit(|w| {
@@ -3255,7 +3363,7 @@ mod tests {
         let vertices: u64 = (edges / 10).max(1024);
         let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
         let pct = |g: std::time::Duration, t: std::time::Duration| 100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12);
-        let mut db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 });
+        let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 });
         let ctx = Context::new();
         let mut ids = Vec::with_capacity(vertices as usize);
         db.commit(|w| {
@@ -3415,7 +3523,7 @@ mod tests {
         // resampled under a policy that cannot merge (`min_levels: 1000`, the test's own 8 is
         // never reached either) so it has the same shape; the full-merge commit under
         // `EveryCommit`, as measured. Each adds an edge not yet present.
-        let mut resample_edge = |policy: CompactionPolicy| {
+        let resample_edge = |policy: CompactionPolicy| {
             db.set_policy(policy);
             let t = std::time::Instant::now();
             let st = db
@@ -3602,7 +3710,7 @@ mod tests {
     /// `mxv` path and a full compaction agree with every answer.
     #[test]
     fn column_reads_over_transposed_levels_apply_newest_wins_under_tiering() {
-        let mut db = Database::with_policy(EQUAL_SIZES_ONLY);
+        let db = Database::with_policy(EQUAL_SIZES_ONLY);
         let ctx = Context::new();
         let mut ids = Vec::new();
         db.commit(|w| {

@@ -138,6 +138,7 @@ impl Config {
             CompactionPolicy::SizeTiered { fanout, min_levels } => {
                 format!("SizeTiered{{fanout:{fanout},min_levels:{min_levels}}}")
             }
+            CompactionPolicy::Deferred { max_levels } => format!("Deferred{{max_levels:{max_levels}}}"),
         }
     }
 }

@@ -18,9 +18,10 @@ use std::time::{Duration, Instant};
 
 use nodus_core::snapshot::{Snapshot as CoreSnapshot, WorkingSnapshot};
 use nodus_core::{
-    Column, CommitStats, CompactionPolicy, Context, EdgeId, EdgeSlotAllocator, HyperRelation, IdentifiedRelation,
-    StructuralRelation, Value, VertexId, VertexSlotAllocator,
+    Column, CommitStats, CompactionPolicy, CompactionReport, Compactor, Context, EdgeId, EdgeSlotAllocator, HyperRelation,
+    IdentifiedRelation, SlotReusePolicy, SnapshotRegistry, StructuralRelation, Value, VertexId, VertexSlotAllocator,
 };
+use nodus_core::maintenance::compact_pass;
 use nodus_store::{CheckpointStore, Log, LogConfig, MemoryLimit, Recovery, RecoveryMode, RecoveryOutcome, RecoveryPlan};
 
 use crate::error::{Error, Result};
@@ -60,6 +61,10 @@ struct Inner {
     writer_busy: Mutex<bool>,
     writer_cv: Condvar,
     policy: Mutex<CompactionPolicy>,
+    /// Opt-in epoch retirement of freed slots; see [`SlotReusePolicy`].
+    slot_reuse: Mutex<SlotReusePolicy>,
+    /// Reader-pinning ledger (weak refs to every published snapshot) epoch retirement reads.
+    registry: SnapshotRegistry,
     ctx: Context,
     /// Write-ahead log state; `None` for an in-memory database, and while a durable
     /// database is still replaying its log on open.
@@ -70,6 +75,24 @@ struct Inner {
     /// Set (with a reason) once the database can no longer guarantee that memory matches the
     /// log; see [`Error::NeedsReopen`].
     failed: Mutex<Option<String>>,
+}
+
+/// One compaction pass over `inner`'s current snapshot (plan off-lock, compare-and-swap).
+fn compact_inner(inner: &Arc<Inner>, policy: CompactionPolicy) -> std::result::Result<CompactionReport, nodus_core::SnapshotError> {
+    compact_pass(
+        || Arc::clone(&inner.current.lock().expect("snapshot lock poisoned")),
+        |expected, next| {
+            let mut guard = inner.current.lock().expect("snapshot lock poisoned");
+            if Arc::ptr_eq(&guard, expected) {
+                inner.registry.register(&next);
+                *guard = next;
+                true
+            } else {
+                false
+            }
+        },
+        policy,
+    )
 }
 
 impl Inner {
@@ -100,6 +123,13 @@ impl Inner {
         self.writer_cv.notify_one();
     }
 
+    /// Makes `published` the current snapshot and records it in the reader-epoch ledger.
+    fn install(&self, published: CoreSnapshot) {
+        let published = Arc::new(published);
+        self.registry.register(&published);
+        *self.current.lock().expect("snapshot lock poisoned") = published;
+    }
+
     fn begin_txn(self: &Arc<Self>, recording: bool) -> WriteTxn {
         let base = Snapshot::from_arc(Arc::clone(&self.current.lock().expect("snapshot lock poisoned")));
         let core = base.core();
@@ -107,9 +137,15 @@ impl Inner {
         let identified: Vec<String> = core.identified_iter().map(|(n, _)| n.to_string()).collect();
         let hyper: Vec<String> = core.hyper_iter().map(|(n, _)| n.to_string()).collect();
         let columns: Vec<String> = core.column_iter().map(|(n, _)| n.to_string()).collect();
+        let mut working = core.to_working();
+        let slot_reuse = *self.slot_reuse.lock().expect("policy lock poisoned");
+        if slot_reuse == SlotReusePolicy::EpochRetired {
+            let oldest = self.registry.oldest_live_epoch().unwrap_or_else(|| core.epoch());
+            working.begin_slot_retirement(slot_reuse, oldest);
+        }
         WriteTxn {
             db: Arc::clone(self),
-            working: Some(core.to_working()),
+            working: Some(working),
             structural,
             identified,
             hyper,
@@ -151,14 +187,19 @@ impl Default for Database {
 
 impl Database {
     fn from_core(snapshot: CoreSnapshot, policy: CompactionPolicy, ctx: Context) -> Self {
+        let first = Arc::new(snapshot);
+        let registry = SnapshotRegistry::new();
+        registry.register(&first);
         Database {
             inner: Arc::new(Inner {
                 owner_pid: std::process::id(),
                 pid_source: std::process::id,
-                current: Mutex::new(Arc::new(snapshot)),
+                current: Mutex::new(first),
                 writer_busy: Mutex::new(false),
                 writer_cv: Condvar::new(),
                 policy: Mutex::new(policy),
+                slot_reuse: Mutex::new(SlotReusePolicy::Immediate),
+                registry,
                 ctx,
                 wal: Mutex::new(None),
                 durable: AtomicBool::new(false),
@@ -306,7 +347,7 @@ impl Database {
             let working = rebuild_from_ops(&self.inner, &ops)?;
             let policy = *self.inner.policy.lock().expect("policy lock poisoned");
             let published = working.publish_with_policy(&self.inner.ctx, &mut CommitStats::default(), policy)?;
-            *self.inner.current.lock().expect("snapshot lock poisoned") = Arc::new(published);
+            self.inner.install(published);
             Ok(())
         })();
         self.inner.release_writer();
@@ -371,6 +412,54 @@ impl Database {
             panic!("{e}");
         }
         *self.inner.policy.lock().expect("policy lock poisoned") = policy;
+    }
+
+    /// The slot-reuse policy every commit applies (default [`SlotReusePolicy::Immediate`]).
+    pub fn slot_reuse(&self) -> SlotReusePolicy {
+        if let Err(e) = self.check_fork() {
+            panic!("{e}");
+        }
+        *self.inner.slot_reuse.lock().expect("policy lock poisoned")
+    }
+
+    /// Opt in to (or out of) epoch retirement of freed slots for subsequent commits: with
+    /// [`SlotReusePolicy::EpochRetired`] a freed slot is not reused until no snapshot a reader
+    /// still holds can see it live. Slots already pending stay pending until a later
+    /// `EpochRetired` commit releases them. Panics on inherited child use.
+    pub fn set_slot_reuse(&self, slot_reuse: SlotReusePolicy) {
+        if let Err(e) = self.check_fork() {
+            panic!("{e}");
+        }
+        *self.inner.slot_reuse.lock().expect("policy lock poisoned") = slot_reuse;
+    }
+
+    /// The number of distinct published snapshots still alive, the current one included. `1`
+    /// means no reader is pinning an older one.
+    pub fn live_snapshots(&self) -> usize {
+        self.inner.registry.live_snapshots()
+    }
+
+    /// One compaction pass **off the commit path**: plan `policy`'s merges against the current
+    /// snapshot with no lock held, then publish a same-epoch, same-content snapshot with the
+    /// merged levels spliced in. Reads, pinned snapshots and open transactions are unaffected;
+    /// merges a concurrent commit invalidated are discarded. [`CompactionPolicy::EveryCommit`]
+    /// means full compaction. Pair with [`CompactionPolicy::Deferred`] to keep commits cheap.
+    pub fn compact_with(&self, policy: CompactionPolicy) -> Result<CompactionReport> {
+        self.check_fork()?;
+        Ok(compact_inner(&self.inner, policy)?)
+    }
+
+    /// Full compaction of every relation ([`Database::compact_with`] with `EveryCommit`).
+    pub fn compact(&self) -> Result<CompactionReport> {
+        self.compact_with(CompactionPolicy::EveryCommit)
+    }
+
+    /// Start a background [`Compactor`] running [`Database::compact_with`]`(policy)` every
+    /// `interval` (and on [`Compactor::wake`]). It holds only a weak reference to the database
+    /// state and ends when the last handle drops.
+    pub fn spawn_compactor(&self, policy: CompactionPolicy, interval: std::time::Duration) -> Compactor {
+        let weak = Arc::downgrade(&self.inner);
+        Compactor::spawn(interval, move || weak.upgrade().map(|inner| compact_inner(&inner, policy)))
     }
 
     /// S-01: [`Error::ForkUnsafe`] if this process is not the one that opened the database
@@ -790,7 +879,7 @@ impl WriteTxn {
         let Some(wal) = guard.as_mut() else {
             drop(guard);
             let published = working.publish_with_policy(&db.ctx, &mut stats, policy)?;
-            *db.current.lock().expect("snapshot lock poisoned") = Arc::new(published);
+            db.install(published);
             return Ok(stats);
         };
         db.refuse_if_failed()?;
@@ -803,7 +892,7 @@ impl WriteTxn {
         }
         if self.ops.is_empty() {
             let published = working.publish_with_policy(&db.ctx, &mut stats, policy)?;
-            *db.current.lock().expect("snapshot lock poisoned") = Arc::new(published);
+            db.install(published);
             return Ok(stats);
         }
         let body = encode_ops(&self.ops);
@@ -820,7 +909,7 @@ impl WriteTxn {
         // Durable from here on. Publishing may fail; the log is already the truth.
         match publish_attempt(&db, working, policy, &mut stats) {
             Ok(published) => {
-                *db.current.lock().expect("snapshot lock poisoned") = Arc::new(published);
+                db.install(published);
                 Ok(stats)
             }
             Err(first) => {
@@ -830,7 +919,7 @@ impl WriteTxn {
                     .and_then(|w| publish_attempt(&db, w, policy, &mut retry_stats));
                 match retried {
                     Ok(published) => {
-                        *db.current.lock().expect("snapshot lock poisoned") = Arc::new(published);
+                        db.install(published);
                         Ok(retry_stats)
                     }
                     Err(second) => {

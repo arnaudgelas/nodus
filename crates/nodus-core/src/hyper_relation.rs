@@ -93,7 +93,7 @@ use std::sync::Arc;
 use graphblas::{ops, Context, GraphBlasError, Matrix, Vector};
 
 use crate::id::{EdgeId, EdgeSlotAllocator, Slot, StaleId, VertexId, VertexSlotAllocator};
-use crate::level::{levels_col, levels_row, CommitStats, CompactionPolicy, Level, WorkingLevels};
+use crate::level::{levels_col, levels_row, CommitStats, CompactionPolicy, Level, LevelMerge, WorkingLevels};
 use crate::relation::RelationError;
 
 /// Errors from hyper-relation operations.
@@ -496,6 +496,7 @@ impl HyperRelation {
 /// `Sync` for free (`HashMap<String, Vec<Arc<Level<bool>>>>`, `Vec<String>`, `u64`); no
 /// database-wide lock exists -- see [`crate::relation::PublishedStructuralRelation`]'s doc
 /// comment for why the earlier one was removed.
+#[derive(Clone)]
 pub struct PublishedHyperRelation {
     role_levels: HashMap<String, Vec<Arc<Level<bool>>>>,
     role_order: Vec<String>,
@@ -522,6 +523,53 @@ impl PublishedHyperRelation {
     /// The level list of `role`, newest first, or `None` if `role` isn't declared here.
     pub fn role_levels(&self, role: &str) -> Option<&[Arc<Level<bool>>]> {
         self.role_levels.get(role).map(Vec::as_slice)
+    }
+
+    /// Plan, per role, the merges `policy` would perform over that role's levels, off the
+    /// commit path (see [`crate::level::plan_level_merges`]). Roles with nothing to merge are
+    /// omitted. Holds no lock; does not modify `self`.
+    pub fn plan_compaction(&self, policy: CompactionPolicy) -> std::result::Result<Vec<(String, Vec<LevelMerge>)>, RelationError> {
+        let mut out = Vec::new();
+        for role in &self.role_order {
+            let merges = crate::level::plan_level_merges(&self.role_levels[role], self.vertex_capacity, self.edge_capacity, policy)?;
+            if !merges.is_empty() {
+                out.push((role.clone(), merges));
+            }
+        }
+        Ok(out)
+    }
+
+    /// This relation with the per-role `merges` applied by identity, or `None` if none still
+    /// applies. Returns `(relation, applied, stale)`.
+    pub(crate) fn with_merges(&self, merges: &[(String, Vec<LevelMerge>)]) -> Option<(Self, u32, u32)> {
+        let mut role_levels = self.role_levels.clone();
+        let (mut applied, mut stale) = (0, 0);
+        for (role, m) in merges {
+            let Some(current) = self.role_levels.get(role) else {
+                stale += m.len() as u32;
+                continue;
+            };
+            match crate::level::apply_level_merges(current, m) {
+                Some(a) => {
+                    applied += a.applied;
+                    stale += a.stale;
+                    role_levels.insert(role.clone(), a.levels);
+                }
+                None => stale += m.len() as u32,
+            }
+        }
+        (applied > 0).then(|| {
+            (
+                Self {
+                    role_levels,
+                    role_order: self.role_order.clone(),
+                    vertex_capacity: self.vertex_capacity,
+                    edge_capacity: self.edge_capacity,
+                },
+                applied,
+                stale,
+            )
+        })
     }
 
     fn levels(&self, role: &str) -> Result<&[Arc<Level<bool>>]> {

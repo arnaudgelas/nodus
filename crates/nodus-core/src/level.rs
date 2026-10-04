@@ -1079,6 +1079,21 @@ pub enum CompactionPolicy {
         /// How many comparable adjacent levels must coexist before they are merged. At least 2.
         min_levels: usize,
     },
+    /// **Opt-in: commits never compact; a background compactor does.** A commit publishes its
+    /// new level and leaves the list alone, so commit cost is O(changes) with no merge on the
+    /// committing thread. Compaction is requested separately -- `Database::compact_with`,
+    /// or a background `Compactor` -- as a Rust merge producing a *new* level that replaces
+    /// its inputs in a later snapshot (readers keep the inputs alive through their `Arc`s).
+    ///
+    /// `max_levels` is **backpressure over the level count** (guardrail 2: a count of levels,
+    /// never of pending changes): if a commit would leave a relation with more than
+    /// `max_levels` levels, that commit merges the whole list (the `EveryCommit` behaviour),
+    /// so read amplification and per-level memory stay bounded even if the compactor stalls.
+    /// `max_levels >= 2`; see [`Self::deferred`].
+    Deferred {
+        /// Level count above which a commit falls back to a foreground full merge.
+        max_levels: usize,
+    },
 }
 
 impl CompactionPolicy {
@@ -1091,12 +1106,19 @@ impl CompactionPolicy {
         CompactionPolicy::SizeTiered { fanout, min_levels }
     }
 
+    /// A validated [`CompactionPolicy::Deferred`]. Panics if `max_levels < 2`.
+    pub fn deferred(max_levels: usize) -> Self {
+        assert!(max_levels >= 2, "Deferred: max_levels must be >= 2");
+        CompactionPolicy::Deferred { max_levels }
+    }
+
     /// Given the sizes of a relation's levels, **newest first**, the index range of the run
     /// to merge next, or `None` if the list is stable under this policy. Pure function of the
     /// sizes; the caller loops until `None` (see [`WorkingLevels::publish`]).
     pub fn next_merge(&self, sizes: &[u64]) -> Option<std::ops::Range<usize>> {
         match *self {
             CompactionPolicy::EveryCommit => (sizes.len() >= 2).then_some(0..sizes.len()),
+            CompactionPolicy::Deferred { max_levels } => (sizes.len() > max_levels.max(2)).then_some(0..sizes.len()),
             CompactionPolicy::SizeTiered { fanout, min_levels } => {
                 let min_levels = min_levels.max(2);
                 for i in 0..sizes.len() {
@@ -1399,7 +1421,7 @@ impl<V: LevelValue> WorkingLevels<V> {
                 CompactionPolicy::EveryCommit => {
                     self.base.len() == 1 && self.base[0].nrows == self.nrows && self.base[0].ncols == self.ncols
                 }
-                CompactionPolicy::SizeTiered { .. } => true,
+                CompactionPolicy::SizeTiered { .. } | CompactionPolicy::Deferred { .. } => true,
             };
             if reusable {
                 return Ok(PublishedLevels {
@@ -1472,6 +1494,110 @@ impl<V: LevelValue> WorkingLevels<V> {
 
         Ok(PublishedLevels { levels, merged: true })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Off-commit-path compaction (opt-in): plan a merge against a published level list, apply
+// it to whatever list is current later.
+// ---------------------------------------------------------------------------
+
+/// One merge a background compaction performed against a published level list: the `inputs`
+/// run (newest first, contiguous), whether older levels lay beneath the run, and the `merged`
+/// level that replaces it.
+///
+/// A merge is **applied by identity** ([`apply_level_merges`]): it replaces `inputs` only in a
+/// list that still holds exactly those `Arc`s, contiguously and with the same
+/// "older levels remain" status. A commit that touched any input in the meantime (a tiered or
+/// backpressure merge) makes the merge *stale* and it is discarded, never forced -- the merged
+/// level has the same logical content as its inputs, so dropping it is always safe.
+pub struct LevelMerge<V: LevelValue = bool> {
+    inputs: Vec<Arc<Level<V>>>,
+    older_levels_remain: bool,
+    merged: Arc<Level<V>>,
+}
+
+impl<V: LevelValue> LevelMerge<V> {
+    /// The levels this merge replaces, newest first.
+    pub fn inputs(&self) -> &[Arc<Level<V>>] {
+        &self.inputs
+    }
+
+    /// The level that replaces them.
+    pub fn merged(&self) -> &Arc<Level<V>> {
+        &self.merged
+    }
+}
+
+/// Run `policy`'s merges over `levels` (newest first) **in Rust, holding no lock** and without
+/// touching the input levels. Returns the merges in the order they must be applied (a
+/// cascade's later merges consume earlier merged levels); empty if the list is stable under
+/// `policy`. Merged levels are emitted at `nrows x ncols` (the relation's capacity at planning
+/// time) and stamped with the newest input epoch, so a merged level never claims an epoch
+/// beyond the snapshot it was planned against.
+pub fn plan_level_merges<V: LevelValue>(
+    levels: &[Arc<Level<V>>],
+    nrows: u64,
+    ncols: u64,
+    policy: CompactionPolicy,
+) -> Result<Vec<LevelMerge<V>>> {
+    let mut list: Vec<Arc<Level<V>>> = levels.to_vec();
+    let mut out = Vec::new();
+    loop {
+        let sizes: Vec<u64> = list.iter().map(|l| l.size()).collect();
+        let Some(run) = policy.next_merge(&sizes) else {
+            break;
+        };
+        let older_levels_remain = run.end < list.len();
+        let inputs: Vec<Arc<Level<V>>> = list[run.clone()].to_vec();
+        let epoch = inputs.iter().map(|l| l.epoch()).max().unwrap_or(0);
+        let csr = {
+            let views: Vec<LevelInput<'_, V>> = inputs.iter().map(|l| LevelInput::from_level(l)).collect();
+            merge_levels(&views, nrows, ncols, epoch, older_levels_remain)
+        };
+        debug_assert!(older_levels_remain || csr.tomb_nnz() == 0, "full compaction leaves no tombstones");
+        let merged = Arc::new(Level::from_arenas(Level::arenas_from_csr(&csr)?)?);
+        list.splice(run, std::iter::once(Arc::clone(&merged)));
+        out.push(LevelMerge { inputs, older_levels_remain, merged });
+    }
+    Ok(out)
+}
+
+/// What [`apply_level_merges`] did to one level list.
+pub struct AppliedMerges<V: LevelValue = bool> {
+    /// The new list, newest first.
+    pub levels: Vec<Arc<Level<V>>>,
+    /// Merges spliced in.
+    pub applied: u32,
+    /// Merges discarded because a commit changed their inputs after planning.
+    pub stale: u32,
+}
+
+/// Apply planned `merges` to `current` (newest first): each merge whose inputs are still a
+/// contiguous run of `current`, with the same older-levels status, is spliced in; the rest are
+/// stale. `None` if none applied (nothing to publish). Levels newer than a run -- commits
+/// since planning -- are kept untouched.
+pub fn apply_level_merges<V: LevelValue>(
+    current: &[Arc<Level<V>>],
+    merges: &[LevelMerge<V>],
+) -> Option<AppliedMerges<V>> {
+    let mut list: Vec<Arc<Level<V>>> = current.to_vec();
+    let (mut applied, mut stale) = (0u32, 0u32);
+    for m in merges {
+        let n = m.inputs.len();
+        let pos = if list.len() < n {
+            None
+        } else {
+            (0..=list.len() - n).find(|&i| list[i..i + n].iter().zip(&m.inputs).all(|(a, b)| Arc::ptr_eq(a, b)))
+        };
+        match pos {
+            Some(i) if (i + n < list.len()) == m.older_levels_remain => {
+                list.splice(i..i + n, std::iter::once(Arc::clone(&m.merged)));
+                applied += 1;
+            }
+            _ => stale += 1,
+        }
+    }
+    (applied > 0).then_some(AppliedMerges { levels: list, applied, stale })
 }
 
 impl WorkingLevels<bool> {

@@ -14,6 +14,7 @@ pub mod columns;
 pub mod hyper_relation;
 pub mod id;
 pub mod level;
+pub mod maintenance;
 pub mod relation;
 pub mod snapshot;
 pub mod traversal;
@@ -22,9 +23,10 @@ pub use check::{CheckReport, Violation, ViolationKind};
 pub use columns::{Column, ColumnKind, Value};
 pub use hyper_relation::{HyperRelation, HyperRelationError, PublishedHyperRelation, WorkingHyperRelation};
 pub use id::{
-    EdgeId, EdgeKind, EdgeSlotAllocator, Id, IdError, Slot, SlotAllocator, StaleId, VertexId,
+    EdgeId, EdgeKind, EdgeSlotAllocator, Id, IdError, Slot, SlotAllocator, SlotReusePolicy, StaleId, VertexId,
     VertexKind, VertexSlotAllocator, MAX_GEN, MAX_SLOT,
 };
+pub use maintenance::{CompactionPlan, CompactionReport, Compactor, CompactorStats, SnapshotRegistry};
 pub use level::{CompactionPolicy, Level, LevelCsr, LevelValue, WorkingLevels};
 pub use relation::{
     CommitStats, EdgeIdRaw, IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation,

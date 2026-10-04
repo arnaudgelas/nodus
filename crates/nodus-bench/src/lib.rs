@@ -34,6 +34,7 @@ pub mod gen;
 pub mod hyperfmt;
 pub mod hyperpath;
 pub mod load;
+pub mod maintenance;
 pub mod memory;
 pub mod meter;
 pub mod readpath;

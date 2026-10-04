@@ -157,6 +157,18 @@ An implementation that needs to break one must stop and raise it, not work aroun
   plus the O(nnz) copy (readers are never blocked: the guard that once excluded them is gone). Measure commit latency at 10⁷–10⁸ edges.
 - **Stage 2 (if P-005 shows OLTP-like writes):** enable size-tiered compaction and the
   tombstone read path. No redesign; a policy change plus the newest-wins read loop.
+- **Opt-in maintenance (built, default unchanged):** `CompactionPolicy::Deferred { max_levels }`
+  makes commits O(changes) and leaves merging to `Database::compact_with` / a background
+  `Compactor`. A compaction is planned in Rust against an immutable snapshot with no lock held,
+  then applied by `Arc` identity to whatever snapshot is current (same epoch, same logical
+  content); a merge whose inputs a later commit already merged is discarded as stale. `max_levels`
+  is level-count backpressure (a commit over the bound merges the list itself), not a
+  changes knob. `SlotReusePolicy::EpochRetired` implements section 3: a freed slot is reusable
+  only once the oldest snapshot any reader still holds (weak-ref ledger, `SnapshotRegistry`) is
+  at least as new as the commit that freed it. Known limit: slots pending retirement are not in
+  `free_list()`, so a checkpoint written while some are pending records them dead-forever.
+  Oracle-differential coverage (pins verified against their own model) is
+  `crates/nodus-oracle/tests/maintenance.rs`; measurements are in `docs/measurements/maintenance/`.
 
 ### Costs this design does not hide
 
