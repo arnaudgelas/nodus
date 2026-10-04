@@ -67,7 +67,7 @@ frontier operators are 40-80 % gather on small data and hub-dominated on tags-SO
 incident-hyperedge count of a hub, not the result size: 16 ms for a 353-vertex result); a slot-level
 dedup path would be 1.6-4.7x faster than the `HashSet<VertexId>` path (a bound, not an engine feature;
 binary relations got 5-13x from their slot path); (3) **role AND is 88-95 % gather** (HashSet of `EdgeId`)
-and 12-26x slower than the raw intersection; (4) the guarded matrix form is 50-320x slower than the
+and 3.5-30x slower than the raw intersection (12.6x on tags-SO); (4) the guarded matrix form is 50-320x slower than the
 frontier form wherever it is allowed, and the guard refuses it at SO scale as designed. Frontier vs
 hyper-expand differences within a column are the same code path, i.e. noise: expect +-10-30 % (more at
 Enron/contacts-HS where the spread is 10x). Memory model, hyper 1-role incidence, exact to the byte
