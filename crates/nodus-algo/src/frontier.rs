@@ -254,6 +254,11 @@ impl Visited {
         self.cap = cap;
     }
 
+    /// Heap bytes held (capacities).
+    fn bytes(&self) -> usize {
+        8 * (self.table.capacity() + self.words.capacity()) + 4 * self.used.capacity()
+    }
+
     fn clear(&mut self) {
         if self.dense {
             self.words.iter_mut().for_each(|w| *w = 0);
@@ -270,6 +275,7 @@ impl Visited {
         (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (self.table.len() - 1)
     }
 
+    #[cfg(test)]
     #[inline]
     fn contains(&self, i: u64) -> bool {
         if self.dense {
@@ -383,11 +389,45 @@ impl Scratch {
         Scratch::default()
     }
 
+    /// Heap bytes this scratch currently retains (capacities, not lengths).
+    pub fn retained_bytes(&self) -> usize {
+        self.mask.bytes()
+            + self.step.bytes()
+            + self.result_mask.bytes()
+            + 8 * (self.frontier.capacity() + self.next.capacity() + self.row.capacity() + self.result.capacity())
+    }
+
     fn reset_mask(&mut self, cap: u64) {
         self.mask.begin(cap);
         self.result_mask.begin(cap);
         self.step.begin(cap);
     }
+}
+
+/// The most heap a thread keeps in its pooled [`Scratch`] between calls. A scratch that grew
+/// past this (a dense bitmap over > ~33M slots, or a huge frontier buffer) is dropped after
+/// the call, which is exactly the pre-pool behaviour (a fresh `Scratch` per call), so the
+/// pool can never pin more than this per thread.
+pub const POOLED_SCRATCH_MAX_BYTES: usize = 4 << 20;
+
+thread_local! {
+    /// At most one idle scratch per thread. It is *taken* for the duration of a call, so a
+    /// re-entrant call on the same thread simply builds a fresh one: no aliasing, no
+    /// `RefCell` borrow that could panic. Nothing in it refers to a snapshot or relation
+    /// (only slot numbers and capacities, reset by `begin` at the start of each call).
+    static POOL: std::cell::Cell<Option<Box<Scratch>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with a pooled per-thread [`Scratch`]. Retained size is capped at
+/// [`POOLED_SCRATCH_MAX_BYTES`]; an oversized scratch is dropped, an errored/panicking call
+/// simply never returns its scratch (the next call builds a new one).
+pub fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
+    let mut sc = POOL.try_with(std::cell::Cell::take).ok().flatten().unwrap_or_default();
+    let r = f(&mut sc);
+    if sc.retained_bytes() <= POOLED_SCRATCH_MAX_BYTES {
+        let _ = POOL.try_with(|p| p.set(Some(sc)));
+    }
+    r
 }
 
 #[inline]
@@ -562,13 +602,19 @@ pub fn reach_slots(
             }
         }
         MaxHops::Unbounded => {
+            // The closure keeps ONE visited set across every hop (promoted to a dense bitmap
+            // once, when the frontier gets large, and never cleared mid-call). A new vertex is
+            // admitted by `mask.insert` alone: that already dedups within a step and against
+            // earlier steps, so the per-step dedup set (and its O(cap/64) clear every hop
+            // once dense) and the result mask are not needed -- a vertex enters `next` at most
+            // once over the whole call, hence `result` at most once. Sources are in `mask`
+            // up front, so they never re-enter (the documented `min > 0` under-count).
             for &s in &scratch.frontier.clone() {
                 scratch.mask.insert(s);
             }
             let mut step = 0usize;
             loop {
                 step += 1;
-                scratch.step.begin(cap);
                 let mut frontier = std::mem::take(&mut scratch.frontier);
                 let mut next = std::mem::take(&mut scratch.next);
                 next.clear();
@@ -581,8 +627,7 @@ pub fn reach_slots(
                             e.expand_slot(verts, v, &mut row)?;
                         }
                         for &w in &row {
-                            // Per-step dedup, then the visited mask (the closure).
-                            if scratch.step.insert(w) && !scratch.mask.contains(w) {
+                            if scratch.mask.insert(w) {
                                 next.push(w);
                             }
                         }
@@ -597,14 +642,7 @@ pub fn reach_slots(
                     break;
                 }
                 if step >= min {
-                    for &w in &next {
-                        if scratch.result_mask.insert(w) {
-                            scratch.result.push(w);
-                        }
-                    }
-                }
-                for &w in &next {
-                    scratch.mask.insert(w);
+                    scratch.result.extend_from_slice(&next);
                 }
                 std::mem::swap(&mut frontier, &mut next);
                 scratch.frontier = frontier;
@@ -705,5 +743,34 @@ mod visited_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    /// The pool keeps a small scratch (so reuse is real) and drops one past the cap.
+    #[test]
+    fn pool_retains_small_and_drops_oversized() {
+        with_scratch(|s| s.frontier.reserve(1024));
+        assert!(with_scratch(|s| s.frontier.capacity() >= 1024), "small scratch should be reused");
+        with_scratch(|s| s.frontier.reserve(POOLED_SCRATCH_MAX_BYTES / 8 + 1));
+        with_scratch(|s| {
+            assert!(s.retained_bytes() <= POOLED_SCRATCH_MAX_BYTES, "oversized scratch was pooled");
+        });
+    }
+
+    /// Re-entrancy: a nested call gets its own scratch rather than aliasing the outer one.
+    #[test]
+    fn nested_calls_do_not_alias() {
+        with_scratch(|outer| {
+            outer.frontier.push(7);
+            with_scratch(|inner| {
+                assert!(inner.frontier.is_empty());
+                inner.frontier.push(9);
+            });
+            assert_eq!(outer.frontier, vec![7]);
+        });
     }
 }

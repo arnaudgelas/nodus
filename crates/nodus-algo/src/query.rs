@@ -39,7 +39,7 @@ use nodus_core::traversal::{self, Direction, MaxHops, StructuralExpand};
 
 use crate::comembership;
 use crate::error::{QueryError, Result};
-use crate::frontier::{self, Expander, Scratch};
+use crate::frontier::{self, Expander};
 use crate::gather;
 use crate::ir::{ComembershipForm, PlanOp, Predicate};
 
@@ -205,8 +205,9 @@ impl<'s> Query<'s, VertexSet> {
             let verts = self.snapshot.vertex_allocator();
             let exp = Expander::lookup(self.snapshot, relation, dir)?;
             let src = frontier::slots_of(verts, self.vertices.iter().copied())?;
-            let mut scratch = Scratch::new();
-            let out = frontier::expand_slots(std::slice::from_ref(&exp), verts, &src, &mut scratch)?;
+            let out = frontier::with_scratch(|scratch| {
+                frontier::expand_slots(std::slice::from_ref(&exp), verts, &src, scratch)
+            })?;
             self.vertices = frontier::ids_of(verts, &out).into_iter().collect();
         } else {
             let rel = lookup_expandable(self.snapshot, relation)?;
@@ -225,8 +226,7 @@ impl<'s> Query<'s, VertexSet> {
                 exps.push(Expander::lookup(self.snapshot, name, dir)?);
             }
             let src = frontier::slots_of(verts, self.vertices.iter().copied())?;
-            let mut scratch = Scratch::new();
-            let out = frontier::reach_slots(&exps, verts, &src, min, max, &mut scratch)?;
+            let out = frontier::with_scratch(|scratch| frontier::reach_slots(&exps, verts, &src, min, max, scratch))?;
             self.vertices = frontier::ids_of(verts, &out).into_iter().collect();
         } else {
             let mut refs: Vec<&dyn StructuralExpand> = Vec::with_capacity(relations.len());
