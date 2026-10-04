@@ -509,6 +509,13 @@ impl WorkingStructuralRelation {
         Ok(w)
     }
 
+    /// Adopts a validated checkpoint CSR as one immutable base level; publication
+    /// reuses it without rebuilding a write-set. Invalid CSR is rejected.
+    pub fn from_csr(capacity: u64, ap: &[u64], ai: &[u64], epoch: u64) -> Result<Self> {
+        let level = Arc::new(Level::<bool>::from_bool_csr(capacity, capacity, ap, ai, epoch)?);
+        Ok(Self { levels: WorkingLevels::from_base(vec![level], capacity, capacity) })
+    }
+
     /// The dimension the level this commit produces will have.
     pub fn capacity(&self) -> u64 {
         self.levels.nrows()

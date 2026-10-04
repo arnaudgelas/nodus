@@ -409,6 +409,15 @@ impl WorkingSnapshot {
         Ok(())
     }
 
+    /// Declares a structural relation already backed by immutable checkpoint levels.
+    /// Uses the same shared namespace checks as [`Self::insert_structural`].
+    pub fn insert_working_structural(&mut self, name: impl Into<String>, rel: WorkingStructuralRelation) -> Result<()> {
+        let name = name.into();
+        self.check_name_free(&name)?;
+        self.structural.insert(name, rel);
+        Ok(())
+    }
+
     /// Looks up an identified relation by name (its D-15' working form).
     pub fn identified(&self, name: &str) -> Option<&WorkingIdentifiedRelation> {
         self.identified.get(name)
@@ -462,6 +471,15 @@ impl WorkingSnapshot {
     /// A mutable handle to a property column by name.
     pub fn column_mut(&mut self, name: &str) -> Option<&mut Column> {
         self.columns.get_mut(name)
+    }
+
+    /// Declares a hyper-relation already backed by immutable checkpoint levels.
+    /// Uses the same shared namespace checks as [`Self::insert_hyper`].
+    pub fn insert_working_hyper(&mut self, name: impl Into<String>, rel: WorkingHyperRelation) -> Result<()> {
+        let name = name.into();
+        self.check_name_free(&name)?;
+        self.hyper.insert(name, rel);
+        Ok(())
     }
 
     /// Declares a new, named property column, starting empty (`Column::new`). See
