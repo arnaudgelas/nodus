@@ -108,13 +108,13 @@
 //!
 //! ## Durability: `MANIFEST` by atomic rename
 //!
-//! [`CheckpointStore::save`] writes every `snap/<N>/*` file first, then writes `MANIFEST`'s
-//! *new* content to a temporary file in the same directory and [`std::fs::rename`]s it into
-//! place last ([`write_manifest_atomically`]) -- a crash at any point before that final
-//! rename leaves the previous `MANIFEST` (if any) untouched and pointing at the previous,
-//! fully-written checkpoint; a crash *during* the rename either leaves the old `MANIFEST` or
-//! the new one, never a half-written one (an OS-level guarantee of `rename(2)` on the same
-//! filesystem, not something this module has to implement itself).
+//! [`CheckpointStore::save`] writes and fsyncs every `snap/<N>/*` file, fsyncs the
+//! directories (children first, up to the store root), then stages `MANIFEST`'s new content
+//! in a temporary file in the root, fsyncs it, [`std::fs::rename`]s it into place, and fsyncs
+//! the root again. All I/O goes through [`crate::ckpt_io`], which a test build can crash at
+//! any step. A crash before the rename leaves the previous `MANIFEST` untouched; a crash at
+//! or after it leaves the new, fully durable checkpoint. The precise guarantee, and what is
+//! not guaranteed, is `docs/format.md` section 12.
 //!
 //! ## Orphan GC on open
 //!
@@ -126,7 +126,7 @@
 //! (a `snap/<N>` directory written, with no corresponding `MANIFEST` update).
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -903,7 +903,7 @@ fn read_file_bounded(path: &Path, limit: u64, magic: [u8; 4]) -> Result<Vec<u8>>
 fn write_checked(path: &Path, mut body: Vec<u8>) -> io::Result<()> {
     let crc = crate::crc32c::crc32c(&body);
     body.extend_from_slice(&crc.to_le_bytes());
-    fs::write(path, body)
+    crate::ckpt_io::write_synced(path, &body)
 }
 
 /// Writes `content` to a temporary file in `dir` and atomically renames it to `final_name`
@@ -913,15 +913,17 @@ fn write_checked(path: &Path, mut body: Vec<u8>) -> io::Result<()> {
 /// [`CheckpointStore::gc_orphans`] cleans up -- they never need to be individually atomic,
 /// only `MANIFEST`'s pointer to the (fully-written-by-then) directory does).
 fn atomic_write(dir: &Path, final_name: &str, content: &[u8]) -> io::Result<()> {
-    let tmp_path = dir.join(format!(".{final_name}.tmp-{}", std::process::id()));
-    {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(content)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, dir.join(final_name))?;
+    use crate::ckpt_io;
+    let tmp_path = dir.join(format!("{MANIFEST_TMP_PREFIX}{}", std::process::id()));
+    ckpt_io::write_synced(&tmp_path, content)?;
+    ckpt_io::rename(&tmp_path, &dir.join(final_name))?;
+    // The rename is the commit point, but is only durable once the directory is synced.
+    ckpt_io::sync_dir(dir)?;
     Ok(())
 }
+
+/// Prefix of the temporary file `MANIFEST` is staged in; GC removes leftovers.
+const MANIFEST_TMP_PREFIX: &str = ".MANIFEST.tmp-";
 
 /// The `MANIFEST` file's decoded content: which `snap/<N>` directory is current, and the
 /// log watermark that checkpoint was taken at (see [`crate::recovery::RecoveryPlan::
@@ -1033,6 +1035,13 @@ impl CheckpointStore {
     /// Deletes every `snap/<N>` directory not referenced by the current `MANIFEST`.
     fn gc_orphans(&self) -> Result<()> {
         let current = self.read_manifest()?.map(|m| m.snapshot_id);
+        // Leftover staged MANIFESTs from a crashed save.
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(|n| n.starts_with(MANIFEST_TMP_PREFIX)) {
+                fs::remove_file(entry.path())?;
+            }
+        }
         let snap_root = self.snap_root();
         if !snap_root.exists() {
             return Ok(());
@@ -1065,9 +1074,15 @@ impl CheckpointStore {
     pub fn save(&self, snapshot: &Snapshot, watermark_txn_id: u64) -> Result<u64> {
         let next_id = self.read_manifest()?.map(|m| m.snapshot_id + 1).unwrap_or(0);
         let dir = self.snap_dir(next_id);
-        fs::create_dir_all(dir.join("rel"))?;
-        fs::create_dir_all(dir.join("inc"))?;
-        fs::create_dir_all(dir.join("col"))?;
+        // A leftover directory with this id (a crashed earlier save whose open-time GC did
+        // not run) must not contribute stray files to the new checkpoint.
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        use crate::ckpt_io;
+        ckpt_io::create_dir_all(&dir.join("rel"))?;
+        ckpt_io::create_dir_all(&dir.join("inc"))?;
+        ckpt_io::create_dir_all(&dir.join("col"))?;
 
         let mut catalog = Catalog::default();
 
@@ -1119,6 +1134,16 @@ impl CheckpointStore {
             snapshot.vertex_allocator(),
             snapshot.edge_allocator(),
         )?;
+
+        // Every file is fsynced; now make the directory entries durable, children first, so
+        // that by the time MANIFEST can name `snap/<N>` the whole tree is reachable after a
+        // power loss.
+        for sub in ["rel", "inc", "col"] {
+            ckpt_io::sync_dir(&dir.join(sub))?;
+        }
+        ckpt_io::sync_dir(&dir)?;
+        ckpt_io::sync_dir(&self.snap_root())?;
+        ckpt_io::sync_dir(&self.root)?;
 
         let manifest_bytes = encode_manifest(ManifestData {
             snapshot_id: next_id,
@@ -1756,5 +1781,223 @@ mod tests {
             vec![b"after-checkpoint".as_slice()],
             "only the transaction committed after the checkpoint's watermark should replay"
         );
+    }
+
+    // ---- crash injection (D-24 write protocol; docs/format.md section 12) ----
+
+    use crate::ckpt_io::fault::{self, Op, Plan, Tear};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Power {
+        /// Process crash only: every completed step is visible.
+        None,
+        /// Power loss: files written but not fsynced are cut to half their length, and
+        /// renames whose directory was not fsynced are undone.
+        Truncate,
+        /// Power loss: files written but not fsynced vanish, renames not fsynced are undone.
+        Vanish,
+    }
+
+    fn apply_power_loss(state: &fault::State, power: Power) {
+        match power {
+            Power::None => {}
+            Power::Truncate | Power::Vanish => {
+                for p in &state.unsynced_files {
+                    if let Ok(bytes) = fs::read(p) {
+                        if matches!(power, Power::Vanish) {
+                            fs::remove_file(p).unwrap();
+                        } else {
+                            fs::write(p, &bytes[..bytes.len() / 2]).unwrap();
+                        }
+                    }
+                }
+                for (dst, old) in state.pending_renames.iter().rev() {
+                    match old {
+                        Some(b) => fs::write(dst, b).unwrap(),
+                        None => {
+                            let _ = fs::remove_file(dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Database after `extra` more vertices than the sample, so old and new checkpoints are
+    /// distinguishable by slot count as well as by id/watermark.
+    fn db_with_extra(db: &Database) {
+        db.commit(|snap| {
+            let a = snap.vertex_allocator_mut().allocate_id();
+            let b = snap.vertex_allocator_mut().allocate_id();
+            let verts = snap.vertex_allocator().clone();
+            snap.structural_mut("knows").unwrap().add_edge(&verts, a, b).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn stray_entries(dir: &Path) -> Vec<String> {
+        let mut v = Vec::new();
+        for e in fs::read_dir(dir).unwrap() {
+            let n = e.unwrap().file_name().to_string_lossy().into_owned();
+            if n.starts_with(".MANIFEST.tmp-") {
+                v.push(n);
+            }
+        }
+        v
+    }
+
+    /// Crashes a save at every injectable step (and tears/empties the write at every write
+    /// step, and applies both power-loss models), then checks the invariants.
+    fn crash_matrix(with_baseline: bool) {
+        let (db, _ids) = build_sample_database();
+        let old_snap = db.read();
+        let old_slots = old_snap.vertex_allocator().slot_count();
+        db_with_extra(&db);
+        let new_snap = db.read();
+        let new_slots = new_snap.vertex_allocator().slot_count();
+        assert!(new_slots > old_slots);
+
+        let fresh = |tag: &str| -> (PathBuf, CheckpointStore, u64) {
+            let dir = temp_dir(tag);
+            let store = CheckpointStore::open(&dir).unwrap();
+            let base_id = if with_baseline {
+                store.save(&old_snap, 1).unwrap()
+            } else {
+                0
+            };
+            (dir, store, base_id)
+        };
+
+        // Trace a clean save to learn the step list.
+        let (dir, store, _) = fresh("crash-trace");
+        fault::install(None);
+        store.save(&new_snap, 2).unwrap();
+        let trace = fault::take();
+        let steps = trace.trace.clone();
+        assert_eq!(trace.steps, steps.len());
+        assert!(
+            trace.unsynced_files.is_empty() && trace.pending_renames.is_empty(),
+            "a completed save must leave nothing un-fsynced: files {:?}, renames {:?}",
+            trace.unsynced_files,
+            trace.pending_renames
+        );
+        assert!(trace.unsynced_dirs.is_empty(), "unsynced dirs: {:?}", trace.unsynced_dirs);
+        let _ = dir;
+
+        // Protocol shape: every write is followed by its own fsync; the tail is
+        // write(tmp), fsync(tmp), rename, sync_dir(root).
+        for (i, (op, path)) in steps.iter().enumerate() {
+            if *op == Op::Write {
+                assert_eq!((steps[i + 1].0, &steps[i + 1].1), (Op::Fsync, path));
+            }
+        }
+        let n = steps.len();
+        let rename_idx = n - 2;
+        assert_eq!(steps[rename_idx].0, Op::Rename);
+        assert_eq!(steps[n - 1].0, Op::SyncDir);
+        assert_eq!(steps[n - 3].0, Op::Fsync);
+        assert_eq!(steps[n - 4].0, Op::Write);
+        // Every directory that gained entries is fsynced before the MANIFEST is staged.
+        let synced_before_manifest: Vec<&PathBuf> =
+            steps[..n - 4].iter().filter(|(o, _)| *o == Op::SyncDir).map(|(_, p)| p).collect();
+        assert_eq!(synced_before_manifest.len(), 6, "rel, inc, col, snap/N, snap, root");
+
+        let mut cases = 0usize;
+        let mut loaded_new = 0usize;
+        let mut loaded_old = 0usize;
+        let ctx = Context::new();
+        for crash_at in 0..n {
+            let is_write = steps[crash_at].0 == Op::Write;
+            let tears: &[Tear] = if is_write { &[Tear::None, Tear::Half, Tear::Empty] } else { &[Tear::None] };
+            for &tear in tears {
+                for power in [Power::None, Power::Truncate, Power::Vanish] {
+                    let (dir, store, base_id) = fresh("crash-case");
+                    fault::install(Some(Plan { crash_at, tear }));
+                    let r = store.save(&new_snap, 2);
+                    let state = fault::take();
+                    assert!(r.is_err(), "crash at step {crash_at} ({:?}) must fail the save", steps[crash_at]);
+                    assert!(state.crashed);
+                    drop(store);
+                    apply_power_loss(&state, power);
+
+                    // "Restart": reopen (runs orphan GC) and load.
+                    let ctx_msg = format!("crash_at {crash_at} {:?} tear {tear:?} power {power:?}", steps[crash_at]);
+                    let store = CheckpointStore::open(&dir).unwrap_or_else(|e| panic!("open failed: {e}; {ctx_msg}"));
+                    let loaded = store.load(&ctx).unwrap_or_else(|e| panic!("load failed: {e}; {ctx_msg}"));
+                    match loaded {
+                        None => assert!(!with_baseline, "baseline checkpoint lost; {ctx_msg}"),
+                        Some(l) => {
+                            let report = l.snapshot().check();
+                            assert!(report.is_clean(), "{report}; {ctx_msg}");
+                            let slots = l.snapshot().vertex_allocator().slot_count();
+                            if l.snapshot_id() == base_id && with_baseline {
+                                assert_eq!((l.watermark_txn_id(), slots), (1, old_slots), "{ctx_msg}");
+                                loaded_old += 1;
+                            } else {
+                                // The new checkpoint: it must be whole, and only reachable
+                                // once the rename has happened.
+                                assert_eq!(l.watermark_txn_id(), 2, "{ctx_msg}");
+                                assert_eq!(slots, new_slots, "{ctx_msg}");
+                                assert!(crash_at > rename_idx, "half-written checkpoint loaded; {ctx_msg}");
+                                loaded_new += 1;
+                            }
+                        }
+                    }
+                    // Before the rename nothing may have published the new checkpoint.
+                    if crash_at <= rename_idx {
+                        assert!(
+                            matches!(&loaded_state(&store, &ctx), Some(id) if with_baseline && *id == base_id)
+                                || (!with_baseline && loaded_state(&store, &ctx).is_none()),
+                            "{ctx_msg}"
+                        );
+                    }
+                    // Orphan GC: only the live checkpoint's directory (or none) remains.
+                    let live = store.read_manifest().unwrap().map(|m| m.snapshot_id);
+                    let mut dirs: Vec<String> = fs::read_dir(dir.join("snap"))
+                        .map(|rd| rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect())
+                        .unwrap_or_default();
+                    dirs.sort();
+                    assert_eq!(dirs, live.map(|i| vec![i.to_string()]).unwrap_or_default(), "{ctx_msg}");
+                    assert!(stray_entries(&dir).is_empty(), "{ctx_msg}");
+
+                    // And the store is usable: a retry save succeeds and loads clean.
+                    let id = store.save(&new_snap, 3).unwrap();
+                    let l = store.load(&ctx).unwrap().unwrap();
+                    assert_eq!((l.snapshot_id(), l.watermark_txn_id()), (id, 3), "{ctx_msg}");
+                    assert!(l.snapshot().check().is_clean(), "{ctx_msg}");
+                    cases += 1;
+                }
+            }
+        }
+        // Sanity that the matrix actually exercised both outcomes where possible.
+        assert!(loaded_old > 0 || !with_baseline);
+        assert!(loaded_new > 0, "crash after the rename must load the new checkpoint");
+        eprintln!("[crash] baseline={with_baseline}: {n} steps, {cases} cases, old={loaded_old} new={loaded_new}");
+    }
+
+    fn loaded_state(store: &CheckpointStore, ctx: &Context) -> Option<u64> {
+        store.load(ctx).unwrap().map(|l| l.snapshot_id())
+    }
+
+    #[test]
+    fn crash_at_every_step_of_a_save_over_an_existing_checkpoint() {
+        crash_matrix(true);
+    }
+
+    #[test]
+    fn crash_at_every_step_of_the_first_save() {
+        crash_matrix(false);
+    }
+
+    #[test]
+    fn open_removes_a_stale_staged_manifest() {
+        let (db, _) = build_sample_database();
+        let dir = temp_dir("stale-tmp");
+        let store = CheckpointStore::open(&dir).unwrap();
+        store.save(&db.read(), 1).unwrap();
+        fs::write(dir.join(".MANIFEST.tmp-99999"), b"torn").unwrap();
+        CheckpointStore::open(&dir).unwrap();
+        assert!(stray_entries(&dir).is_empty());
     }
 }

@@ -29,6 +29,7 @@
 //!   files, orphan GC on open) and loads it back.
 
 pub mod checkpoint;
+pub(crate) mod ckpt_io;
 pub mod crc32c;
 pub mod fsync;
 pub mod log;

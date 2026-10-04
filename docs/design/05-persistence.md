@@ -125,8 +125,10 @@ Demonstrated, with tests:
   construction -- the 18 676 "loaded and check()-clean" cases above include such cases, and
   the loader is correct to accept them because it has no way to know. Adding per-file CRC32C
   (the code already exists in this crate) is a `FORMAT_VERSION` bump and is **open work**.
-- **Crash injection at the real `fsync`/`rename` syscalls** is still not done (unchanged from
-  §17/§18's own statement). The harness simulates the *result* of a crash, not the crash.
+- **Crash injection at the real `fsync`/`rename` syscalls**: superseded by the durability lane
+  (`lane/durability`): save now fsyncs files and directories and the I/O points are injectable
+  (`ckpt_io.rs`); tests crash a save at every step, torn write and power-loss model included
+  (`docs/format.md` §12). Still a model of a crash, not a kill -9 of a real process.
 - **Load timing at 10⁷/10⁸ edges** (T-052) is still not measured.
 
 ## 1a. What was actually built, and what T-051/T-052 measured
@@ -279,7 +281,7 @@ Failure handling:
   apply-time OOM cannot loop forever on replay. Both are built and tested (§1c).
 - **Orphan GC** as in v0.
 - Crash injection at every `fsync` and rename, plus loader fuzzing, are the WS5
-  verification items. **Loader fuzzing is done (§1c); crash injection is not.**
+  verification items. **Loader fuzzing is done (§1c); checkpoint-save crash injection is done (format.md §12); log-side crash injection is not.**
 
 ## 5. Options recorded, not adopted
 
