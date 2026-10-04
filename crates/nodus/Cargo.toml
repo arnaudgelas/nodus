@@ -20,6 +20,8 @@ serde_json = "1"
 [dev-dependencies]
 # `tests/no_graphblas_in_api.rs` parses the manifest it is checking (MIT OR Apache-2.0).
 toml = "0.8"
+# `tests/fork_process.rs` performs real fork(2) calls (Unix only; MIT OR Apache-2.0, already in the lockfile).
+libc = "0.2"
 
 [lints]
 workspace = true
