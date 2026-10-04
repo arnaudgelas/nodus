@@ -31,16 +31,16 @@ mkdir -p "$OUT"
 export CARGO_TARGET_DIR="$REPO_ROOT/target-san-$SAN-$OMP"
 export GRAPHBLAS_SANITIZE="$SAN"
 export GRAPHBLAS_OPENMP="$OMP"
-# TSan: instrument both halves (one runtime, rustc's, supplied by the executable).
-# ASan on macOS: the instrumented dylib's module initialiser needs `__asan_init`
-# resolved *at load time*, which `-fno-sanitize-link-runtime` cannot provide from an
-# executable that is itself only linked against rustc's runtime -- the process dies in
-# dyld before `main`. So for ASan the C keeps its own Apple runtime and the **Rust side
-# is left uninstrumented**: the run covers every allocation and access made by the
-# vendored GraphBLAS C (which is where §29's double free lived and where a container
-# lifecycle bug would show), and does NOT cover pure-Rust memory errors.
-if [ "$SAN" = thread ]; then
+# TSan and Linux ASan instrument Rust and C with a single rustc runtime in the
+# final executable. Clang does not link ASan into ELF shared libraries itself:
+# https://clang.llvm.org/docs/AddressSanitizer.html#usage
+# macOS ASan retains the tested C-only Apple runtime/preload strategy below.
+NEEDS_RUST_SANITIZER=0
+if [ "$SAN" = thread ] || { [ "$SAN" = address ] && [ "$(uname -s)" = Linux ]; }; then
+  NEEDS_RUST_SANITIZER=1
   export RUSTFLAGS="-Zsanitizer=$SAN -Cdebuginfo=1"
+  # LLVM C instrumentation resolves against rustc's LLVM runtime, not GCC libasan.
+  export CC="${CC:-clang}" CXX="${CXX:-clang++}"
 else
   export RUSTFLAGS="-Cdebuginfo=1"
 fi
@@ -57,7 +57,7 @@ else
   export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0 abort_on_error=0}"
 fi
 
-# §36: the TSan leg needs nightly (`-Zsanitizer`, `-Zbuild-std`). The script used to
+# §36: TSan and Linux ASan need nightly (`-Zsanitizer`, `-Zbuild-std`). The script used to
 # call a bare `cargo`, which works only if nightly happens to be the active toolchain;
 # on a fresh checkout with `stable` as the default every run died with "the `-Z` flag is
 # only accepted on the nightly channel" -- and, because of the `run` bug fixed above,
@@ -68,7 +68,7 @@ fi
 # way. Set `CARGO`/`RUSTC` in the environment to override.
 CARGO="${CARGO:-cargo}"
 RUSTC_BIN="${RUSTC:-rustc}"
-if [ "$SAN" = thread ] && [ -z "${CARGO:-}" -o "${CARGO:-cargo}" = cargo ]; then
+if [ "$NEEDS_RUST_SANITIZER" = 1 ] && [ "$CARGO" = cargo ]; then
   if command -v rustup >/dev/null 2>&1 && rustup which --toolchain nightly cargo >/dev/null 2>&1; then
     CARGO="$(rustup which --toolchain nightly cargo)"
     RUSTC_BIN="$(rustup which --toolchain nightly rustc)"
@@ -99,7 +99,8 @@ if [ "$(uname -s)" = Darwin ]; then
   fi
 fi
 
-if [ "$SAN" = thread ]; then BUILD_STD="-Zbuild-std"; else BUILD_STD=""; fi
+TEST_CMD=("$CARGO" test)
+if [ "$NEEDS_RUST_SANITIZER" = 1 ]; then TEST_CMD+=(-Zbuild-std); fi
 
 PROBES=(
   counter_24000_independent_matrices_no_lifecycle
@@ -115,13 +116,12 @@ CORE_TESTS=(
   snapshot::tests::concurrent_first_column_reads_build_each_transpose_once_with_correct_results
 )
 
-RUN_RC=0
 run() { # run <label> <cargo test args...>
   local label="$1"; shift
-  # -Zbuild-std (TSan only): nightly refuses to link sanitizer-instrumented crates
+  # -Zbuild-std (TSan and Linux ASan): nightly refuses to link sanitizer-instrumented crates
   # against an uninstrumented prebuilt std ("mixing -Zsanitizer will cause an ABI
   # mismatch"), and an instrumented std is what we want anyway.
-  "$CARGO" test $BUILD_STD --target "$HOST_TARGET" "$@" > "$OUT/$label.log" 2>&1
+  "${TEST_CMD[@]}" --locked --target "$HOST_TARGET" "$@" > "$OUT/$label.log" 2>&1
   local rc=$?
   local reports
   reports=$(grep -c 'WARNING: ThreadSanitizer\|ERROR: AddressSanitizer\|runtime error:' "$OUT/$label.log")
@@ -132,7 +132,6 @@ run() { # run <label> <cargo test args...>
   # toolchain -- "the `-Z` flag is only accepted on the nightly channel") then printed
   # `rc=101 reports=0` for every line and the script ended with "PASS". A gate that
   # passes when nothing ran is worse than no gate, so the rc is now propagated.
-  RUN_RC=$rc
   return $rc
 }
 

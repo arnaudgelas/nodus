@@ -75,6 +75,21 @@ fn update(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
+/// Incremental CRC state for bounded-memory checkpoint serialization.
+pub(crate) struct Crc32c(u32);
+
+impl Crc32c {
+    pub(crate) fn new() -> Self {
+        Self(0xFFFF_FFFF)
+    }
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.0 = update(self.0, data);
+    }
+    pub(crate) fn finish(&self) -> u32 {
+        self.0 ^ 0xFFFF_FFFF
+    }
+}
+
 /// Computes the CRC32C checksum of `data`.
 ///
 /// This is the standard CRC32C definition: initial value `0xFFFF_FFFF`, reflected
@@ -133,6 +148,19 @@ mod tests {
                 let mid = len / 3;
                 assert_eq!(crc32c_two(&s[..mid], &s[mid..]), reference(s), "two len {len} off {off}");
             }
+        }
+    }
+
+    #[test]
+    fn incremental_matches_whole_input_at_chunk_boundaries() {
+        let data: Vec<u8> = (0..20003).map(|i| (i * 37) as u8).collect();
+        for size in [1, 3, 7, 8, 9, 1024, 8192] {
+            let mut crc = Crc32c::new();
+            crc.update(&[]);
+            for chunk in data.chunks(size) {
+                crc.update(chunk);
+            }
+            assert_eq!(crc.finish(), crc32c(&data), "chunk size {size}");
         }
     }
 

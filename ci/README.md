@@ -16,7 +16,7 @@ OpenMP-on needs `brew install libomp` (macOS) or `libgomp`/`libomp-dev` (Linux).
 | `ci.yml` / `deny` | licences, advisories, bans, sources (T-002) | `cargo deny check` |
 | `ci.yml` / `bindings` | committed `graphblas-sys/src/bindings_generated.rs` equals freshly generated bindings (T-011); macOS gates, Linux informational | `cargo test -p graphblas-sys --test bindings_up_to_date`; regenerate with `GRAPHBLAS_SYS_UPDATE_BINDINGS=1 cargo build -p graphblas-sys` |
 | `ci.yml` / `miri` | UB in the pure-Rust code (68 tests; filters and the long-test exclusion in `docs/unsafe-audit.md` sec. 6 / 8.2). Miri cannot cover any FFI | `ci/miri.sh` (needs nightly + `miri`) |
-| `ci.yml` / `asan` | ASan over the vendored C (Linux aarch64 only here) via the hazard probes + two core concurrency tests | `ci/sanitizers.sh address on` / `off` (nightly + `rust-src`) |
+| `ci.yml` / `asan` | ASan over Rust and vendored C (Linux aarch64 only here) via the hazard probes + two core concurrency tests | `ci/sanitizers.sh address on` / `off` (nightly + `rust-src`) |
 | `concurrency.yml` / `hazard-probes` (pre-existing) | process-per-test hazard probes, OpenMP on+off, then the workspace suite; any signal death fails (29.5 gate b) | `ci/hazard-probes.sh` (`ITERATIONS`, `OMP_SETTINGS`, `SKIP_SUITE=1`) |
 | `concurrency.yml` / `sanitizers` (pre-existing) | TSan and ASan, macOS + x86-64 Linux, OpenMP on+off (29.5 gate a) | `ci/sanitizers.sh thread on` etc. |
 | `wheels.yml` / `linux-wheel` | manylinux_2_28 wheel builds, `auditwheel repair`, static self-containment (`scripts/build-wheel.sh`), import + pytest in a clean `python:3.9-slim` and on the runner. OpenMP-off is the default artefact, on is opt-in | needs Docker: `docker run --rm -v "$PWD":/io -w /io quay.io/pypa/manylinux_2_28_x86_64 /io/scripts/manylinux-build.sh off /io/wheelhouse`, then `ci/wheel-smoke.sh wheelhouse/nodus-*.whl`. macOS: `scripts/build-wheel.sh` |
@@ -24,8 +24,9 @@ OpenMP-on needs `brew install libomp` (macOS) or `libgomp`/`libomp-dev` (Linux).
 `ci.yml` / `ubsan` runs `ci/sanitizers.sh undefined on|off` on Linux x86-64,
 Linux aarch64 and macOS arm64. It instruments vendored C only; every unsuppressed
 UBSan report fails. The engine support and Clippy cleanup must be integrated from
-`lane/ubsan-clippy` before these gates can pass. Linux TSan uses Clang and ELF linker
-flags, sharing rustc's sanitizer runtime. No Linux execution has yet verified this.
+`lane/ubsan-clippy` before these gates can pass. Linux TSan and ASan use Clang and ELF linker flags, sharing rustc's sanitizer
+runtime in the final executable and rebuilding std with nightly. macOS ASan keeps
+the established C-only Apple runtime/preload strategy. No Linux execution has yet verified this.
 
 `ci.yml` / `geiger` runs `ci/geiger.sh` against the committed unsafe-expression budget.
 `wheels.yml` / `macos-wheel` and `distinct-names` cover the macOS OFF wheel and filename

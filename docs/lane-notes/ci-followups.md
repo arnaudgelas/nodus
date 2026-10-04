@@ -80,3 +80,20 @@ Rust build-script parse/format inspection only, avoiding large builds on this di
 The original branch has pre-existing rustfmt differences; formatting was not swept.
 Unsafe audit remains outside this lane: parent must refresh stale nodus-algo counts
 and reader-race/guard conclusions against the integrated tree.
+
+## Linux ASan runtime correction (2026-10-04)
+
+Clang's [ASan usage documentation](https://clang.llvm.org/docs/AddressSanitizer.html#usage)
+requires the runtime in the final executable; ELF shared-library links do not supply it.
+The previous C-only ASan strategy was appropriate to the locally exercised Darwin path
+but left Linux Rust executables without a first-loaded runtime.
+
+Linux ASan now instruments Rust too, selects nightly and `-Zbuild-std`, compiles C with
+Clang, and suppresses a separate runtime on the shared-library link (like TSan). CMake
+standalone compiler/OpenMP probes still link their own runtime. The aarch64 ASan job
+explicitly installs/selects Clang. Darwin retains the existing Apple C-only/preload path.
+Mocked dispatch checks using system Bash 3.2 cover Linux ASan, Darwin ASan, TSan,
+and UBSan command/environment selection. Actionlint and shellcheck also pass. These
+checks validate wiring only; there is no
+Linux runner/build or sanitizer execution evidence. LLVM/compiler runtime compatibility
+and actual runner behaviour remain first-run checks.

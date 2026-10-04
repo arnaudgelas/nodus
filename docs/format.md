@@ -675,3 +675,12 @@ that save is otherwise only a sort, a CSR build and a write. A slice-by-8 or har
 (`crc32c` instruction) implementation would cut it by an order of magnitude and is a local
 change to `crc32c.rs`; not done here. Disk size grew by 4 bytes per file (negligible against
 the B/entry figures above).
+
+### Streaming v2 serialization (2026-10-04)
+
+The writer preserves this format byte for byte while emitting dense BOOL CSR in two row
+passes over immutable newest-wins levels (`Ap`, then `Ai`). Identified triples, sparse
+column entries, catalog, and generation arrays also serialize through a fixed buffer with
+incremental CRC32C. Production no longer collects a complete serialized file body. The
+test-only crash-injection seam collects bytes only during an installed fault/trace session to model exact half/empty tears; fsync and
+manifest ordering are unchanged. This is an implementation change, not a format version.

@@ -1,0 +1,182 @@
+{
+  "date": "2026-10-04",
+  "policy": "Only clean integrated/superseded worktrees removed; benchmark inputs moved to data/real; only ancestor branch refs deleted. Detached verification heads archived in tags.",
+  "archive_tags": {
+    "archive/reader-gates": "1c5f72a226c1fa1fcd2c1bb8316f15fda8650443",
+    "archive/checkpoint-audit": "2ddc4b7aee78dea47a16e1f98d8118fbee124af6"
+  },
+  "deleted_branch_refs": [
+    {
+      "branch": "lane/api-followups",
+      "head": "cd900b562fe26a15390b59f5a3147378285ce2bf"
+    },
+    {
+      "branch": "lane/bench-followups",
+      "head": "1536cfcdfe19ec50f22a210810cabda65505fa01"
+    },
+    {
+      "branch": "lane/checkpoint-crc",
+      "head": "0701d17b9972f6ccdf2276244b945199ebb79015"
+    },
+    {
+      "branch": "lane/ci",
+      "head": "1ac74206404172ed6f31485999e2448c26b6dd9c"
+    },
+    {
+      "branch": "lane/ci-followups",
+      "head": "3b7a7a0b14086e5eb228840f6b1f4785f01a9425"
+    },
+    {
+      "branch": "lane/docs-notice",
+      "head": "5d8645b254f982301c149075f8577c0a92b9d7a8"
+    },
+    {
+      "branch": "lane/durability",
+      "head": "de97da76f365b06ca29933f0c16074f53913c301"
+    },
+    {
+      "branch": "lane/guard-removal",
+      "head": "a6b2c7add31e6d164a38f85d6591e7c3338deeeb"
+    },
+    {
+      "branch": "lane/integration",
+      "head": "0a83d2dbcc112087f8f08886c493a62c40da6469"
+    },
+    {
+      "branch": "lane/one-hop-regression",
+      "head": "23303238a091df59823845a11237987e565e73cd"
+    },
+    {
+      "branch": "lane/real-datasets",
+      "head": "9b4b6be25c1af830b33e1e3daee9ce788bf34fe6"
+    },
+    {
+      "branch": "lane/scratch-followups",
+      "head": "144dff365ef0073a33f0c8d0dd9bf7f142f42cd3"
+    },
+    {
+      "branch": "lane/sssp-joins",
+      "head": "c60e71db849d172aea0413f90e5cb0b78917abfe"
+    },
+    {
+      "branch": "lane/ubsan-clippy",
+      "head": "21d370a479b938c95da40de01d07e2a9db8d386d"
+    },
+    {
+      "branch": "v0-engine",
+      "head": "cf7dbfb893101fa133dcbd142aa263b85b6586ef"
+    },
+    {
+      "branch": "worktree-agent-a070296b55f278eef",
+      "head": "07e8630d42a7dbdfe541178e788d29037c15c93c"
+    },
+    {
+      "branch": "worktree-agent-a097fffb0eb960b2d",
+      "head": "3787c032f781e59869b4e4c92b8e6cfba96a452f"
+    },
+    {
+      "branch": "worktree-agent-a134750fd9eaae417",
+      "head": "f142d3511ea47db164c3d3315da53bca644b6d2f"
+    },
+    {
+      "branch": "worktree-agent-a1768bd180c58194a",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-a1ef6658550e4abab",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-a1f30d71ca44a8cf9",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-a2133a8cd9b308cad",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-a27af5ac5d58e48c4",
+      "head": "e1bbb9a20cb548aea0d3632adccbc77397d3bff9"
+    },
+    {
+      "branch": "worktree-agent-a36ef343e7feeaeaa",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-a3f617afdcbbef644",
+      "head": "eca6cc9bbd0fa32f48bd1af2b34642ea0cf5ae31"
+    },
+    {
+      "branch": "worktree-agent-a41bae30c8810a893",
+      "head": "2551c88902f690247e8bb6d25fc17597171f157e"
+    },
+    {
+      "branch": "worktree-agent-a489d72a5dd1da8ce",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-a5263985acd5a54bf",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-a563c8751e82d7ba2",
+      "head": "e1bbb9a20cb548aea0d3632adccbc77397d3bff9"
+    },
+    {
+      "branch": "worktree-agent-a60a2dd24dc6f8151",
+      "head": "e1bbb9a20cb548aea0d3632adccbc77397d3bff9"
+    },
+    {
+      "branch": "worktree-agent-a63016f3904f0fb66",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-a69f9873109e9e282",
+      "head": "0ccd00af9a7951b5fd5b78d8d7e4fdc3b9e136ae"
+    },
+    {
+      "branch": "worktree-agent-a76cfedb2127ede06",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-aa19020faca469453",
+      "head": "e1bbb9a20cb548aea0d3632adccbc77397d3bff9"
+    },
+    {
+      "branch": "worktree-agent-aa54cbb70666e4a97",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-abd7f54d1c80c0fe1",
+      "head": "eca6cc9bbd0fa32f48bd1af2b34642ea0cf5ae31"
+    },
+    {
+      "branch": "worktree-agent-ac21146e0143ac696",
+      "head": "e1bbb9a20cb548aea0d3632adccbc77397d3bff9"
+    },
+    {
+      "branch": "worktree-agent-ac80edda6d7283594",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-accbf87c24022b314",
+      "head": "c5d666880e07fec5f8fd27309b025e83d683230d"
+    },
+    {
+      "branch": "worktree-agent-ace2c4544748b3642",
+      "head": "e1bbb9a20cb548aea0d3632adccbc77397d3bff9"
+    },
+    {
+      "branch": "worktree-agent-ad110fca8ca000432",
+      "head": "0ccd00af9a7951b5fd5b78d8d7e4fdc3b9e136ae"
+    },
+    {
+      "branch": "worktree-agent-ad3fbe6692e96bcb1",
+      "head": "f142d3511ea47db164c3d3315da53bca644b6d2f"
+    },
+    {
+      "branch": "worktree-agent-ae1c0709039ae9191",
+      "head": "07e8630d42a7dbdfe541178e788d29037c15c93c"
+    }
+  ]
+}

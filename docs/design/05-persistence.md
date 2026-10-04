@@ -6,7 +6,7 @@ checkpoint format is shared by both, which is why it is designed fully now.
 ## 1. Checkpoint format (D-24) — Decided; [`docs/format.md`](../format.md) §6–§15 is the normative spec (T-054, written)
 
 **Read §1a below before §1's layout**: the shipped format differs from the sketch here in four
-named ways, and §1's "streamed" claim is not what the writer does.
+named ways. The v2 writer now streams dense CSR rather than the per-array/zstd layout sketched here.
 
 ```
 <db>/
@@ -25,9 +25,10 @@ Rules:
 
 - **Streamed from container views.** Because published matrices are Rust-owned arrays
   (D-33''), the writer streams `Ap/Ah/Ai/Ax` straight to zstd-framed files with no
-  intermediate copy. Peak memory during save is tested (T-051). **Measured, and not what
-  was built** -- the writer materialises each relation's entry set and a fresh dense CSR
-  before writing; see section 1a.
+  intermediate copy. Peak memory during save is tested (T-051). **Current v2 implementation:**
+  two passes over newest-wins immutable rows stream dense Ap/Ai and incremental CRC32C
+  with per-row scratch and a fixed output buffer. It does not implement zstd or the
+  per-array split; see section 1a and `lane-notes/checkpoint-streaming.md`.
 - **No GraphBLAS serialized blobs.** The on-disk format is index and value arrays with a
   documented layout; it does not depend on `GxB_Matrix_serialize`'s internal format and
   survives GraphBLAS upgrades.
@@ -180,6 +181,9 @@ re-derives a database — `GrB_Matrix_build` per relation, and for `Identified` 
 rebuild, which is why `Identified` at 10⁷ takes 37.7 s against its own 0.93 s save.
 
 ### Measured: peak memory, and what "streamed from the container arrays" actually does
+
+**Historical measurements of the former buffered writer.** The streaming-save follow-up
+below changes allocation behaviour; these figures have not been rerun against it.
 
 | kind | entries | peak RSS after build | after save | Δ | Rust-heap peak *inside* save |
 |---|---:|---:|---:|---:|---:|
@@ -343,3 +347,20 @@ Failure handling:
   is still not in scope.
 - **Hot row-interleaved store** for the 2–4 most-projected properties per label — only
   if T-026/T-085 show gather dominates real workloads.
+
+## Streaming-save follow-up (2026-10-04)
+
+Production v2 save now visits immutable structural and hyper-role levels twice per row:
+first writing cumulative dense `Ap` counts, then sorted newest-wins `Ai` values. It does
+not call `entries()` or allocate matrix-wide pairs, CSR arrays, or a serialized body.
+Working memory is the fixed output buffer plus the largest merged row and level cursors;
+a single dense row may still be large. Two passes trade repeated row merging for bounded
+scratch. Identified edge iterators and `Column::iter_present` similarly supply count and
+content passes. Catalog and generation arrays serialize directly through the same writer.
+An incremental CRC32C beneath the buffer preserves every v2 byte and trailer.
+
+The I/O seam still durably flushes each completed file before directory sync and manifest
+publication. Explicitly installed test fault/trace sessions alone collect file bytes to preserve the existing half/empty tear
+injection model; those unit tests do not measure production save memory. Historical save
+memory benchmarks above therefore require a fresh run. Load still buffers files and builds
+relation-wide intermediate arrays; streaming load, zstd, and dense-on-disk `Ap` remain open.

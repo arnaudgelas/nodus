@@ -175,6 +175,19 @@ impl<V: LevelValue> std::fmt::Debug for Level<V> {
     }
 }
 
+impl Level<bool> {
+    /// Loads one tombstone-free BOOL checkpoint image without expanding CSR entries.
+    pub fn from_bool_csr(nrows: u64, ncols: u64, ap: &[u64], ai: &[u64], epoch: u64) -> Result<Level<bool>> {
+        Level::from_arenas(LevelArenas {
+            adds: CsrArena::<bool>::from_csr(nrows, ncols, ap, ai, &[true], true)?,
+            tombstones: None,
+            epoch,
+            nrows,
+            ncols,
+        })
+    }
+}
+
 impl<V: LevelValue> Level<V> {
     /// The added-entries matrix (`nrows x ncols`; iso for `bool`).
     pub fn adds(&self) -> &PublishedMatrix<V> {

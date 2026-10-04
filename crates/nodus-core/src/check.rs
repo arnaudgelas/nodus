@@ -745,15 +745,18 @@ fn check_slots_live<V: LevelValue + GraphBlasType>(
     cols: SlotSpace,
     snap: &Snapshot,
 ) {
-    let mut decided: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    // A compacted checkpoint has one tombstone-free level: no entry can shadow
+    // another, so allocating a decided set proportional to all entries is unnecessary.
+    let mut decided = (levels.len() > 1 || levels.iter().any(|level| level.tombstones().is_some()))
+        .then(std::collections::HashSet::<(u64, u64)>::new);
     for level in levels {
         if let Some(t) = level.tombstones() {
             for p in arena_pairs(t.arena(), level.nrows()) {
-                decided.insert(p);
+                decided.as_mut().expect("tombstones require a decided set").insert(p);
             }
         }
         for (row, col) in arena_pairs(level.adds().arena(), level.nrows()) {
-            if !decided.insert((row, col)) {
+            if decided.as_mut().is_some_and(|set| !set.insert((row, col))) {
                 continue; // shadowed by a newer level
             }
             for (space, idx, which) in [(rows, row, "row"), (cols, col, "col")] {
