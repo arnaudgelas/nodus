@@ -127,6 +127,18 @@ pub enum Error {
     /// Weighted shortest paths found a negative-weight cycle reachable from the source, so
     /// distances are undefined.
     NegativeCycle,
+    /// Opening or replaying a durable database's write-ahead log failed: an undecodable
+    /// record, a replay that drifted from the original execution (minted a different id), a
+    /// refused load of a directory that holds a log, or a memory-limit refusal. Nothing was
+    /// opened.
+    Recovery(String),
+    /// A durable database hit a failure after (or while) making a commit durable and can no
+    /// longer guarantee its in-memory state matches its log: writes are refused and reads
+    /// continue on the last published snapshot. Drop every handle and reopen the database;
+    /// replay brings it back to the last durable commit. A commit that returned this error
+    /// may or may not be present after reopening (it was durable iff its `Commit` record
+    /// reached the disk).
+    NeedsReopen(String),
     /// An engine-level failure underneath the API (a GraphBLAS status other than success).
     /// Not caller-actionable; see the module doc comment for why this is a string.
     Internal(String),
@@ -176,6 +188,8 @@ impl fmt::Display for Error {
             }
             Error::InvalidWeight(c) => write!(f, "weight column {c:?} holds a non-numeric or non-finite value"),
             Error::NegativeCycle => write!(f, "a negative-weight cycle is reachable from the source"),
+            Error::Recovery(m) => write!(f, "recovery failed: {m}"),
+            Error::NeedsReopen(m) => write!(f, "database needs reopen (writes refused): {m}"),
             Error::Internal(m) => write!(f, "internal engine error: {m}"),
         }
     }
