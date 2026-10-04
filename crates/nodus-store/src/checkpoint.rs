@@ -39,11 +39,11 @@
 //!   (`rel/<R>.{ap,ah,ai,ax}`). Each `.grbmat`/`.idmat`/`.col` file is a single
 //!   self-describing, versioned container for that relation/column's arrays -- functionally
 //!   the same information, packaged more simply. `Ah` (the hypersparse present-vector list)
-//!   is not persisted at all: the relation's entry set is taken at *save* time as sorted
-//!   `(row, col)` pairs (`PublishedStructuralRelation::entries` / `PublishedHyperRelation::
-//!   role_entries`, read directly off the levels' `PublishedMatrix::arena()` arrays in Rust,
-//!   per D-24's "streamed from the read-only container arrays" requirement), and
-//!   `build_csr` re-derives a fresh, dense `Ap`/`Ai` pair from those pairs -- the on-disk
+//!   is not persisted at all: two passes merge each immutable level row newest-wins,
+//!   writing cumulative `Ap` counts first and sorted `Ai` columns second. No complete
+//!   pair list, CSR arrays, or serialized matrix body is allocated during production save.
+//!   Row scratch is bounded by the largest merged row; checksums are incremental beneath
+//!   a buffered writer. Identified triples and sparse column values also stream. The on-disk
 //!   format is always dense CSR (`Ap` has exactly `nrows + 1` entries), never hypersparse,
 //!   regardless of what format the live `PublishedMatrix` happened to be in. This avoids needing to persist or
 //!   reconstruct GraphBLAS's own hypersparse/iso/jumbled bookkeeping (`CsrArena`'s private
@@ -100,7 +100,7 @@
 //!
 //! Every file (including `MANIFEST`) starts with a 4-byte magic tag identifying the file
 //! kind and a `u32` format version, and (version 2, D-24 gap (b)) ends with a 4-byte CRC32C
-//! of everything before it, verified in [`read_file_bounded`] before any field is parsed
+//! of everything before it, verified in `read_file_bounded` before any field is parsed
 //! (mismatch is [`CheckpointError::ChecksumMismatch`]). [`FORMAT_VERSION`] is the only version this module
 //! knows how to read; an unrecognized magic or a version other than
 //! [`FORMAT_VERSION`] is a [`CheckpointError`] (`BadMagic`/`UnsupportedVersion`), never a
@@ -111,7 +111,7 @@
 //! [`CheckpointStore::save`] writes and fsyncs every `snap/<N>/*` file, fsyncs the
 //! directories (children first, up to the store root), then stages `MANIFEST`'s new content
 //! in a temporary file in the root, fsyncs it, [`std::fs::rename`]s it into place, and fsyncs
-//! the root again. All I/O goes through [`crate::ckpt_io`], which a test build can crash at
+//! the root again. All I/O goes through `crate::ckpt_io`, which a test build can crash at
 //! any step. A crash before the rename leaves the previous `MANIFEST` untouched; a crash at
 //! or after it leaves the new, fully durable checkpoint. The precise guarantee, and what is
 //! not guaranteed, is `docs/format.md` section 12.
@@ -348,7 +348,11 @@ fn checked_capacity(what: &str, capacity: u64, slot_count: u64) -> Result<u64> {
 mod wire {
     use super::*;
 
-    pub fn write_header(w: &mut impl Write, magic: [u8; 4], version: u32) -> io::Result<()> {
+    pub fn write_header(
+        w: &mut (impl Write + ?Sized),
+        magic: [u8; 4],
+        version: u32,
+    ) -> io::Result<()> {
         w.write_all(&magic)?;
         w.write_all(&version.to_le_bytes())
     }
@@ -371,37 +375,37 @@ mod wire {
         Ok(version)
     }
 
-    pub fn write_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
+    pub fn write_u32(w: &mut (impl Write + ?Sized), v: u32) -> io::Result<()> {
         w.write_all(&v.to_le_bytes())
     }
     pub fn read_u32(r: &mut Rd<'_>) -> Result<u32> {
         Ok(u32::from_le_bytes(r.take(4)?.try_into().expect("took exactly 4 bytes")))
     }
-    pub fn write_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
+    pub fn write_u64(w: &mut (impl Write + ?Sized), v: u64) -> io::Result<()> {
         w.write_all(&v.to_le_bytes())
     }
     pub fn read_u64(r: &mut Rd<'_>) -> Result<u64> {
         Ok(u64::from_le_bytes(r.take(8)?.try_into().expect("took exactly 8 bytes")))
     }
-    pub fn write_i64(w: &mut impl Write, v: i64) -> io::Result<()> {
+    pub fn write_i64(w: &mut (impl Write + ?Sized), v: i64) -> io::Result<()> {
         w.write_all(&v.to_le_bytes())
     }
     pub fn read_i64(r: &mut Rd<'_>) -> Result<i64> {
         Ok(i64::from_le_bytes(r.take(8)?.try_into().expect("took exactly 8 bytes")))
     }
-    pub fn write_f64(w: &mut impl Write, v: f64) -> io::Result<()> {
+    pub fn write_f64(w: &mut (impl Write + ?Sized), v: f64) -> io::Result<()> {
         w.write_all(&v.to_le_bytes())
     }
     pub fn read_f64(r: &mut Rd<'_>) -> Result<f64> {
         Ok(f64::from_le_bytes(r.take(8)?.try_into().expect("took exactly 8 bytes")))
     }
-    pub fn write_bool(w: &mut impl Write, v: bool) -> io::Result<()> {
+    pub fn write_bool(w: &mut (impl Write + ?Sized), v: bool) -> io::Result<()> {
         w.write_all(&[v as u8])
     }
     pub fn read_bool(r: &mut Rd<'_>) -> Result<bool> {
         Ok(r.take(1)?[0] != 0)
     }
-    pub fn write_bytes(w: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    pub fn write_bytes(w: &mut (impl Write + ?Sized), bytes: &[u8]) -> io::Result<()> {
         write_u64(w, bytes.len() as u64)?;
         w.write_all(bytes)
     }
@@ -411,7 +415,7 @@ mod wire {
         let len = r.checked_count(raw, 1)?;
         Ok(r.take(len)?.to_vec())
     }
-    pub fn write_str(w: &mut impl Write, s: &str) -> io::Result<()> {
+    pub fn write_str(w: &mut (impl Write + ?Sized), s: &str) -> io::Result<()> {
         write_bytes(w, s.as_bytes())
     }
     pub fn read_str(r: &mut Rd<'_>) -> Result<String> {
@@ -419,7 +423,7 @@ mod wire {
         String::from_utf8(bytes)
             .map_err(|e| CheckpointError::Corrupt(format!("string is not valid UTF-8: {e}")))
     }
-    pub fn write_u64_vec(w: &mut impl Write, v: &[u64]) -> io::Result<()> {
+    pub fn write_u64_vec(w: &mut (impl Write + ?Sized), v: &[u64]) -> io::Result<()> {
         write_u64(w, v.len() as u64)?;
         for &x in v {
             write_u64(w, x)?;
@@ -437,7 +441,7 @@ mod wire {
         }
         Ok(out)
     }
-    pub fn write_u32_vec(w: &mut impl Write, v: &[u32]) -> io::Result<()> {
+    pub fn write_u32_vec(w: &mut (impl Write + ?Sized), v: &[u32]) -> io::Result<()> {
         write_u64(w, v.len() as u64)?;
         for &x in v {
             write_u32(w, x)?;
@@ -459,6 +463,7 @@ use wire::*;
 
 /// Builds a dense CSR `(Ap, Ai)` pair (`Ap.len() == nrows + 1`) from an unordered `(row,
 /// col)` pair list -- the canonical on-disk representation [`write_bool_matrix`] writes.
+#[cfg(test)]
 fn build_csr(nrows: u64, mut pairs: Vec<(u64, u64)>) -> (Vec<u64>, Vec<u64>) {
     pairs.sort_unstable();
     let mut ap = vec![0u64; nrows as usize + 1];
@@ -472,7 +477,7 @@ fn build_csr(nrows: u64, mut pairs: Vec<(u64, u64)>) -> (Vec<u64>, Vec<u64>) {
     (ap, ai)
 }
 
-/// Reverses [`build_csr`]: expands a dense `(Ap, Ai)` pair back into `(row, col)` pairs.
+/// Expands a dense `(Ap, Ai)` pair back into `(row, col)` pairs.
 ///
 /// T-083: every `Ap` value read off disk is validated before it is used as a slice index.
 /// The previous version indexed `ai[start..end]` directly, so a single flipped byte in `Ap`
@@ -511,16 +516,31 @@ fn decode_csr(what: &str, ap: &[u64], ai: &[u64], ncols: u64) -> Result<Vec<(u64
     Ok(out)
 }
 
-/// Writes a BOOL matrix image from its complete, newest-wins `(row, col)` entry set (what
-/// `PublishedStructuralRelation::entries` / `PublishedHyperRelation::role_entries` yield).
-fn write_bool_matrix(path: &Path, nrows: u64, pairs: Vec<(u64, u64)>) -> Result<()> {
-    let (ap, ai) = build_csr(nrows, pairs);
-    let mut w: Vec<u8> = Vec::new();
-    write_header(&mut w, MAGIC_BOOL_MATRIX, FORMAT_VERSION)?;
-    write_u64(&mut w, nrows)?;
-    write_u64_vec(&mut w, &ap)?;
-    write_u64_vec(&mut w, &ai)?;
-    write_checked(path, w)?;
+/// Writes dense CSR directly from immutable newest-first levels in two passes.
+/// Scratch is bounded by the largest merged row and level count, not matrix nnz.
+fn write_bool_matrix(
+    path: &Path,
+    nrows: u64,
+    levels: &[std::sync::Arc<nodus_core::level::Level<bool>>],
+) -> Result<()> {
+    write_checked_stream(path, |w| {
+        write_header(w, MAGIC_BOOL_MATRIX, FORMAT_VERSION)?;
+        write_u64(w, nrows)?;
+        write_u64(w, nrows + 1)?;
+        write_u64(w, 0)?;
+        let mut nnz = 0u64;
+        for row in 0..nrows {
+            nnz += nodus_core::level::levels_row(levels, row).len() as u64;
+            write_u64(w, nnz)?;
+        }
+        write_u64(w, nnz)?;
+        for row in 0..nrows {
+            for col in nodus_core::level::levels_row(levels, row) {
+                write_u64(w, col)?;
+            }
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -549,17 +569,20 @@ fn read_bool_matrix(path: &Path, expect_nrows: u64, ncols: u64, limit: u64) -> R
     decode_csr(&r.what, &ap, &ai, ncols)
 }
 
-fn write_identified_matrix(path: &Path, edges: impl Iterator<Item = (u64, u64, EdgeId)>) -> Result<()> {
-    let triples: Vec<(u64, u64, u64)> = edges.map(|(s, t, e)| (s, t, e.to_raw())).collect();
-    let mut w: Vec<u8> = Vec::new();
-    write_header(&mut w, MAGIC_IDENTIFIED, FORMAT_VERSION)?;
-    write_u64(&mut w, triples.len() as u64)?;
-    for (s, t, raw) in triples {
-        write_u64(&mut w, s)?;
-        write_u64(&mut w, t)?;
-        write_u64(&mut w, raw)?;
-    }
-    write_checked(path, w)?;
+fn write_identified_matrix<I: Iterator<Item = (u64, u64, EdgeId)>>(
+    path: &Path,
+    edges: impl Fn() -> I,
+) -> Result<()> {
+    write_checked_stream(path, |w| {
+        write_header(w, MAGIC_IDENTIFIED, FORMAT_VERSION)?;
+        write_u64(w, edges().count() as u64)?;
+        for (s, t, e) in edges() {
+            write_u64(w, s)?;
+            write_u64(w, t)?;
+            write_u64(w, e.to_raw())?;
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -583,7 +606,7 @@ fn read_identified_matrix(path: &Path, capacity: u64, limit: u64) -> Result<Vec<
 }
 
 /// The `Value` tag byte used in a column's on-disk entries. `Null` is never written (see
-/// [`Column::iter_entries`]'s own doc comment: it only ever yields currently-valid entries).
+/// [`Column::iter_present`]'s own doc comment: it only ever yields currently-valid entries).
 const VALUE_TAG_BOOL: u8 = 0;
 const VALUE_TAG_I64: u8 = 1;
 const VALUE_TAG_F64: u8 = 2;
@@ -591,9 +614,9 @@ const VALUE_TAG_STRING: u8 = 3;
 const VALUE_TAG_BYTES: u8 = 4;
 const VALUE_TAG_TIMESTAMP: u8 = 5;
 
-fn write_value(w: &mut impl Write, value: &Value) -> io::Result<()> {
+fn write_value(w: &mut (impl Write + ?Sized), value: &Value) -> io::Result<()> {
     match value {
-        Value::Null => unreachable!("Column::iter_entries never yields Value::Null"),
+        Value::Null => unreachable!("Column::iter_present never yields Value::Null"),
         Value::Bool(b) => {
             w.write_all(&[VALUE_TAG_BOOL])?;
             write_bool(w, *b)
@@ -630,20 +653,24 @@ fn read_value(r: &mut Rd<'_>) -> Result<Value> {
         VALUE_TAG_STRING => Value::String(read_str(r)?),
         VALUE_TAG_BYTES => Value::Bytes(read_bytes(r)?),
         VALUE_TAG_TIMESTAMP => Value::Timestamp(read_i64(r)?),
-        other => return Err(CheckpointError::Corrupt(format!("unknown value tag {other}"))),
+        other => {
+            return Err(CheckpointError::Corrupt(format!(
+                "unknown value tag {other}"
+            )))
+        }
     })
 }
 
 fn write_column(path: &Path, column: &Column) -> Result<()> {
-    let entries: Vec<(u64, Value)> = column.iter_entries().collect();
-    let mut w: Vec<u8> = Vec::new();
-    write_header(&mut w, MAGIC_COLUMN, FORMAT_VERSION)?;
-    write_u64(&mut w, entries.len() as u64)?;
-    for (idx, value) in &entries {
-        write_u64(&mut w, *idx)?;
-        write_value(&mut w, value)?;
-    }
-    write_checked(path, w)?;
+    write_checked_stream(path, |w| {
+        write_header(w, MAGIC_COLUMN, FORMAT_VERSION)?;
+        write_u64(w, column.iter_present().count() as u64)?;
+        for (idx, value) in column.iter_present() {
+            write_u64(w, idx)?;
+            write_value(w, &value)?;
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -702,8 +729,8 @@ struct Catalog {
 }
 
 fn write_catalog(path: &Path, catalog: &Catalog) -> Result<()> {
-    let mut w: Vec<u8> = Vec::new();
-    write_header(&mut w, MAGIC_CATALOG, FORMAT_VERSION)?;
+    write_checked_stream(path, |mut w| {
+        write_header(&mut w, MAGIC_CATALOG, FORMAT_VERSION)?;
 
     write_u64(&mut w, catalog.structural.len() as u64)?;
     for e in &catalog.structural {
@@ -717,23 +744,24 @@ fn write_catalog(path: &Path, catalog: &Catalog) -> Result<()> {
         write_u64(&mut w, e.capacity)?;
     }
 
-    write_u64(&mut w, catalog.hyper.len() as u64)?;
-    for e in &catalog.hyper {
-        write_str(&mut w, &e.name)?;
-        write_u64(&mut w, e.roles.len() as u64)?;
-        for role in &e.roles {
-            write_str(&mut w, role)?;
+        write_u64(&mut w, catalog.hyper.len() as u64)?;
+        for e in &catalog.hyper {
+            write_str(&mut w, &e.name)?;
+            write_u64(&mut w, e.roles.len() as u64)?;
+            for role in &e.roles {
+                write_str(&mut w, role)?;
+            }
+            write_u64(&mut w, e.vertex_capacity)?;
+            write_u64(&mut w, e.edge_capacity)?;
         }
-        write_u64(&mut w, e.vertex_capacity)?;
-        write_u64(&mut w, e.edge_capacity)?;
-    }
 
     write_u64(&mut w, catalog.columns.len() as u64)?;
     for name in &catalog.columns {
         write_str(&mut w, name)?;
     }
 
-    write_checked(path, w)?;
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -803,13 +831,14 @@ fn write_generations(
     vertices: &VertexSlotAllocator,
     edges: &EdgeSlotAllocator,
 ) -> Result<()> {
-    let mut w: Vec<u8> = Vec::new();
-    write_header(&mut w, MAGIC_GENERATIONS, FORMAT_VERSION)?;
-    write_u32_vec(&mut w, vertices.gens())?;
-    write_u64_vec(&mut w, vertices.free_list())?;
-    write_u32_vec(&mut w, edges.gens())?;
-    write_u64_vec(&mut w, edges.free_list())?;
-    write_checked(path, w)?;
+    write_checked_stream(path, |mut w| {
+        write_header(&mut w, MAGIC_GENERATIONS, FORMAT_VERSION)?;
+        write_u32_vec(&mut w, vertices.gens())?;
+        write_u64_vec(&mut w, vertices.free_list())?;
+        write_u32_vec(&mut w, edges.gens())?;
+        write_u64_vec(&mut w, edges.free_list())?;
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -900,10 +929,39 @@ fn read_file_bounded(path: &Path, limit: u64, magic: [u8; 4]) -> Result<Vec<u8>>
 }
 
 /// Appends the CRC32C trailer to `body` and writes the whole file.
-fn write_checked(path: &Path, mut body: Vec<u8>) -> io::Result<()> {
-    let crc = crate::crc32c::crc32c(&body);
-    body.extend_from_slice(&crc.to_le_bytes());
-    crate::ckpt_io::write_synced(path, &body)
+/// Hash only accepted bytes, beneath the buffer so CRC folds full chunks rather
+/// than one scalar at a time. The trailer is written outside the checksum writer.
+struct CheckedWriter<W> {
+    inner: W,
+    crc: crate::crc32c::Crc32c,
+}
+impl<W: Write> Write for CheckedWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(bytes)?;
+        self.crc.update(&bytes[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_checked_stream(
+    path: &Path,
+    body: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    crate::ckpt_io::write_synced_with(path, |file| {
+        let checked = CheckedWriter {
+            inner: file,
+            crc: crate::crc32c::Crc32c::new(),
+        };
+        let mut buffered = std::io::BufWriter::new(checked);
+        body(&mut buffered)?;
+        buffered.flush()?;
+        let checked = buffered.into_inner().map_err(|e| e.into_error())?;
+        let crc = checked.crc.finish();
+        checked.inner.write_all(&crc.to_le_bytes())
+    })
 }
 
 /// Writes `content` to a temporary file in `dir` and atomically renames it to `final_name`
@@ -945,7 +1003,7 @@ fn encode_manifest(data: ManifestData) -> Vec<u8> {
 }
 
 /// Decodes an already CRC-verified, trailer-stripped `MANIFEST` body (see
-/// [`read_file_bounded`]).
+/// `read_file_bounded`).
 fn decode_manifest(bytes: &[u8]) -> Result<ManifestData> {
     let mut r = Rd::new(bytes, "MANIFEST");
     read_header(&mut r, MAGIC_MANIFEST)?;
@@ -1088,7 +1146,11 @@ impl CheckpointStore {
 
         for (name, rel) in snapshot.structural_iter() {
             let capacity = rel.capacity();
-            write_bool_matrix(&dir.join("rel").join(format!("{name}.grbmat")), capacity, rel.entries())?;
+            write_bool_matrix(
+                &dir.join("rel").join(format!("{name}.grbmat")),
+                capacity,
+                rel.levels(),
+            )?;
             catalog.structural.push(StructuralEntry {
                 name: name.to_string(),
                 capacity,
@@ -1096,7 +1158,9 @@ impl CheckpointStore {
         }
 
         for (name, rel) in snapshot.identified_iter() {
-            write_identified_matrix(&dir.join("rel").join(format!("{name}.idmat")), rel.edges())?;
+            write_identified_matrix(&dir.join("rel").join(format!("{name}.idmat")), || {
+                rel.edges()
+            })?;
             catalog.identified.push(IdentifiedEntry {
                 name: name.to_string(),
                 capacity: rel.capacity(),
@@ -1106,13 +1170,13 @@ impl CheckpointStore {
         for (name, rel) in snapshot.hyper_iter() {
             let roles: Vec<String> = rel.roles().map(String::from).collect();
             for role in &roles {
-                let entries = rel
-                    .role_entries(role)
-                    .expect("role_entries must exist for every name rel.roles() yields");
+                let levels = rel
+                    .role_levels(role)
+                    .expect("role_levels must exist for every name rel.roles() yields");
                 write_bool_matrix(
                     &dir.join("inc").join(format!("{name}__{role}.grbmat")),
                     rel.vertex_capacity(),
-                    entries,
+                    levels,
                 )?;
             }
             catalog.hyper.push(HyperEntry {
@@ -1361,11 +1425,16 @@ mod tests {
                 .unwrap();
             *snap.edge_allocator_mut() = edges;
 
-            snap.column_mut("age").unwrap().set(verts.resolve(ids[0]).unwrap(), Value::I64(30));
-            snap.column_mut("age").unwrap().set(verts.resolve(ids[1]).unwrap(), Value::I64(41));
-            snap.column_mut("nickname")
+            snap.column_mut("age")
                 .unwrap()
-                .set(verts.resolve(ids[2]).unwrap(), Value::String("robin".to_string()));
+                .set(verts.resolve(ids[0]).unwrap(), Value::I64(30));
+            snap.column_mut("age")
+                .unwrap()
+                .set(verts.resolve(ids[1]).unwrap(), Value::I64(41));
+            snap.column_mut("nickname").unwrap().set(
+                verts.resolve(ids[2]).unwrap(),
+                Value::String("robin".to_string()),
+            );
 
             Ok(())
         })
@@ -1486,6 +1555,44 @@ mod tests {
         assert_equivalent(&original, loaded.snapshot(), &ids);
     }
 
+    #[test]
+    fn checked_writer_hashes_only_bytes_accepted_by_short_writes() {
+        struct ShortWriter(Vec<u8>);
+        impl Write for ShortWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let n = bytes.len().min(3);
+                self.0.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let body = b"a checksum must count short writes exactly once";
+        let mut checked = CheckedWriter {
+            inner: ShortWriter(Vec::new()),
+            crc: crate::crc32c::Crc32c::new(),
+        };
+        checked.write_all(body).unwrap();
+        assert_eq!(checked.inner.0, body);
+        assert_eq!(checked.crc.finish(), crate::crc32c::crc32c(body));
+    }
+
+    fn append_test_crc(body: &mut Vec<u8>) {
+        let crc = crate::crc32c::crc32c(body);
+        body.extend_from_slice(&crc.to_le_bytes());
+    }
+
+    fn assert_legacy_bool_bytes(path: &Path, nrows: u64, pairs: Vec<(u64, u64)>) {
+        let (ap, ai) = build_csr(nrows, pairs);
+        let mut expected = Vec::new();
+        write_header(&mut expected, MAGIC_BOOL_MATRIX, FORMAT_VERSION).unwrap();
+        write_u64(&mut expected, nrows).unwrap();
+        write_u64_vec(&mut expected, &ap).unwrap();
+        write_u64_vec(&mut expected, &ai).unwrap();
+        append_test_crc(&mut expected);
+        assert_eq!(fs::read(path).unwrap(), expected, "{path:?}");
+    }
 
     /// **D-15'/D-16' Stage 2: a checkpoint is a full compaction.** The same sample database
     /// built under `SizeTiered { fanout: 1, min_levels: 8 }` (adjacent levels merge only as a
@@ -1551,6 +1658,57 @@ mod tests {
         let dir = temp_dir("roundtrip-tiered");
         let store = CheckpointStore::open(&dir).unwrap();
         store.save(&original, 7).unwrap();
+        // The streaming writer preserves every v2 byte, including its CRC trailer,
+        // against the former pair-list/CSR encoder with real tombstones and roles.
+        let saved = store.snap_dir(0);
+        for (name, rel) in original.structural_iter() {
+            assert_legacy_bool_bytes(
+                &saved.join("rel").join(format!("{name}.grbmat")),
+                rel.capacity(),
+                rel.entries(),
+            );
+        }
+        for (name, rel) in original.hyper_iter() {
+            for role in rel.roles() {
+                assert_legacy_bool_bytes(
+                    &saved.join("inc").join(format!("{name}__{role}.grbmat")),
+                    rel.vertex_capacity(),
+                    rel.role_entries(role).unwrap(),
+                );
+            }
+        }
+        for (name, rel) in original.identified_iter() {
+            let triples: Vec<_> = rel.edges().collect();
+            let mut expected = Vec::new();
+            write_header(&mut expected, MAGIC_IDENTIFIED, FORMAT_VERSION).unwrap();
+            write_u64(&mut expected, triples.len() as u64).unwrap();
+            for (s, t, e) in triples {
+                write_u64(&mut expected, s).unwrap();
+                write_u64(&mut expected, t).unwrap();
+                write_u64(&mut expected, e.to_raw()).unwrap();
+            }
+            append_test_crc(&mut expected);
+            assert_eq!(
+                fs::read(saved.join("rel").join(format!("{name}.idmat"))).unwrap(),
+                expected
+            );
+        }
+        for (name, column) in original.column_iter() {
+            let entries: Vec<_> = column.iter_entries().collect();
+            let mut expected = Vec::new();
+            write_header(&mut expected, MAGIC_COLUMN, FORMAT_VERSION).unwrap();
+            write_u64(&mut expected, entries.len() as u64).unwrap();
+            for (idx, value) in entries {
+                write_u64(&mut expected, idx).unwrap();
+                write_value(&mut expected, &value).unwrap();
+            }
+            append_test_crc(&mut expected);
+            assert_eq!(
+                fs::read(saved.join("col").join(format!("{name}.col"))).unwrap(),
+                expected
+            );
+        }
+
         let ctx = Context::new();
         let loaded = store.load(&ctx).unwrap().expect("a checkpoint was just saved");
         let snap = loaded.snapshot();
@@ -1956,7 +2114,10 @@ mod tests {
                     // Orphan GC: only the live checkpoint's directory (or none) remains.
                     let live = store.read_manifest().unwrap().map(|m| m.snapshot_id);
                     let mut dirs: Vec<String> = fs::read_dir(dir.join("snap"))
-                        .map(|rd| rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect())
+                        .map(|rd| {
+                            rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                                .collect()
+                        })
                         .unwrap_or_default();
                     dirs.sort();
                     assert_eq!(dirs, live.map(|i| vec![i.to_string()]).unwrap_or_default(), "{ctx_msg}");

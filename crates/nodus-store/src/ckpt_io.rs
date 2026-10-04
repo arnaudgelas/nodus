@@ -1,6 +1,6 @@
 //! The checkpoint writer's I/O points (D-24 write protocol), behind one small seam.
 //!
-//! Every mutation `CheckpointStore::save` makes to the filesystem goes through the four
+//! Every mutation `CheckpointStore::save` makes to the filesystem goes through the
 //! functions here, so a test build can crash the save at each one. In non-test builds the
 //! functions are direct calls with no hook. Under `cfg(test)` a thread-local [`fault::Plan`]
 //! can fail the Nth step (and every step after it, modelling a dead process), tear the
@@ -43,6 +43,24 @@ pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     #[cfg(test)]
     fault::synced(path);
     Ok(())
+}
+
+/// Streams a file body before the same durable flush as [`write_synced`].
+/// Only an explicitly installed test fault/trace session collects the body for
+/// precise half-write simulation. Ordinary unit tests and production both stream.
+pub(crate) fn write_synced_with(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if fault::active() {
+        let mut bytes = Vec::new();
+        write(&mut bytes)?;
+        return write_synced(path, &bytes);
+    }
+    let mut f = File::create(path)?;
+    write(&mut f)?;
+    durable_flush(&f)
 }
 
 /// Makes the directory entries of `dir` (creations, renames) durable.
@@ -106,6 +124,7 @@ pub(crate) mod fault {
     #[derive(Default)]
     pub struct State {
         plan: Option<Plan>,
+        installed: bool,
         pub steps: usize,
         pub crashed: bool,
         pub trace: Vec<(Op, PathBuf)>,
@@ -127,7 +146,17 @@ pub(crate) mod fault {
 
     /// Installs a plan (or `None` to just trace) and resets all state.
     pub fn install(plan: Option<Plan>) {
-        STATE.with(|s| *s.borrow_mut() = State { plan, ..State::default() });
+        STATE.with(|s| {
+            *s.borrow_mut() = State {
+                plan,
+                installed: true,
+                ..State::default()
+            }
+        });
+    }
+
+    pub fn active() -> bool {
+        STATE.with(|s| s.borrow().installed)
     }
 
     /// Removes and returns the state accumulated since [`install`].
@@ -158,7 +187,11 @@ pub(crate) mod fault {
             return Err(crashed());
         }
         if op == Op::Mkdir {
-            STATE.with(|s| s.borrow_mut().unsynced_dirs.push(path.parent().unwrap_or(path).to_path_buf()));
+            STATE.with(|s| {
+                s.borrow_mut()
+                    .unsynced_dirs
+                    .push(path.parent().unwrap_or(path).to_path_buf())
+            });
         }
         Ok(())
     }
