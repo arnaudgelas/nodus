@@ -36,6 +36,31 @@ raw measurements. A parent rerun measured 18,497,711 bytes and 24.6 ms load at 1
 entries; timing differs under machine load. These are measurements of the recorded revisions,
 not a claim of end-to-end streaming load or a fixed throughput guarantee.
 
+Checkpoint load now streams end to end (lane note `lane-notes/streaming-load.md`, raw runs in
+`measurements/streaming-load/`). Every file is read through a fixed 64 KiB window with an
+incremental CRC32C verified before any result is returned (a corrupt file still reports
+`ChecksumMismatch`); BOOL matrices are decoded straight into GraphBLAS-allocated `Ap`/`Ai`
+arrays and adopted without a copy; identified relations stream into their side tables and derive
+the representative level from them, skipping the mutable matrix and the two write-set copies;
+generations validate with a bitmap instead of a hash set; and the final `Snapshot::check()` no
+longer materializes every arena pair or copies both side-table directions. A running
+`LoadBudget` bounds the total (not just each file) against the existing `MemoryLimit`. Release
+runs at 1M entries / 100k vertices, fresh process, same files: structural transient Rust heap
+18,498,223 -> 566,287 B, hyper 19,301,749 -> 1,466,319 B, identified 537.9 MB -> 178.6 MB; peak RSS
+39.7 -> 13.2 MB (structural). Checkpoint v2 bytes are unchanged. Timings in those runs were taken
+under load average ~20 from other lanes; a quiet earlier pair read structural 17.7 -> 11.7 ms and
+identified 1,945 -> 959 ms, but only heap numbers are claimed as stable.
+
+`WriteTxn::add_edges_batch` and `add_hyperedges_batch` now import directly: a sorted,
+deduplicated COO batch becomes one immutable level (dense `Ap`/`Ai` filled in place in GraphBLAS
+memory) instead of per-entry `BTreeMap`/`BTreeSet` insertions, for an empty relation or a batch of
+at least 4,096 into a relation without pending writes; other cases keep the per-entry path.
+Hypergraph frontier operators (`hyper_expand`, frontier co-membership, `HyperEdgeQuery::members`)
+dedup on raw slots (sort + dedup, ids minted once) rather than `HashSet<EdgeId>`/`HashSet<VertexId>`.
+1M-edge structural import fill 231-356 ms -> 20 ms; 200k-hyperedge batch 255-271 -> 23 ms; frontier
+k=1/16/256 per call 3.1/46/803 us -> 2.5/36/556 us, with identical result checksums (loaded machine;
+`measurements/streaming-load/import-*.jsonl`).
+
 Checkpoint save/load and garbage collection now use cross-process file locks. Metadata
 preflight rejects unsafe names and filename collisions; files are created without truncating
 existing data. Load rejects inode aliases and symlink traversal, including the snapshot root.
@@ -56,10 +81,10 @@ The opt-out is tested in isolation; real-fork and acquired Snapshot behavior rem
 | v1 | Connect WAL/recovery to facade commits | Operation encoding/apply target, durable-before-publish lifecycle, real replay into loaded state, log/checkpoint watermark, bounded log/backpressure, snapshot-drain retry and failure state. Do not expose durability claims until these are implemented and crash-verified together. |
 | v1 | Epoch retirement and background compaction | Default EveryCommit policy remains deliberate until workload evidence justifies OLTP tiering. |
 | Persistence | Compression | Zstd framing, decoder limits, compatibility/versioning and measurements; no new dependency was introduced here. |
-| Persistence | End-to-end streaming load and bounded recovery memory | Direct CSR reconstruction reduces rebuilding, but per-file buffering, allocator/column validation, total budget accounting and identified side-table memory still need attention. |
+| Persistence | End-to-end streaming load and bounded recovery memory | Done for BOOL matrices, identified relations, columns and generations (see the streaming-load paragraph above). Remaining: the catalog is still one buffered file; identified side tables are still nested `BTreeMap`/`Vec` structures (about 179 B/edge); column and identified budget charges are documented estimates; zstd and dense-`Ap`-on-disk are unchanged. Linux and quiet-machine timing repeats are not run. |
 | Persistence | Detect missing final log segments | The current segment format has no durable expected-tail manifest/header chain, so deletion of a suffix cannot always be detected. Earlier torn segments are rejected without a repair path. |
 | Validation | LDBC SNB and remaining real-data probes | Multi-role/multi-level hypergraphs, full LiveJournal identified relations on a larger-memory host, concurrent-read scaling, SSSP/join performance and repeat measurements on a quiet machine. |
-| Performance | Hypergraph slot dedup and direct sorted-COO imports | Benchmark-local slot dedup is not yet an engine path. Imports still pay per-entry write-map overhead. |
+| Performance | Hypergraph slot dedup and direct sorted-COO imports | Both are engine paths now (see the paragraph above). Remaining: identified-relation and incremental (small-batch) imports still use the per-entry write-set; role AND/OR still use `HashSet<EdgeId>`; `levels_col` transpose building still dominates frontier time on hubs. |
 | API | Forked inherited snapshots | Database and inherited transaction entry guards exist. Already-acquired snapshots remain explicitly unguarded; add real-fork process tests and settle that contract. |
 | API | Scoped planner/statistics and indexes | Filter-before-expand is not mechanically enforced. Indexes remain deliberately deferred unless users need them. |
 | Interchange | Parquet and richer edge-property interchange | The evaluated Arrow tree conflicts with the licence allowlist. Reevaluate dependencies or explicitly change policy; CSV/MatrixMarket remain structural and HIF skips edge attrs. |

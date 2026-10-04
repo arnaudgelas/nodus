@@ -516,6 +516,13 @@ impl WorkingStructuralRelation {
         Ok(Self { levels: WorkingLevels::from_base(vec![level], capacity, capacity) })
     }
 
+    /// Adopts an arena that was decoded in place (see `graphblas::container::
+    /// CsrArenaBuilder`) as the single immutable base level: no copy, no write-set.
+    pub fn from_bool_arena(capacity: u64, arena: graphblas::container::CsrArena<bool>, epoch: u64) -> Result<Self> {
+        let level = Arc::new(Level::<bool>::from_bool_arena(capacity, capacity, arena, epoch)?);
+        Ok(Self { levels: WorkingLevels::from_base(vec![level], capacity, capacity) })
+    }
+
     /// The dimension the level this commit produces will have.
     pub fn capacity(&self) -> u64 {
         self.levels.nrows()
@@ -549,32 +556,27 @@ impl WorkingStructuralRelation {
         Ok(true)
     }
 
-    /// **T-025 bulk load.** Records an entire, already **sorted and deduplicated** COO batch
-    /// of `(src slot, dst slot)` pairs in one pass: the capacity is grown once for the whole
-    /// batch and each pair costs one existence probe plus one `record_add`, instead of
-    /// `add_edge`'s per-edge id resolution, per-edge capacity check and second probe.
-    /// Returns how many pairs were not already present.
+    /// **T-025 bulk load, direct sorted-COO import.** Adds an entire, already **sorted and
+    /// deduplicated** COO batch of `(src slot, dst slot)` pairs: the capacity is grown once
+    /// for the whole batch, then [`WorkingLevels::import_sorted_adds`] turns the pairs the
+    /// relation does not already hold straight into one immutable level (no per-entry
+    /// write-set `BTreeMap`/`BTreeSet` insertion) whenever the transaction has no pending
+    /// writes and the batch is large or the relation empty; otherwise it records per entry
+    /// as before. Returns how many pairs were not already present.
     ///
     /// The caller must have resolved the slots (`VertexSlotAllocator::resolve`) and sorted
     /// and deduplicated the pairs; `debug_assert` checks the ordering.
     ///
-    /// **06 §2 guardrails.** This writes only into *this commit's write-set*, exactly as
-    /// `add_edge` does; [`Self::publish`] then builds **one new peer level** from it. No
-    /// existing matrix is accumulated into, nothing is resized, nothing is cleared, and the
-    /// write-set is still consumed once and dropped with the working copy.
-    pub fn add_edges_sorted_slots(&mut self, pairs: &[(u64, u64)]) -> usize {
+    /// **06 §2 guardrails.** The new level is an ordinary peer level on top of the base --
+    /// nothing is accumulated into an existing matrix, nothing is resized, nothing is
+    /// cleared; [`Self::publish`] merges or reuses it under the compaction policy exactly as
+    /// it does a level built from the write-set.
+    pub fn add_edges_sorted_slots(&mut self, pairs: &[(u64, u64)]) -> Result<usize> {
         debug_assert!(pairs.windows(2).all(|w| w[0] < w[1]), "batch must be sorted and deduplicated");
-        let Some(&(last_s, _)) = pairs.last() else { return 0 };
+        let Some(&(last_s, _)) = pairs.last() else { return Ok(0) };
         let max_col = pairs.iter().map(|&(_, t)| t).max().unwrap_or(0);
         self.ensure_capacity(last_s.max(max_col) + 1);
-        let mut added = 0;
-        for &(s, t) in pairs {
-            if !self.levels.contains(s, t) {
-                added += 1;
-            }
-            self.levels.record_add(s, t, true);
-        }
-        added
+        self.levels.import_sorted_adds(pairs)
     }
 
     /// Removes edge `s -> t` if present. Returns `true` if it was actually removed.
@@ -860,7 +862,7 @@ impl Table {
     }
 
     /// The edges `outer -> inner`, in insertion order (empty slice if none).
-    fn list(&self, outer: u64, inner: u64) -> &[EdgeId] {
+    pub(crate) fn list(&self, outer: u64, inner: u64) -> &[EdgeId] {
         self.get(outer).and_then(|lists| lists.get(&inner)).map(Vec::as_slice).unwrap_or(&[])
     }
 
@@ -872,6 +874,13 @@ impl Table {
 
     fn push(&mut self, outer: u64, inner: u64, edge: EdgeId) {
         self.lists_mut(outer).entry(inner).or_default().push(edge);
+    }
+
+    /// [`Self::push`] that starts a new pair's list at capacity 1 instead of `Vec`'s minimum
+    /// of 4: bulk restoration holds mostly single-edge pairs, so this saves three words of
+    /// heap per pair per direction. Later pushes grow the list as usual.
+    fn push_compact(&mut self, outer: u64, inner: u64, edge: EdgeId) {
+        self.lists_mut(outer).entry(inner).or_insert_with(|| Vec::with_capacity(1)).push(edge);
     }
 
     /// Remove one edge from `outer -> inner`; `true` if it was present. Copies nothing when
@@ -930,6 +939,16 @@ impl Table {
         }
     }
 
+    /// Every `(outer, inner, edges)` pair with its whole list, borrowed -- no copy. Order
+    /// across outers is unspecified; within an outer, by `inner`.
+    pub(crate) fn pair_lists(&self) -> impl Iterator<Item = (u64, u64, &[EdgeId])> + '_ {
+        self.chunks.values().flat_map(|chunk| {
+            chunk.iter().flat_map(|(&outer, lists)| {
+                lists.iter().map(move |(&inner, list)| (outer, inner, list.as_slice()))
+            })
+        })
+    }
+
     /// Every `(outer, inner, EdgeId)` triple. Per-`outer` order is by `inner` then insertion;
     /// order across outers is unspecified.
     fn iter(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
@@ -947,6 +966,11 @@ impl SideTables {
     fn insert(&mut self, s: u64, t: u64, edge: EdgeId) {
         self.by_st.push(s, t, edge);
         self.by_ts.push(t, s, edge);
+    }
+
+    fn insert_compact(&mut self, s: u64, t: u64, edge: EdgeId) {
+        self.by_st.push_compact(s, t, edge);
+        self.by_ts.push_compact(t, s, edge);
     }
 
     /// Remove one edge from both directions; `true` if it was present.
@@ -1042,13 +1066,6 @@ impl SideTables {
     /// Every `(s_idx, t_idx, EdgeId)` triple, flattened out of `by_st`.
     fn edges(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
         self.by_st.iter()
-    }
-
-    /// Every `(t_idx, s_idx, EdgeId)` triple, flattened out of `by_ts`. Added for T-082's
-    /// invariant checker ([`crate::check`]), which must confirm the two directions hold the
-    /// same multiset -- `by_ts` has no other reader outside this module.
-    fn edges_by_target(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
-        self.by_ts.iter()
     }
 }
 
@@ -1382,17 +1399,9 @@ impl PublishedIdentifiedRelation {
         self.tables.edges()
     }
 
-    /// The published side tables (for structural-sharing and MVCC assertions in tests).
-    #[cfg(test)]
+    /// The published side tables (read in place by the invariant checker; also used by tests).
     pub(crate) fn tables(&self) -> &Arc<SideTables> {
         &self.tables
-    }
-
-    /// Every `(t_idx, s_idx, EdgeId)` triple held by the reverse side table. Added for
-    /// T-082's invariant checker ([`crate::check`]): the forward direction is already public
-    /// as [`Self::edges`], but confirming `by_st`/`by_ts` agree needs the reverse one too.
-    pub(crate) fn edges_by_target(&self) -> impl Iterator<Item = (u64, u64, EdgeId)> + '_ {
-        self.tables.edges_by_target()
     }
 
     /// Rebuild the writer's working form for the next commit: O(#levels) `Arc` clones plus
@@ -1440,6 +1449,76 @@ pub struct WorkingIdentifiedRelation {
     removes: BTreeMap<(u64, u64), Vec<EdgeId>>,
     /// `(t, s)` of every key in `adds` or `removes`, for column-side reads.
     touched_by_t: BTreeSet<(u64, u64)>,
+}
+
+/// Direct checkpoint restoration of an identified relation: triples are appended one at a
+/// time (so a loader can stream them from disk and validate as it goes) straight into the
+/// side tables; [`Self::into_working`] then derives the representative level from the tables
+/// in row order and adopts both as the relation's immutable base.
+///
+/// This bypasses the mutable matrix (`set_element` + `wait`), the intermediate per-pair
+/// map, and the transaction write-sets (`adds`, `touched_by_t`, `WorkingLevels::writes`) that
+/// [`WorkingIdentifiedRelation::from_relation`] fills -- each of which held a full second
+/// copy of the relation's edges while the first was still alive. Triples must arrive in each
+/// pair's insertion order (the checkpoint writer's order); the last edge of a pair is its
+/// representative, exactly as for [`IdentifiedRelation::from_edges`].
+pub struct IdentifiedRestore {
+    tables: SideTables,
+    edges: u64,
+}
+
+impl Default for IdentifiedRestore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IdentifiedRestore {
+    /// An empty restoration.
+    pub fn new() -> Self {
+        Self { tables: SideTables::default(), edges: 0 }
+    }
+
+    /// Appends one edge `s -> t`.
+    pub fn push(&mut self, s: u64, t: u64, edge: EdgeId) {
+        self.tables.insert_compact(s, t, edge);
+        self.edges += 1;
+    }
+
+    /// Edges appended so far.
+    pub fn len(&self) -> u64 {
+        self.edges
+    }
+
+    /// Whether no edge has been appended.
+    pub fn is_empty(&self) -> bool {
+        self.edges == 0
+    }
+
+    /// Seals the restoration at `capacity` (grown like every other constructor) with the
+    /// level at `epoch`. Every pushed slot must be below `capacity`.
+    pub fn into_working(self, capacity: u64, epoch: u64) -> Result<WorkingIdentifiedRelation> {
+        let cap = grown_capacity(INITIAL_CAPACITY, capacity.max(INITIAL_CAPACITY));
+        let tables = &self.tables;
+        let writes = (0..cap).flat_map(|s| {
+            tables.by_st.get(s).into_iter().flat_map(move |lists| {
+                lists.iter().map(move |(&t, list)| {
+                    let rep = list.last().expect("a stored list is never empty");
+                    ((s, t), Some(EdgeIdRaw(rep.to_raw())))
+                })
+            })
+        });
+        let csr = crate::level::LevelCsr::<EdgeIdRaw>::from_sorted_writes(cap, cap, epoch, writes);
+        let level = Arc::new(Level::from_csr(&csr)?);
+        drop(csr);
+        Ok(WorkingIdentifiedRelation {
+            levels: WorkingLevels::from_base(vec![level], cap, cap),
+            base_tables: Arc::new(self.tables),
+            adds: BTreeMap::new(),
+            removes: BTreeMap::new(),
+            touched_by_t: BTreeSet::new(),
+        })
+    }
 }
 
 impl WorkingIdentifiedRelation {

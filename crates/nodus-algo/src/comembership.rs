@@ -54,17 +54,11 @@ pub fn hyper_expand_set(
     check_role(hyper_name, hyper, from_role)?;
     check_role(hyper_name, hyper, to_role)?;
     let verts = snapshot.vertex_allocator();
-    let edges = snapshot.edge_allocator();
 
-    let mut incident_edges = HashSet::new();
-    for &v in frontier {
-        incident_edges.extend(hyper.incident(verts, edges, v, from_role)?);
-    }
-    let mut next = HashSet::new();
-    for e in incident_edges {
-        next.extend(hyper.members(verts, edges, e, to_role)?);
-    }
-    Ok(next)
+    // Slot-level engine path: dedup happens on raw slots (sort + dedup) and ids are minted
+    // only for the distinct result, instead of a `HashSet<EdgeId>` of every incident edge and
+    // a `HashSet<VertexId>` fed one `Vec<VertexId>` per hyperedge.
+    Ok(hyper.expand_frontier(verts, frontier.iter().copied(), from_role, to_role)?.into_iter().collect())
 }
 
 /// The cardinality-guarded matrix form of co-membership (D-13'' §4): `H_{r1} . H_{r2}ᵀ` (structural

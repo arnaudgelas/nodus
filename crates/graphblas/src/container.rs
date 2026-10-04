@@ -589,28 +589,13 @@ impl<T: GraphBlasType> CsrArena<T> {
         ax: &[T],
         iso: bool,
     ) -> Result<Self> {
+        validate_csr_shape(nrows, ncols, ap, ai)?;
         let invalid = || crate::GraphBlasError(ffi::GrB_Info::GrB_INVALID_VALUE);
-        if nrows.checked_add(1) != Some(ap.len() as u64) {
-            return Err(invalid());
-        }
-        if ap[0] != 0 || ap[nrows as usize] != ai.len() as u64 {
-            return Err(invalid());
-        }
-        if ap.windows(2).any(|w| w[0] > w[1]) {
-            return Err(invalid());
-        }
         if iso {
             if ax.len() != 1 {
                 return Err(invalid());
             }
         } else if ax.len() != ai.len() {
-            return Err(invalid());
-        }
-        if ai.iter().any(|&c| c >= ncols) {
-            return Err(invalid());
-        }
-        if !ap.windows(2)
-            .all(|w| ai[w[0] as usize..w[1] as usize].windows(2).all(|c| c[0] < c[1])) {
             return Err(invalid());
         }
         let _ = graphblas_malloc_fn()?;
@@ -642,6 +627,155 @@ impl<T: GraphBlasType> CsrArena<T> {
     /// Number of stored entries (`Ai`'s length).
     pub fn nvals(&self) -> u64 {
         self.ai.n()
+    }
+}
+
+/// The structural contract shared by [`CsrArena::from_csr`] and [`CsrArenaBuilder::finish`]:
+/// `ap.len() == nrows + 1`, `ap` non-decreasing from 0 to `ai.len()`, every column below
+/// `ncols`, and strictly increasing columns within each row.
+fn validate_csr_shape(nrows: u64, ncols: u64, ap: &[u64], ai: &[u64]) -> Result<()> {
+    let invalid = || crate::GraphBlasError(ffi::GrB_Info::GrB_INVALID_VALUE);
+    if nrows.checked_add(1) != Some(ap.len() as u64) {
+        return Err(invalid());
+    }
+    if ap[0] != 0 || ap[nrows as usize] != ai.len() as u64 {
+        return Err(invalid());
+    }
+    if ap.windows(2).any(|w| w[0] > w[1]) {
+        return Err(invalid());
+    }
+    if ai.iter().any(|&c| c >= ncols) {
+        return Err(invalid());
+    }
+    if !ap.windows(2).all(|w| ai[w[0] as usize..w[1] as usize].windows(2).all(|c| c[0] < c[1])) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Builds a sparse iso CSR arena **in place** in GraphBLAS-allocated memory, so a loader can
+/// decode an on-disk image straight into the final arrays instead of staging it in Rust
+/// `Vec`s and copying (`CsrArena::from_csr`). Two phases because `nnz` is only known once
+/// `Ap` has been read: [`Self::new`] allocates (zeroed) `Ap`, [`Self::alloc_ai`] allocates
+/// (zeroed) `Ai`, and [`Self::finish`] re-validates the whole contract of `from_csr` before
+/// handing back a [`CsrArena`]. A builder dropped part-way frees its arrays.
+pub struct CsrArenaBuilder {
+    nrows: u64,
+    ncols: u64,
+    ap: RawArray<u64>,
+    ai: Option<RawArray<u64>>,
+}
+
+impl RawArray<u64> {
+    /// A zero-filled `n`-element array from GraphBLAS's arena-0 `malloc`.
+    fn zeroed_u64_in_graphblas_memory(n: usize) -> Result<Self> {
+        let malloc = graphblas_malloc_fn()?;
+        let memsize = (n.max(1) * std::mem::size_of::<u64>()) as u64;
+        // SAFETY: as in `from_slice_in_graphblas_memory`.
+        let ptr = unsafe { malloc(memsize as usize) };
+        if ptr.is_null() {
+            return Err(crate::GraphBlasError(ffi::GrB_Info::GrB_OUT_OF_MEMORY));
+        }
+        // SAFETY: `ptr` is valid for `memsize` writable bytes; all-zero is a valid `u64`.
+        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, memsize as usize) };
+        // SAFETY: built-in handle, valid after the `graphblas_malloc_fn` init above.
+        let elem_type = unsafe { ffi::GrB_UINT64 };
+        Ok(RawArray { ptr, n: n as u64, memsize, elem_type, _marker: PhantomData })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u64] {
+        if self.ptr.is_null() || self.n == 0 {
+            return &mut [];
+        }
+        // SAFETY: the array exclusively owns `n` initialized `u64`s (`zeroed_u64_...`) and
+        // `&mut self` guarantees no other borrow exists.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u64, self.n as usize) }
+    }
+}
+
+impl CsrArenaBuilder {
+    /// Allocate a zeroed `Ap` for `nrows` rows (`nrows + 1` entries).
+    pub fn new(nrows: u64, ncols: u64) -> Result<Self> {
+        let n = nrows
+            .checked_add(1)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(crate::GraphBlasError(ffi::GrB_Info::GrB_INVALID_VALUE))?;
+        Ok(Self { nrows, ncols, ap: RawArray::zeroed_u64_in_graphblas_memory(n)?, ai: None })
+    }
+
+    /// The row-pointer array, `nrows + 1` entries.
+    pub fn ap(&self) -> &[u64] {
+        self.ap.as_slice()
+    }
+
+    /// Mutable row-pointer array.
+    pub fn ap_mut(&mut self) -> &mut [u64] {
+        self.ap.as_mut_slice()
+    }
+
+    /// Allocate a zeroed `Ai` for `nnz` entries (replacing any previous one).
+    pub fn alloc_ai(&mut self, nnz: u64) -> Result<()> {
+        let n = usize::try_from(nnz).map_err(|_| crate::GraphBlasError(ffi::GrB_Info::GrB_INVALID_VALUE))?;
+        self.ai = Some(RawArray::zeroed_u64_in_graphblas_memory(n)?);
+        Ok(())
+    }
+
+    /// The column-index array (empty before [`Self::alloc_ai`]).
+    pub fn ai(&self) -> &[u64] {
+        self.ai.as_ref().map_or(&[], RawArray::as_slice)
+    }
+
+    /// Mutable column-index array (empty before [`Self::alloc_ai`]).
+    pub fn ai_mut(&mut self) -> &mut [u64] {
+        match self.ai.as_mut() {
+            Some(a) => a.as_mut_slice(),
+            None => &mut [],
+        }
+    }
+
+    /// Validate and seal as an **iso** arena whose every entry holds `value`.
+    pub fn finish<T: GraphBlasType>(mut self, value: T) -> Result<CsrArena<T>> {
+        let mut ai = match self.ai.take() {
+            Some(a) => a,
+            None => RawArray::zeroed_u64_in_graphblas_memory(0)?,
+        };
+        if let Err(e) = validate_csr_shape(self.nrows, self.ncols, self.ap.as_slice(), ai.as_slice()) {
+            ai.reclaim();
+            return Err(e);
+        }
+        // SAFETY: built-in handle, valid after init (the allocations above ran it).
+        let t_ty = unsafe { T::grb_type() };
+        let ax = match RawArray::from_slice_in_graphblas_memory(t_ty, &[value]) {
+            Ok(ax) => ax,
+            Err(e) => {
+                ai.reclaim();
+                return Err(e);
+            }
+        };
+        // Move the arrays out of `self` without running a double reclaim.
+        let me = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `me` is never used or dropped again, so each field is moved exactly once.
+        let ap = unsafe { std::ptr::read(&me.ap) };
+        Ok(CsrArena {
+            ap: IndexArray::U64(ap),
+            ah: None,
+            ai: IndexArray::U64(ai),
+            ax,
+            nrows: me.nrows,
+            ncols: me.ncols,
+            format: ffi::GxB_SPARSE as i32,
+            iso: true,
+            jumbled: false,
+        })
+    }
+}
+
+impl Drop for CsrArenaBuilder {
+    fn drop(&mut self) {
+        self.ap.reclaim();
+        if let Some(ai) = &mut self.ai {
+            ai.reclaim();
+        }
     }
 }
 

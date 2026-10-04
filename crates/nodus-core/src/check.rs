@@ -59,7 +59,6 @@
 //!   consequence (an entry pointing at a dead slot, rule 4).
 //! - **Log/checkpoint state.** `nodus-store` owns those; `check()` is snapshot-local.
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use graphblas::container::{CsrArena, IndexArray, PublishedMatrix};
@@ -520,40 +519,28 @@ fn check_level_list<V: LevelValue + GraphBlasType>(
     }
 }
 
-fn tombstone_pairs<V: LevelValue>(level: &Level<V>) -> Vec<(u64, u64)> {
-    let Some(t) = level.tombstones() else {
-        return Vec::new();
-    };
-    arena_pairs(t.arena(), level.nrows())
+fn tombstone_pairs<V: LevelValue>(level: &Level<V>) -> impl Iterator<Item = (u64, u64)> + '_ {
+    level.tombstones().into_iter().flat_map(|t| arena_pairs(t.arena(), level.nrows()))
 }
 
-/// Every `(row, col)` of a published arena, read as Rust slices (D-33'': no FFI).
-fn arena_pairs<T: GraphBlasType>(arena: &CsrArena<T>, nrows: u64) -> Vec<(u64, u64)> {
+/// Every `(row, col)` of a published arena, read as Rust slices (D-33'': no FFI), lazily:
+/// nothing proportional to the entry count is allocated.
+fn arena_pairs<T: GraphBlasType>(arena: &CsrArena<T>, nrows: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
     let ap = arena.ap();
     let ai = arena.ai();
-    let mut out = Vec::with_capacity(ai.len());
-    match arena.ah() {
-        Some(ah) => {
-            for k in 0..ah.len() {
-                let row = ah.get_u64(k);
-                let (lo, hi) = (ap.get_u64(k) as usize, ap.get_u64(k + 1) as usize);
-                for j in lo..hi.min(ai.len()) {
-                    out.push((row, ai.get_u64(j)));
-                }
-            }
-        }
-        None => {
-            let nvec = (ap.len().saturating_sub(1) as u64).min(nrows);
-            for row in 0..nvec {
-                let k = row as usize;
-                let (lo, hi) = (ap.get_u64(k) as usize, ap.get_u64(k + 1) as usize);
-                for j in lo..hi.min(ai.len()) {
-                    out.push((row, ai.get_u64(j)));
-                }
-            }
-        }
-    }
-    out
+    let ah = arena.ah();
+    let nvec = match ah {
+        Some(ah) => ah.len(),
+        None => (ap.len().saturating_sub(1) as u64).min(nrows) as usize,
+    };
+    (0..nvec).flat_map(move |k| {
+        let row = match ah {
+            Some(ah) => ah.get_u64(k),
+            None => k as u64,
+        };
+        let (lo, hi) = (ap.get_u64(k) as usize, ap.get_u64(k + 1) as usize);
+        (lo..hi.min(ai.len())).map(move |j| (row, ai.get_u64(j)))
+    })
 }
 
 /// `Ap`/`Ah`/`Ai` well-formedness: monotone pointers, sorted-and-unique indices, in range.
@@ -799,20 +786,14 @@ fn check_identified_side_tables(
     let edges = snap.edge_allocator();
     let levels = rel.levels();
 
-    // by_st, grouped by pair, in insertion order.
-    let mut by_st: BTreeMap<(u64, u64), Vec<EdgeId>> = BTreeMap::new();
-    for (s, t, e) in rel.edges() {
-        by_st.entry((s, t)).or_default().push(e);
-    }
-    // by_ts, flipped back into (s, t) order for comparison.
-    let mut by_ts: BTreeMap<(u64, u64), Vec<EdgeId>> = BTreeMap::new();
-    for (t, s, e) in rel.edges_by_target() {
-        by_ts.entry((s, t)).or_default().push(e);
-    }
+    // Streamed over the tables in place: nothing proportional to the edge count is
+    // materialized (the previous version copied both directions into `BTreeMap`s of every
+    // edge, a transient several times the relation's own size).
+    let tables = rel.tables();
 
-    for (&(s, t), list) in &by_st {
-        let mut mine = list.clone();
-        let mut theirs = by_ts.get(&(s, t)).cloned().unwrap_or_default();
+    for (s, t, list) in tables.by_st.pair_lists() {
+        let mut mine = list.to_vec();
+        let mut theirs = tables.by_ts.list(t, s).to_vec();
         mine.sort_unstable();
         theirs.sort_unstable();
         if mine != theirs {
@@ -866,8 +847,8 @@ fn check_identified_side_tables(
         }
     }
 
-    for &(s, t) in by_ts.keys() {
-        if !by_st.contains_key(&(s, t)) {
+    for (t, s, _) in tables.by_ts.pair_lists() {
+        if tables.by_st.list(s, t).is_empty() {
             r.push(
                 ViolationKind::SideTableDirectionsDisagree,
                 obj,
@@ -876,19 +857,21 @@ fn check_identified_side_tables(
         }
     }
 
-    // ... and every live matrix cell must have a side-table entry.
-    let mut decided: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    // ... and every live matrix cell must have a side-table entry. A single tombstone-free
+    // level cannot shadow itself, so the decided set is only needed otherwise.
+    let mut decided = (levels.len() > 1 || levels.iter().any(|level| level.tombstones().is_some()))
+        .then(std::collections::HashSet::<(u64, u64)>::new);
     for level in levels {
         if let Some(t) = level.tombstones() {
             for p in arena_pairs(t.arena(), level.nrows()) {
-                decided.insert(p);
+                decided.as_mut().expect("tombstones require a decided set").insert(p);
             }
         }
         for (s, t) in arena_pairs(level.adds().arena(), level.nrows()) {
-            if !decided.insert((s, t)) {
+            if decided.as_mut().is_some_and(|set| !set.insert((s, t))) {
                 continue;
             }
-            if !by_st.contains_key(&(s, t)) {
+            if tables.by_st.list(s, t).is_empty() {
                 r.push(
                     ViolationKind::MatrixSideTableMismatch,
                     obj,

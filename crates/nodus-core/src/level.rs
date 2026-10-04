@@ -188,6 +188,14 @@ impl Level<bool> {
     }
 }
 
+impl Level<bool> {
+    /// Adopts an already-built, validated iso BOOL arena (see `graphblas::container::
+    /// CsrArenaBuilder`) as one tombstone-free level: no copy of the arrays.
+    pub fn from_bool_arena(nrows: u64, ncols: u64, adds: CsrArena<bool>, epoch: u64) -> Result<Level<bool>> {
+        Level::from_arenas(LevelArenas { adds, tombstones: None, epoch, nrows, ncols })
+    }
+}
+
 impl<V: LevelValue> Level<V> {
     /// The added-entries matrix (`nrows x ncols`; iso for `bool`).
     pub fn adds(&self) -> &PublishedMatrix<V> {
@@ -1204,6 +1212,9 @@ pub struct CommitStats {
 /// *once*, by [`Self::publish`], to build a new peer level, and dropped with the working copy.
 pub struct WorkingLevels<V: LevelValue = bool> {
     base: Vec<Arc<Level<V>>>,
+    /// How many levels at the head of `base` were built by this transaction's
+    /// [`WorkingLevels::import_sorted_adds`] and still carry a provisional epoch.
+    staged: usize,
     writes: BTreeMap<(u64, u64), Option<V>>,
     /// `(col, row)` of every key in `writes`, so column reads are O(log n + answer).
     writes_by_col: BTreeSet<(u64, u64)>,
@@ -1226,6 +1237,7 @@ impl<V: LevelValue> WorkingLevels<V> {
     pub fn new_empty(nrows: u64, ncols: u64) -> Self {
         WorkingLevels {
             base: Vec::new(),
+            staged: 0,
             writes: BTreeMap::new(),
             writes_by_col: BTreeSet::new(),
             nrows,
@@ -1238,6 +1250,7 @@ impl<V: LevelValue> WorkingLevels<V> {
     pub fn from_base(base: Vec<Arc<Level<V>>>, nrows: u64, ncols: u64) -> Self {
         WorkingLevels {
             base,
+            staged: 0,
             writes: BTreeMap::new(),
             writes_by_col: BTreeSet::new(),
             nrows,
@@ -1383,11 +1396,22 @@ impl<V: LevelValue> WorkingLevels<V> {
     /// numbers the policy sees are the level sizes -- see [`CompactionPolicy`]). Compaction
     /// runs here, on the committing thread; a background compactor is out of scope.
     pub fn publish(
-        self,
+        mut self,
         epoch: u64,
         stats: &mut CommitStats,
         policy: CompactionPolicy,
     ) -> Result<PublishedLevels<V>> {
+        // Levels staged by a direct sorted import were built before the commit's epoch was
+        // known; they are exclusively ours (nothing has read or shared them), so stamp them.
+        for level in self.base.iter_mut().take(self.staged) {
+            if let Some(level) = Arc::get_mut(level) {
+                level.epoch = epoch;
+                // A transpose built during the commit carries the provisional epoch too;
+                // drop it so it is rebuilt lazily at the real one.
+                level.transpose = OnceLock::new();
+            }
+        }
+        self.staged = 0;
         if self.writes.is_empty() {
             // Under `SizeTiered` an unchanged list is always reused as is -- including the
             // empty list of a relation declared without entries (it gets its first level
@@ -1474,7 +1498,70 @@ impl<V: LevelValue> WorkingLevels<V> {
     }
 }
 
+/// Smallest batch for which [`WorkingLevels::import_sorted_adds`] builds a level directly
+/// when the relation already has data; below it the per-entry path is as cheap and the
+/// write-set nets against existing levels for free. An empty relation always takes the
+/// direct path.
+const DIRECT_IMPORT_MIN: usize = 4096;
+
 impl WorkingLevels<bool> {
+    /// **Direct sorted-COO import.** Adds every pair of a batch that is already sorted by
+    /// `(row, col)`, deduplicated and within this list's dimensions, returning how many were
+    /// not already present.
+    ///
+    /// When the transaction has no pending writes (and the batch is large, or the relation is
+    /// empty) the pairs not already in the base are turned straight into one immutable
+    /// iso-BOOL level -- dense `Ap` and `Ai` filled in place in GraphBLAS memory -- and pushed
+    /// on top of the base. Nothing goes through the `BTreeMap` write-set or the column
+    /// `BTreeSet`; against an empty base, publication under `EveryCommit` reuses the level as
+    /// is. The level is newest-wins over the base and holds only adds for pairs the base
+    /// lacks, so reads and later per-entry writes see exactly what they would have after
+    /// per-entry `record_add` calls, and it is an ordinary peer level (06 section 2: nothing
+    /// is accumulated into an existing matrix). With pending writes, or a small batch into a
+    /// non-empty relation, it falls back to per-entry recording.
+    pub fn import_sorted_adds(&mut self, pairs: &[(u64, u64)]) -> Result<usize> {
+        debug_assert!(pairs.windows(2).all(|w| w[0] < w[1]), "batch must be sorted and deduplicated");
+        assert!(
+            pairs.iter().all(|&(r, c)| r < self.nrows && c < self.ncols),
+            "import batch outside the list's dimensions"
+        );
+        let direct = self.writes.is_empty() && (self.base.is_empty() || pairs.len() >= DIRECT_IMPORT_MIN);
+        if !direct {
+            let mut added = 0;
+            for &(r, c) in pairs {
+                if !self.contains(r, c) {
+                    added += 1;
+                }
+                self.record_add(r, c, true);
+            }
+            return Ok(added);
+        }
+        let fresh: std::borrow::Cow<'_, [(u64, u64)]> = if self.base.is_empty() {
+            std::borrow::Cow::Borrowed(pairs)
+        } else {
+            std::borrow::Cow::Owned(pairs.iter().copied().filter(|&(r, c)| !levels_contain(&self.base, r, c)).collect())
+        };
+        if fresh.is_empty() {
+            return Ok(0);
+        }
+        let mut builder = graphblas::container::CsrArenaBuilder::new(self.nrows, self.ncols)?;
+        {
+            let ap = builder.ap_mut();
+            for &(r, _) in fresh.iter() {
+                ap[r as usize + 1] += 1;
+            }
+            prefix_sum(ap);
+        }
+        builder.alloc_ai(fresh.len() as u64)?;
+        for (slot, &(_, c)) in builder.ai_mut().iter_mut().zip(fresh.iter()) {
+            *slot = c;
+        }
+        let level = Level::from_bool_arena(self.nrows, self.ncols, builder.finish(true)?, 0)?;
+        self.base.insert(0, Arc::new(level));
+        self.staged += 1;
+        Ok(fresh.len())
+    }
+
     /// Column `c` as it stands now: base column via [`levels_col`] (a row read of each base
     /// level's D-08 cached transpose, newest wins; the first such read builds a level's
     /// transpose), with this
@@ -1979,5 +2066,102 @@ mod tests {
         assert!(!built, "opt-out must not build a transpose");
         assert_eq!(levels_col(&levels, 1).unwrap(), vec![0, 3]);
         assert!(level.transpose_built());
+    }
+
+    /// A deterministic sorted, deduplicated pair batch inside `dim x dim`.
+    fn sorted_batch(dim: u64, n: usize, seed: u64) -> Vec<(u64, u64)> {
+        let mut x = seed | 1;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut pairs: Vec<(u64, u64)> = (0..n).map(|_| (next() % dim, next() % dim)).collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        pairs
+    }
+
+    fn published_entries(levels: &[Arc<Level<bool>>], dim: u64) -> Vec<(u64, u64)> {
+        levels_entries(levels, dim, dim)
+    }
+
+    /// The direct import must be indistinguishable from per-entry `record_add` -- same
+    /// counts, same published entries, same epoch stamp -- for an empty relation, a populated
+    /// one (batch large enough for the direct path), pending writes (fallback), and under both
+    /// compaction policies.
+    #[test]
+    fn direct_sorted_import_matches_per_entry_recording() {
+        let dim = 512u64;
+        let seed_batch = sorted_batch(dim, 3000, 7);
+        let big = sorted_batch(dim, 9000, 11);
+        assert!(big.len() >= DIRECT_IMPORT_MIN, "must exercise the direct path");
+        for policy in [CompactionPolicy::EveryCommit, CompactionPolicy::size_tiered(4, 2)] {
+            for pending_write in [false, true] {
+                // (1) commit an initial relation so the second batch meets a real base
+                let publish = |w: WorkingLevels<bool>, epoch| {
+                    let mut stats = CommitStats::default();
+                    w.publish(epoch, &mut stats, policy).unwrap().levels
+                };
+                let mut direct = WorkingLevels::<bool>::new_empty(dim, dim);
+                let mut oracle = WorkingLevels::<bool>::new_empty(dim, dim);
+                assert_eq!(direct.import_sorted_adds(&seed_batch).unwrap(), seed_batch.len());
+                for &(r, c) in &seed_batch {
+                    oracle.record_add(r, c, true);
+                }
+                assert_eq!(direct.pending_writes(), 0, "an empty relation imports without a write-set");
+                let base_direct = publish(direct, 2);
+                let base_oracle = publish(oracle, 2);
+                assert!(base_direct.iter().all(|l| l.epoch() == 2), "staged levels are stamped with the commit epoch");
+
+                // (2) second batch into the populated relation
+                let mut direct = WorkingLevels::from_base(base_direct, dim, dim);
+                let mut oracle = WorkingLevels::from_base(base_oracle, dim, dim);
+                if pending_write {
+                    let (r, c) = seed_batch[0];
+                    direct.record_delete(r, c);
+                    oracle.record_delete(r, c);
+                }
+                let added = direct.import_sorted_adds(&big).unwrap();
+                let mut expected = 0;
+                for &(r, c) in &big {
+                    if !oracle.contains(r, c) {
+                        expected += 1;
+                    }
+                    oracle.record_add(r, c, true);
+                }
+                assert_eq!(added, expected, "policy {policy:?} pending {pending_write}");
+                assert_eq!(direct.pending_writes() == 0, !pending_write, "direct path only without pending writes");
+                // reads inside the transaction agree, including after a later per-entry write
+                let (r, c) = big[big.len() / 2];
+                assert!(direct.contains(r, c));
+                direct.record_delete(r, c);
+                oracle.record_delete(r, c);
+                assert_eq!(direct.row(r), oracle.row(r));
+                assert_eq!(direct.col(c).unwrap(), oracle.col(c).unwrap());
+
+                let direct_levels = publish(direct, 3);
+                let oracle_levels = publish(oracle, 3);
+                assert_eq!(published_entries(&direct_levels, dim), published_entries(&oracle_levels, dim));
+                assert!(direct_levels.iter().all(|l| l.epoch() <= 3));
+                assert!(direct_levels.iter().map(|l| l.adds_nnz()).sum::<u64>() >= 1);
+            }
+        }
+    }
+
+    /// Importing pairs the base already holds adds nothing and builds no level.
+    #[test]
+    fn direct_sorted_import_of_present_pairs_is_a_no_op() {
+        let dim = 256u64;
+        let batch = sorted_batch(dim, 6000, 3);
+        let mut w = WorkingLevels::<bool>::new_empty(dim, dim);
+        w.import_sorted_adds(&batch).unwrap();
+        let mut stats = CommitStats::default();
+        let levels = w.publish(2, &mut stats, CompactionPolicy::EveryCommit).unwrap().levels;
+        assert_eq!(levels.len(), 1);
+        let mut again = WorkingLevels::from_base(levels, dim, dim);
+        assert_eq!(again.import_sorted_adds(&batch).unwrap(), 0);
+        assert_eq!(again.base().len(), 1, "no empty level is pushed");
     }
 }

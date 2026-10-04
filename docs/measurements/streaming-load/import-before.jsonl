@@ -1,0 +1,5 @@
+{"bench":"structural_import","vertices":100000,"requested":1000000,"edges_added":999952,"fill_ms":356.08,"commit_ms":15.02,"second_requested":500000,"second_added":499931,"second_fill_ms":134.93,"second_commit_ms":22.39,"nnz":1499883}
+{"bench":"hyper_import","hyperedges":200000,"fill_ms":271.23,"commit_ms":18.94}
+{"bench":"hyper_frontier","k":1,"calls":400,"result_sum":19649,"ns_per_call":3129}
+{"bench":"hyper_frontier","k":16,"calls":400,"result_sum":313958,"ns_per_call":46389}
+{"bench":"hyper_frontier","k":256,"calls":50,"result_sum":587051,"ns_per_call":802979}

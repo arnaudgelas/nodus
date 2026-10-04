@@ -104,10 +104,7 @@ impl<'s> HyperEdgeQuery<'s> {
         }
         let verts = self.snapshot.vertex_allocator();
         let edges = self.snapshot.edge_allocator();
-        let mut out = HashSet::new();
-        for &e in &self.edges {
-            out.extend(rel.members(verts, edges, e, role)?);
-        }
-        Ok(out)
+        // Slot-level union: dedup on raw slots, mint ids only for the distinct vertices.
+        Ok(rel.members_union(verts, edges, self.edges.iter().copied(), role)?.into_iter().collect())
     }
 }

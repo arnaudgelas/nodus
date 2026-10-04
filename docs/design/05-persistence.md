@@ -364,3 +364,8 @@ publication. Explicitly installed test fault/trace sessions alone collect file b
 injection model; those unit tests do not measure production save memory. Historical save
 memory benchmarks above therefore require a fresh run. Load still buffers files and builds
 relation-wide intermediate arrays; streaming load, zstd, and dense-on-disk `Ap` remain open.
+
+**Superseded for load (2026-10-04, `lane-notes/streaming-load.md`):** load now streams through a
+fixed window with incremental CRC32C, decodes BOOL images in place into GraphBLAS arrays, streams
+identified relations into their side tables, and accounts a total budget. zstd and dense-on-disk
+`Ap` remain open.
