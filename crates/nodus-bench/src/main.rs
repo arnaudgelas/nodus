@@ -514,12 +514,13 @@ fn cmd_quick(json: bool) {
 /// mask-reset of the same size, at this graph's vertex count.
 fn cmd_onehop(a: &Args) {
     let graph = a.graph();
-    let (db, _) = nodus_bench::build::build_binary(a.policy, Kind::Structural, &graph, a.commits)
-        .expect("structural build failed");
+    let identified = a.kind == Kind::Identified;
+    let (db, _) = nodus_bench::build::build_binary(a.policy, a.kind, &graph, a.commits).expect("build failed");
     let snap = db.read();
-    let r = nodus_bench::readpath::one_hop_probe(&snap, a.calls);
+    let r = nodus_bench::readpath::one_hop_probe_kind(&snap, a.calls, identified);
     println!(
-        "onehop source={} vertices={} edges={} calls={} old_us={:.2} new_us={:.2} new_fresh_us={:.2} reset_only_us={:.2} ratio_old_over_new={:.2} mean_result={:.1}",
+        "onehop kind={} source={} vertices={} edges={} calls={} old_us={:.2} new_us={:.2} new_fresh_us={:.2} new_pooled_us={:.2} reset_only_us={:.2} ratio_old_over_new={:.2} mean_result={:.1}",
+        a.kind.name(),
         a.path.as_deref().map_or_else(|| a.family.name().to_string(), |p| format!("file:{p}")),
         graph.n_vertices,
         graph.edges.len(),
@@ -527,16 +528,17 @@ fn cmd_onehop(a: &Args) {
         r.old_us,
         r.new_us,
         r.fresh_us,
+        r.pooled_us,
         r.reset_us,
         r.old_us / r.new_us,
         r.size
     );
     // Deeper traversals share the visited-set code; guard them in the same run.
-    use nodus_bench::readpath::{traversal, Depth};
+    use nodus_bench::readpath::{traversal_kind, Depth};
     let bfs_calls = (a.calls / 8).max(1);
     for (name, p) in [
-        ("3_hop", traversal(&snap, bfs_calls, Depth::Hops(3))),
-        ("unbounded", traversal(&snap, bfs_calls.min(8), Depth::Unbounded)),
+        ("3_hop", traversal_kind(&snap, bfs_calls, Depth::Hops(3), identified)),
+        ("unbounded", traversal_kind(&snap, bfs_calls.min(8), Depth::Unbounded, identified)),
     ] {
         println!(
             "onehop-deeper kind={name} calls={} old_us={:.1} new_us={:.1} ratio_old_over_new={:.2} mean_result={:.0}",
