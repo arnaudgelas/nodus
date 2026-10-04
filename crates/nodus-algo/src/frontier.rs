@@ -154,18 +154,16 @@ pub enum Expander<'a> {
 }
 
 impl<'a> Expander<'a> {
-    /// A CSR expander over `rel` in `dir`. `guard` must be the snapshot's database-wide
-    /// guard and must **not** be held by the caller (reverse views may build a D-08
-    /// transpose, which takes it exclusively — see `Level::transposed`).
+    /// A CSR expander over `rel` in `dir` (reverse views may build a D-08 transpose on first
+    /// use, see `Level::transposed`).
     pub fn structural(
         rel: &'a PublishedStructuralRelation,
         dir: Direction,
-        guard: &std::sync::RwLock<()>,
     ) -> Result<Self> {
         let cap = rel.capacity();
         let view = match dir {
             Direction::Forward => CsrView::rows(rel.levels(), cap),
-            Direction::Reverse => CsrView::columns(rel.levels(), cap, guard)?,
+            Direction::Reverse => CsrView::columns(rel.levels(), cap)?,
         };
         Ok(Expander::Csr { view, cap })
     }
@@ -173,7 +171,7 @@ impl<'a> Expander<'a> {
     /// An expander for a named relation in `snapshot` (structural or identified).
     pub fn lookup(snapshot: &'a Snapshot, name: &str, dir: Direction) -> Result<Self> {
         if let Some(r) = snapshot.structural(name) {
-            return Expander::structural(r, dir, snapshot.guard());
+            return Expander::structural(r, dir);
         }
         if let Some(r) = snapshot.identified(name) {
             return Ok(Expander::Tables { rel: r, dir });

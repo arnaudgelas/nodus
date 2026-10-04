@@ -203,12 +203,12 @@ fn check_view_rows(snap: &Snapshot) {
 fn check_view_cols(snap: &Snapshot) {
     let rel = snap.structural(REL).expect("relation");
     let levels = rel.levels();
-    let view = CsrView::columns(levels, rel.capacity(), snap.guard()).expect("transposes");
+    let view = CsrView::columns(levels, rel.capacity()).expect("transposes");
     let mut buf = Vec::new();
     for c in 0..rel.capacity() + 2 {
         buf.clear();
         view.row_into(c, &mut buf);
-        let oracle = level::levels_col(levels, c, snap.guard()).expect("levels_col");
+        let oracle = level::levels_col(levels, c).expect("levels_col");
         assert_eq!(buf, oracle, "CsrView::columns disagrees with levels_col at column {c}");
     }
 }
@@ -240,7 +240,7 @@ fn as_ids(snap: &Snapshot, slots: &[u64]) -> HashSet<VertexId> {
 fn check_traversal(snap: &Snapshot, ids: &[VertexId], seeds: &[usize]) {
     let rel = snap.structural(REL).expect("relation");
     let verts = snap.vertex_allocator();
-    let exp = Expander::structural(rel, Direction::Forward, snap.guard()).expect("expander");
+    let exp = Expander::structural(rel, Direction::Forward).expect("expander");
     let exps = std::slice::from_ref(&exp);
     let mut scratch = Scratch::new();
 
@@ -264,7 +264,7 @@ fn check_traversal(snap: &Snapshot, ids: &[VertexId], seeds: &[usize]) {
 
     // One hop, both directions.
     for dir in [Direction::Forward, Direction::Reverse] {
-        let e = Expander::structural(rel, dir, snap.guard()).expect("expander");
+        let e = Expander::structural(rel, dir).expect("expander");
         let fast = frontier::expand_slots(std::slice::from_ref(&e), verts, &src_slots, &mut scratch).expect("expand");
         let slow = traversal::expand_frontier(rel, verts, &src_ids.iter().copied().collect(), dir).expect("expand");
         assert_eq!(as_ids(snap, &fast), slow, "expand {dir:?} disagrees");
@@ -301,7 +301,7 @@ fn empty_frontier_produces_an_empty_result_on_both_paths() {
         let snap = db.read();
         let rel = snap.structural(REL).unwrap();
         let verts = snap.vertex_allocator();
-        let exp = Expander::structural(rel, Direction::Forward, snap.guard()).unwrap();
+        let exp = Expander::structural(rel, Direction::Forward).unwrap();
         let exps = std::slice::from_ref(&exp);
         let mut scratch = Scratch::new();
         assert!(frontier::k_hop_slots(exps, verts, &[], 3, &mut scratch).unwrap().is_empty());
@@ -375,7 +375,7 @@ fn deleted_vertices_agree_on_both_paths() {
             // on success, and on failure only that both failed.
             let rel = snap.structural(REL).unwrap();
             let verts = snap.vertex_allocator();
-            let exp = Expander::structural(rel, Direction::Forward, snap.guard()).unwrap();
+            let exp = Expander::structural(rel, Direction::Forward).unwrap();
             let exps = std::slice::from_ref(&exp);
             let mut scratch = Scratch::new();
             for start in [0usize, 2, 4] {

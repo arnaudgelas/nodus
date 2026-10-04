@@ -490,20 +490,17 @@ impl HyperRelation {
 /// one tombstone-free level after every commit; under `SizeTiered` several coexist per role
 /// and every read below is the newest-wins rule over `role_levels(role)`: `is_member` probes
 /// newest -> oldest (first mention decides), `incident` is [`levels_row`] (one-row Rust
-/// merge-join over the arenas), `members` is [`levels_col`] (`mxv` per level under the shared
-/// guard, decided-set masked).
+/// merge-join over the arenas), `members` is [`levels_col`] (row merge over each level's
+/// cached transpose, decided-set masked).
 ///
-/// `Sync` for free (`HashMap<String, Vec<Arc<Level<bool>>>>`, `Vec<String>`, `u64`,
-/// `Arc<RwLock<()>>`); `guard` is the database-wide `Arc<RwLock<()>>` every relation shares --
-/// see [`crate::relation::PublishedStructuralRelation`]'s doc comment for the hazard it
-/// closes. Every read method takes it `read()` for its whole GraphBLAS-touching sequence; the
-/// write path takes it `write()` around only the O(1) container load per merged role.
+/// `Sync` for free (`HashMap<String, Vec<Arc<Level<bool>>>>`, `Vec<String>`, `u64`); no
+/// database-wide lock exists -- see [`crate::relation::PublishedStructuralRelation`]'s doc
+/// comment for why the earlier one was removed.
 pub struct PublishedHyperRelation {
     role_levels: HashMap<String, Vec<Arc<Level<bool>>>>,
     role_order: Vec<String>,
     vertex_capacity: u64,
     edge_capacity: u64,
-    guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
 impl PublishedHyperRelation {
@@ -552,13 +549,11 @@ impl PublishedHyperRelation {
     /// an `mxm` operand (`nodus-algo`'s D-13'' matrix-form co-membership); no commit path
     /// uses it. For one tombstone-free level this is a `GrB_Matrix_dup` of the published
     /// matrix; otherwise the levels are merged in Rust and the result built into a fresh
-    /// matrix (`GrB_Matrix_build`). Either way the GraphBLAS work runs under the shared
-    /// `guard` (see the struct doc comment for why `dup` needs it).
+    /// matrix (`GrB_Matrix_build`).
     pub fn role_matrix_owned(&self, ctx: &Context, role: &str) -> Result<Option<Matrix<bool>>> {
         let Some(levels) = self.role_levels.get(role) else {
             return Ok(None);
         };
-        let _read_guard = self.guard.read().expect("relation guard poisoned");
         if levels.len() == 1
             && levels[0].tombstones().is_none()
             && levels[0].nrows() == self.vertex_capacity
@@ -580,7 +575,7 @@ impl PublishedHyperRelation {
 
     /// Whether `vertex` plays `role` in `hyperedge`: probe `role`'s levels newest -> oldest,
     /// the first level mentioning the cell decides (tombstone -> `false`, add -> `true`).
-    /// Each probe is a `PublishedMatrix::extract_element` under the shared `guard`.
+    /// Each probe is a `PublishedMatrix::extract_element`.
     pub fn is_member(
         &self,
         verts: &VertexSlotAllocator,
@@ -592,7 +587,6 @@ impl PublishedHyperRelation {
         let v_idx = resolve_vertex(verts, vertex)?;
         let e_idx = resolve_edge(edges, hyperedge)?;
         let levels = self.levels(role)?;
-        let _read_guard = self.guard.read().expect("relation guard poisoned");
         for level in levels {
             if v_idx >= level.nrows() || e_idx >= level.ncols() {
                 continue;
@@ -631,8 +625,7 @@ impl PublishedHyperRelation {
     /// `members(e, T, r)`: the vertices playing `role` in hyperedge `e` -- column `e`,
     /// newest-wins across the role's levels ([`levels_col`] -- D-08: row `e` of each level's
     /// lazily built, cached transpose `H_{T,r}ᵀ`, the same one-row Rust merge-join as
-    /// [`Self::incident`]; the first `members` call touching a level builds its transpose,
-    /// under the exclusive guard, which is why this method holds no guard itself).
+    /// [`Self::incident`]; the first `members` call touching a level builds its transpose).
     pub fn members(
         &self,
         verts: &VertexSlotAllocator,
@@ -645,7 +638,7 @@ impl PublishedHyperRelation {
         if e_idx >= self.edge_capacity {
             return Ok(Vec::new());
         }
-        let idx = levels_col(levels, e_idx, &self.guard)?;
+        let idx = levels_col(levels, e_idx)?;
         Ok(idx.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
     }
 
@@ -668,7 +661,6 @@ impl PublishedHyperRelation {
             role_order: self.role_order.clone(),
             vertex_capacity: self.vertex_capacity,
             edge_capacity: self.edge_capacity,
-            guard: Arc::clone(&self.guard),
         }
     }
 }
@@ -742,15 +734,13 @@ pub type RoleEntries = Vec<(String, Vec<(u64, u64)>)>;
 /// `create_hyperedge` still mints from the caller's **shared** `EdgeSlotAllocator` (D-12 --
 /// the same instance binary-edge relations mint from; see the module doc comment) and only
 /// grows the column dimension *number* (guardrail 5: no matrix is resized). `delete_hyperedge`
-/// reads the hyperedge's column in every role (write-set + `mxv` on the base level under the
-/// shared guard) and records a delete per present member -- the tombstone-per-role the design
+/// reads the hyperedge's column in every role (write-set + the base levels' column read) and records a delete per present member -- the tombstone-per-role the design
 /// describes.
 pub struct WorkingHyperRelation {
     roles: HashMap<String, WorkingLevels<bool>>,
     role_order: Vec<String>,
     vertex_capacity: u64,
     edge_capacity: u64,
-    guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
 impl WorkingHyperRelation {
@@ -760,7 +750,6 @@ impl WorkingHyperRelation {
         roles: &[&str],
         vertex_capacity: u64,
         edge_capacity: u64,
-        guard: std::sync::Arc<std::sync::RwLock<()>>,
     ) -> Result<Self> {
         if roles.is_empty() {
             return Err(HyperRelationError::NoRoles);
@@ -779,21 +768,19 @@ impl WorkingHyperRelation {
             role_order,
             vertex_capacity,
             edge_capacity,
-            guard,
         })
     }
 
     /// Adopt a standalone-built [`HyperRelation`] (a fresh `new`, or a checkpoint's
     /// `from_role_entries`) as a working hyper-relation with no base: every membership it
     /// holds becomes an add in this commit's write-set for its role. O(Σ nnz of `rel`'s
-    /// roles); takes the shared guard around the `extractTuples` calls.
-    pub fn from_relation(rel: &HyperRelation, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Result<Self> {
+    /// roles); one `extractTuples` per role.
+    pub fn from_relation(rel: &HyperRelation) -> Result<Self> {
         let entries = {
-            let _read_guard = guard.read().expect("relation guard poisoned");
             rel.role_entries()?
         };
         let roles: Vec<&str> = rel.roles().collect();
-        let mut w = Self::new_empty(&roles, rel.vertex_capacity(), rel.edge_capacity(), guard)?;
+        let mut w = Self::new_empty(&roles, rel.vertex_capacity(), rel.edge_capacity())?;
         for (role, pairs) in entries {
             let levels = w.role_mut(&role)?;
             for (v, e) in pairs {
@@ -922,7 +909,7 @@ impl WorkingHyperRelation {
     pub fn delete_hyperedge(&mut self, edges: &EdgeSlotAllocator, hyperedge: EdgeId) -> Result<()> {
         let e_idx = resolve_edge(edges, hyperedge)?;
         for role in self.role_order.clone() {
-            let members = self.role(&role)?.col(e_idx, &self.guard)?;
+            let members = self.role(&role)?.col(e_idx)?;
             let levels = self.role_mut(&role)?;
             for v in members {
                 levels.record_delete(v, e_idx);
@@ -950,7 +937,7 @@ impl WorkingHyperRelation {
     }
 
     /// `members(e, T, r)`: the vertices playing `role` in hyperedge `e`, as of this point in
-    /// the commit (column read: `mxv` on the base level under the shared guard, plus the
+    /// the commit (column read over the base levels, plus the
     /// write-set).
     pub fn members(
         &self,
@@ -962,7 +949,7 @@ impl WorkingHyperRelation {
         let e_idx = resolve_edge(edges, hyperedge)?;
         Ok(self
             .role(role)?
-            .col(e_idx, &self.guard)?
+            .col(e_idx)?
             .into_iter()
             .map(|i| verts.id(Slot::from_index(i)))
             .collect())
@@ -982,13 +969,13 @@ impl WorkingHyperRelation {
 
     /// The commit path for one hyper-relation: every role goes through
     /// [`WorkingLevels::publish`] independently under `policy` (reuse its base `Arc<Level>`s
-    /// if untouched; else build + merge by policy outside the guard, O(1) container load
+    /// if untouched; else build + merge by policy, O(1) container load
     /// inside it). The relation counts as merged in `stats` if any role merged.
     pub fn publish(self, epoch: u64, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<PublishedHyperRelation> {
         let mut role_levels = HashMap::with_capacity(self.roles.len());
         let mut any_merged = false;
         for (role, levels) in self.roles {
-            let published = levels.publish(epoch, &self.guard, stats, policy)?;
+            let published = levels.publish(epoch, stats, policy)?;
             any_merged |= published.merged;
             role_levels.insert(role, published.levels);
         }
@@ -1002,7 +989,6 @@ impl WorkingHyperRelation {
             role_order: self.role_order,
             vertex_capacity: self.vertex_capacity,
             edge_capacity: self.edge_capacity,
-            guard: self.guard,
         })
     }
 }

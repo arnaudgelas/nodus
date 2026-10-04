@@ -27,43 +27,34 @@
 //!
 //! 1. The relation's level list is merged **in Rust** -- `level::levels_entries`, the same
 //!    newest-wins merge-join the checkpoint writer and `role_matrix_owned` use (D-16'): no
-//!    GraphBLAS call, no guard, O(Σ nnz + #levels · capacity). This is a *read* of immutable
+//!    GraphBLAS call, no lock, O(Σ nnz + #levels · capacity). This is a *read* of immutable
 //!    levels; nothing on the commit path is involved.
 //! 2. Slots are re-indexed densely (two `Vec<u64>` maps, both directions) and entries whose
 //!    row or column is not live are dropped (a cascade-deleted vertex's edges are already gone
 //!    from the merged view; the filter is cheap and makes the invariant hold by construction).
-//! 3. The owned `Matrix<bool>` is created and filled with **one `GrB_Matrix_build` + `wait`**
-//!    -- under the database-wide guard's **shared `read()` lock**, obtained through
-//!    [`Snapshot::guard`]. That lock is the T-034 rule (`docs/V0-SCAFFOLD-STATUS.md` §20): on
-//!    this vendored OpenMP-less build a thread doing GraphBLAS work must not overlap another
-//!    thread's container publish/dup lifecycle, which every commit runs under the same lock's
-//!    `write()`. The lock is held for the build only.
+//! 3. The owned `Matrix<bool>` is created and filled with **one `GrB_Matrix_build` + `wait`**.
+//!    This touches only the view's own freshly created object, so it needs no coordination
+//!    with commits. (An earlier revision took a database-wide `RwLock` here, believing a
+//!    GraphBLAS call must not overlap a commit's container publish. The real T-034 hazard
+//!    was a double free in `container::publish`, fixed in `e70d5a2`; see
+//!    `docs/V0-SCAFFOLD-STATUS.md` §29.5, §32, §36 and `docs/unsafe-audit.md`.)
 //!
 //! ## No pinning -- enforced by type, not by convention
 //!
 //! [`LiveView::structural`]/[`identified`](LiveView::identified)/[`hyper`](LiveView::hyper)
 //! take `&Snapshot`, so a view **cannot** clone the caller's `Arc<Snapshot>`; and `LiveView`
 //! holds no reference, no `Arc<Level>`, no `PublishedMatrix` -- only its own `Matrix<bool>`,
-//! its slot maps, a `Context` (a zero-sized init token) and an `Arc<RwLock<()>>` clone of the
-//! guard. The guard is created once per `Database` and lives as long as it does, so holding
-//! it pins no level and no epoch (D-05 v1 slot retirement is what this protects). `LiveView`
+//! its slot maps and a `Context` (a zero-sized init token), so it pins no level and no epoch
+//! (D-05 v1 slot retirement is what this protects). `LiveView`
 //! is `'static` and `Send`; the tests assert `Arc::strong_count` of the source snapshot is
 //! unchanged while a view built from it is alive.
 //!
-//! ## Why the view keeps the guard at all
+//! ## `with_guard`
 //!
 //! Every analytics kernel in [`crate::analytics`]/[`crate::hyper_analytics`] runs its GraphBLAS
-//! work through [`LiveView::with_guard`], which takes the **shared** lock for one bounded
-//! stretch (one BFS/CC/PageRank iteration, one `mxm`) and releases it. Readers of the
-//! `Database` are never blocked by it (shared with shared); a concurrent commit's O(1)
-//! container load waits for at most one such stretch. The alternative -- running the kernels
-//! unguarded, as the existing matrix-form co-membership does after its `role_matrix_owned`
-//! call -- is exactly the overlap §20 found to crash this build. Stated plainly: on this
-//! build, long analytics do not pin the snapshot but do briefly and repeatedly exclude the
-//! writer's publish step; with an OpenMP build and a per-`GxB_Context` thread budget (D-18)
-//! that exclusion could be dropped, and `with_guard` is the one place to do it.
-
-use std::sync::{Arc, RwLock};
+//! work through [`LiveView::with_guard`]. It used to take a database-wide shared lock for one
+//! bounded stretch; that lock has been removed (it was never a GraphBLAS necessity), so it is
+//! now a plain call, retained as the single choke point for any future per-view concern.
 
 use graphblas::{Context, Matrix};
 
@@ -157,7 +148,6 @@ pub enum ViewKind {
 /// The live-induced view -- see the module doc comment. Owns everything it holds.
 pub struct LiveView {
     ctx: Context,
-    guard: Arc<RwLock<()>>,
     matrix: Matrix<bool>,
     rows: SlotMap,
     cols: SlotMap,
@@ -247,7 +237,7 @@ impl LiveView {
         Self::build(snapshot, name, kind, rows, cols, entries)
     }
 
-    /// Steps 2 and 3 of the module doc comment: re-index, then one guarded `build`.
+    /// Steps 2 and 3 of the module doc comment: re-index, then one `build`.
     fn build(
         snapshot: &Snapshot,
         name: &str,
@@ -266,9 +256,7 @@ impl LiveView {
         }
         let vals = vec![true; ri.len()];
         let ctx = Context::new();
-        let guard = Arc::clone(snapshot.guard());
         let matrix = {
-            let _read = guard.read().expect("database guard poisoned");
             let mut m = Matrix::<bool>::new(&ctx, rows.len() as u64, cols.len() as u64)?;
             if !ri.is_empty() {
                 m.build(&ri, &ci, &vals)?;
@@ -277,7 +265,7 @@ impl LiveView {
             m
         };
         let nnz = ri.len() as u64;
-        Ok(LiveView { ctx, guard, matrix, rows, cols, nnz, relation: name.to_string(), kind, epoch: snapshot.epoch() })
+        Ok(LiveView { ctx, matrix, rows, cols, nnz, relation: name.to_string(), kind, epoch: snapshot.epoch() })
     }
 
     /// The owned matrix (`rows × cols`, BOOL, dense-indexed).
@@ -356,11 +344,12 @@ impl LiveView {
         self.epoch
     }
 
-    /// Run `f` under the database-wide guard's **shared** lock (see the module doc comment,
-    /// "Why the view keeps the guard at all"). Every GraphBLAS call a kernel makes goes
-    /// through here, in bounded stretches.
+    /// Run `f`. Formerly took a database-wide shared lock; that lock is gone (it was never a
+    /// GraphBLAS necessity -- see the module doc comment), so this is now a plain call. Kept
+    /// as the single choke point every kernel's GraphBLAS stretch goes through, so a future
+    /// per-view concern (cancellation, a `GxB_Context` thread budget, D-18) has one place to
+    /// land.
     pub fn with_guard<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let _read = self.guard.read().expect("database guard poisoned");
         f()
     }
 }

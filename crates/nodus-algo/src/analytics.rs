@@ -10,8 +10,8 @@
 //! - takes a square [`LiveView`] (a hyper view is refused with
 //!   [`QueryError::ViewNotSquare`]) and works purely on the view's **private** matrix and its
 //!   own private vectors -- no snapshot, no level, no published matrix is touched;
-//! - runs its GraphBLAS calls in bounded stretches under [`LiveView::with_guard`] (see
-//!   `live_view.rs`'s module doc for why that shared lock exists on this build);
+//! - runs its GraphBLAS calls in bounded stretches under [`LiveView::with_guard`] (a plain
+//!   call now -- the database-wide lock it used to take was removed);
 //! - returns results **remapped to the original vertex slots** (`Vec<(slot, value)>`,
 //!   ascending by slot), never dense indices.
 //!
@@ -81,7 +81,7 @@ fn remap<T: Copy>(view: &LiveView, idx: Vec<u64>, vals: Vec<T>) -> Vec<(u64, T)>
 /// parent<p> = p ; level<p> = k ; visited<p> = true ; q = pattern(p)
 /// ```
 ///
-/// until `p` is empty. One guarded stretch per hop; O(Σ over hops of nnz touched).
+/// until `p` is empty. One `with_guard` stretch per hop; O(Σ over hops of nnz touched).
 pub fn bfs(view: &LiveView, source_slot: u64) -> Result<BfsResult> {
     let n = require_square(view)?;
     let src = view.dense_row(source_slot).ok_or(QueryError::SlotNotInView(source_slot))?;
@@ -180,7 +180,7 @@ fn symmetrize(view: &LiveView) -> Result<Matrix<bool>> {
 /// (Zhang, Azad, Buluç 2020; LAGraph `LG_CC_FastSV6`) adds over plain label propagation;
 /// without it a path of length `L` takes `L` iterations, with it the count is
 /// O(log n)-ish in practice. Not the full FastSV (no hooking onto grandparents, no
-/// sampling). One guarded stretch per iteration.
+/// sampling). One `with_guard` stretch per iteration.
 pub(crate) fn cc_on_symmetric<X: graphblas::GraphBlasType>(view: &LiveView, s: &Matrix<X>, n: u64) -> Result<Vec<i64>> {
     let ctx = view.ctx();
     if n == 0 {
@@ -387,7 +387,7 @@ pub fn pagerank(view: &LiveView, opts: PageRankOptions) -> Result<PageRankResult
 /// triangle of the symmetric pattern, `C<L> = L·L` under `PLUS_PAIR_INT64` and
 /// `#triangles = Σ C` -- each triangle `{a > b > c}` is counted exactly once, as
 /// `(i, k, j) = (a, b, c)`. Chosen over `L·Uᵀ` because it needs no transpose and one
-/// operand. One guarded stretch.
+/// operand. One `with_guard` stretch.
 pub fn triangle_count(view: &LiveView) -> Result<u64> {
     let n = require_square(view)?;
     let s = symmetrize(view)?;
@@ -450,7 +450,7 @@ pub(crate) fn summarize(degrees: &[u64]) -> DegreeSummary {
 }
 
 /// Dense per-row (or per-column, `transpose = true`) entry counts of `m`, as `u64`s of
-/// length `len` (zeros included). One guarded stretch.
+/// length `len` (zeros included). One `with_guard` stretch.
 pub(crate) fn dense_degrees<X: graphblas::GraphBlasType>(view: &LiveView, m: &Matrix<X>, len: u64, transpose: bool) -> Result<Vec<u64>> {
     let ctx = view.ctx();
     view.with_guard(|| {
@@ -468,7 +468,7 @@ pub(crate) fn dense_degrees<X: graphblas::GraphBlasType>(view: &LiveView, m: &Ma
 
 /// **Degree statistics**: out-degree = row entry count, in-degree = column entry count
 /// (`GrB_Matrix_reduce_Monoid` with `PLUS_INT64`, the transposed descriptor for columns).
-/// A self-loop counts once in each. Two guarded stretches.
+/// A self-loop counts once in each. Two `with_guard` stretches.
 pub fn degree_stats(view: &LiveView) -> Result<DegreeStats> {
     let n = require_square(view)?;
     let out = dense_degrees(view, view.matrix(), n, false)?;

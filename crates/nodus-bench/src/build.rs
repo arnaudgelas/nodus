@@ -291,7 +291,7 @@ pub fn force_transposes(snap: &Snapshot, kind: Kind, probe: VertexId) -> Result<
                 // so drive the level path directly to populate the same caches a matrix-side
                 // reverse read would.
                 for l in r.levels() {
-                    l.transposed(snap.guard())?;
+                    l.transposed()?;
                 }
             }
         }
@@ -299,7 +299,7 @@ pub fn force_transposes(snap: &Snapshot, kind: Kind, probe: VertexId) -> Result<
             if let Some(r) = snap.hyper(REL) {
                 for role in kind.roles() {
                     for l in r.role_levels(role).unwrap_or(&[]) {
-                        l.transposed(snap.guard())?;
+                        l.transposed()?;
                     }
                 }
             }

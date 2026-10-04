@@ -36,10 +36,8 @@
 //! is what `levels_col` does -- including its "skip a level whose `ncols` cannot contain this
 //! column" rule, which falls out here as the transposed level's row range being empty.
 //!
-//! **Guard discipline (unchanged, and deliberately not reasoned about afresh).**
-//! [`CsrView::columns`] calls `Level::transposed(guard)` exactly where `levels_col` calls it,
-//! with the same guard object obtained the same way (`Snapshot::guard()`), and holds no lock
-//! itself. This module adds no new assumption about that guard's existence or semantics.
+//! [`CsrView::columns`] calls `Level::transposed()` exactly where `levels_col` calls it and
+//! holds no lock itself.
 
 use std::sync::Arc;
 
@@ -199,17 +197,14 @@ impl<'a> CsrView<'a> {
     /// Reverse (column) view over `levels`, newest first -- the `levels_col`/D-08 path: the
     /// same merge over each level's lazily built, cached transpose.
     ///
-    /// **The caller must not hold `guard`** (`Level::transposed`'s own requirement: it takes
-    /// `guard.write()` for the O(1) container load of a first build). This is called exactly
-    /// where `levels_col` calls it and makes no further assumption about the guard.
+    /// Called exactly where `levels_col` calls `Level::transposed`; no lock is involved.
     pub fn columns<V: LevelValue>(
         levels: &'a [Arc<Level<V>>],
         dim: u64,
-        guard: &std::sync::RwLock<()>,
     ) -> Result<Self> {
         let mut views = Vec::with_capacity(levels.len());
         for l in levels {
-            let t = l.transposed(guard).map_err(crate::error::QueryError::from)?;
+            let t = l.transposed().map_err(crate::error::QueryError::from)?;
             views.push(LevelView {
                 adds: Arrays::of(t.adds()),
                 tombstones: t.tombstones().map(Arrays::of),

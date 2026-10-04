@@ -799,8 +799,11 @@ unsafe impl<T: GraphBlasType> Send for PublishedMatrix<T> {}
 // `dup_to_owned` call raced another thread's `mxv`/`vxm`/`extractElement`
 // call against the *same* `PublishedMatrix`. See `dup_to_owned`'s own doc
 // comment for the retraction and the corrected, honest safe-usage
-// requirement (external coordination -- `nodus-core` uses a per-relation
-// `RwLock`). This `unsafe impl Sync` itself is not withdrawn (the ops it
+// requirement (external coordination -- `nodus-core` used a per-relation
+// `RwLock`). **Superseded (§36): that crash was the double free in
+// `container::publish`, fixed in `e70d5a2`; `nodus-core` no longer takes any
+// lock and the gates in `ci/` pass without one. The paragraph above is kept as
+// history, not as a current requirement.** This `unsafe impl Sync` itself is not withdrawn (the ops it
 // *was* tested for, per the audit above, remain genuinely safe to call
 // concurrently), but it must not be read as covering `dup_to_owned` too.
 unsafe impl<T: GraphBlasType> Sync for PublishedMatrix<T> {}
@@ -963,6 +966,13 @@ impl<T: GraphBlasType> PublishedMatrix<T> {
     /// own equivalent coordination. This is documented here, not silently left as a dangling
     /// unverified claim, precisely because "reasoned to be probably fine" already misled this
     /// task once.
+    ///
+    /// **Superseded (§36 / `docs/unsafe-audit.md` F1).** The crashes described above were
+    /// the double free in `container::publish` (fixed in `e70d5a2`), not an inherent limit of
+    /// this GraphBLAS build; the remaining reader-vs-reader race (`nvec_nonempty`) is closed
+    /// by materialising it at publication. `nodus-core` no longer wraps this call in any
+    /// lock (the database-wide `RwLock` was removed), and the sanitizer and hazard-probe
+    /// gates pass without one. The retraction text is kept as history.
     pub fn dup_to_owned(&self, _ctx: &Context) -> Result<Matrix<T>> {
         let mut handle: ffi::GrB_Matrix = std::ptr::null_mut();
         // SAFETY: `handle` is a valid out-pointer; `self.matrix` is a

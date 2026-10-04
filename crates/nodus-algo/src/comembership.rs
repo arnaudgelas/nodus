@@ -11,15 +11,12 @@
 //! The frontier form of both operators is implemented purely through
 //! [`PublishedHyperRelation::incident`]/[`PublishedHyperRelation::members`] -- no new
 //! GraphBLAS call site, matching this task's "compiles down to existing methods" instruction.
-//! The guarded matrix form of co-membership is the one place this crate makes its own
+//! The cardinality-guarded matrix form of co-membership is the one place this crate makes its own
 //! `mxm`/`transpose` calls directly (mirroring `nodus-core::traversal::two_hop_via_mxm`'s
 //! precedent of building a real `Matrix<bool>` from a published relation's public accessors
 //! when the operation genuinely needs two-matrix algebra that no existing method exposes).
-//! Those calls run under the database-wide guard's shared `read()` lock, taken through
-//! [`Snapshot::guard`] -- the same discipline every other read path in the workspace follows.
-//! They did not until §32: `role_matrix_owned` took the guard for itself and then returned,
-//! leaving the `transpose`/`mxm`/`vxm` that followed unguarded. That was an inconsistency,
-//! not a deliberate exception.
+//! Those calls operate only on this function's own owned matrices and need no lock (the
+//! former database-wide `RwLock` was removed; it was never a GraphBLAS necessity).
 
 use std::collections::{HashMap, HashSet};
 
@@ -70,7 +67,7 @@ pub fn hyper_expand_set(
     Ok(next)
 }
 
-/// The guarded matrix form of co-membership (D-13'' §4): `H_{r1} . H_{r2}ᵀ` (structural
+/// The cardinality-guarded matrix form of co-membership (D-13'' §4): `H_{r1} . H_{r2}ᵀ` (structural
 /// `mxm`), refused if the estimated `Σ_e |e|_r1 * |e|_r2` exceeds `budget`. Computed for
 /// every vertex in `frontier` at once (one shared `mxm`, one row-extraction `vxm` per
 /// frontier vertex) rather than one `mxm` per vertex, since the matrix itself doesn't depend
@@ -89,10 +86,9 @@ pub fn comembership_matrix_set(
     let verts = snapshot.vertex_allocator();
 
     let ctx = Context::new();
-    let guard = std::sync::Arc::clone(snapshot.guard());
     // Owned copies of each role matrix as it stands newest-wins across its levels (D-15'/
     // D-16' Stage 2: a role may hold several levels; `role_matrix_owned` merges them, or dups
-    // the one level, under the shared guard). Read side only -- the copies are query operands.
+    // the one level). Read side only -- the copies are query operands.
     let matrix_a = hyper.role_matrix_owned(&ctx, role_a)?.expect("role checked above");
     let matrix_b = hyper.role_matrix_owned(&ctx, role_b)?.expect("role checked above");
 
@@ -125,7 +121,6 @@ pub fn comembership_matrix_set(
 
     let semiring = ops::Semiring::lor_land_bool(&ctx);
     let co_matrix = {
-        let _read = guard.read().expect("database guard poisoned");
         let mut b_transposed = Matrix::<bool>::new(&ctx, edge_capacity, vertex_capacity)?;
         ops::transpose(&mut b_transposed, None, None, &matrix_b, None)?;
         b_transposed.wait()?;
@@ -142,10 +137,6 @@ pub fn comembership_matrix_set(
         if v_idx >= vertex_capacity {
             continue;
         }
-        // One bounded stretch per frontier vertex, exactly as `LiveView::with_guard` does:
-        // the lock is released between vertices so a commit is never blocked for the whole
-        // scan.
-        let _read = guard.read().expect("database guard poisoned");
         let mut u = Vector::<bool>::new(&ctx, vertex_capacity)?;
         u.set_element(v_idx, true)?;
         u.wait()?;
