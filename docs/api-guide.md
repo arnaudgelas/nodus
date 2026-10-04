@@ -768,6 +768,55 @@ rank = dict(zip(pr["vertices"].tolist(), pr["rank"].tolist()))
 assert rank[heidi] > rank[alice]
 ```
 
+### Joins
+
+`RowQuery::join(&right, left_key, right_key, JoinKind) -> JoinedRows` joins two **row-valued**
+queries (each ended in `gather`) on a gathered column of each. `JoinKind` is `Inner`, `Left`, `Right`
+or `Full`; the unmatched side of an outer row is `None` (`JoinedRow { left: Option<Row>, right:
+Option<Row> }`), and a null key never matches. The hash table is built from the smaller input. The
+owned form is `JoinSpec` + `Snapshot::execute_join`. In Python, `Query.join(right, left_key,
+right_key, kind="inner")` returns a `Join` with `rows()` (`[{"left": row|None, "right": row|None}]`),
+`count()`, `left_columns()` and `right_columns()`; an unknown `kind`, an operand that never
+gathered, or a key that was not gathered raises `ValueError`. A join yields pairs, not a query, so
+it is terminal: it cannot be followed by `project` or `limit`, and `PlanOp::Join` records only the
+inner join.
+
+```rust
+// Both operands must be row-valued (gathered); a join key must be a gathered column.
+let everyone = s.with_label("Person")?.gather(&["name", "city"])?;
+let zurich = s
+    .with_label("Person")?
+    .filter_mask("city", Predicate::Eq(Value::String("Zurich".into())))?
+    .gather(&["name", "city"])?;
+let inner = everyone.join(&zurich, "city", "city", JoinKind::Inner)?;
+assert_eq!(inner.count(), 9); // 3 Zurich people x 3 Zurich people
+// A left join keeps unmatched left rows, padded on the right with `None`; a null key never matches.
+let left = everyone.join(&zurich, "city", "city", JoinKind::Left)?;
+assert_eq!(left.count(), 9 + 5); // + dave, erin, frank, heidi, and carol (no city)
+assert!(left.rows().iter().any(|r| r.left.is_some() && r.right.is_none()));
+assert_eq!(left.right_columns(), &["name".to_string(), "city".to_string()]);
+// A key that was not gathered is an error, not an empty result.
+assert!(matches!(everyone.join(&zurich, "nope", "city", JoinKind::Inner), Err(Error::UngatheredColumn(_))));
+```
+
+```python
+everyone = s.with_label("Person").gather(["name", "city"])
+zurich = s.with_label("Person").filter_mask("city", nodus.eq("Zurich")).gather(["name", "city"])
+inner = everyone.join(zurich, "city", "city")  # kind="inner" is the default
+assert inner.count() == 9  # 3 Zurich people x 3 Zurich people
+left = everyone.join(zurich, "city", "city", kind="left")  # inner / left / right / full
+assert left.count() == 9 + 5  # + dave, erin, frank, heidi, and carol (null key)
+padded = [r for r in left.rows() if r["right"] is None]  # None marks the padded side
+assert len(padded) == 5 and all(r["left"] is not None for r in padded)
+assert left.right_columns() == ["name", "city"]
+try:
+    everyone.join(zurich, "nope", "city").rows()  # a key that was not gathered
+except ValueError:
+    pass
+else:
+    raise AssertionError("expected ValueError")
+```
+
 ### The owned form (for bindings and stored queries)
 
 `QuerySpec` + `QueryStep` is the owned form of the same chain; `Snapshot::execute(&spec)` replays it
@@ -867,8 +916,73 @@ else:
   `nodus.DEFAULT_BUDGET`) and refuse with the cardinality-guard error when the estimate is over it.
 - Python arrays are **copies** of the kernel output, not engine memory. A Python `LiveView` is
   `unsendable`: use it on the thread that created it.
-- Not available: SSSP, and LAGraph is not vendored (`docs/design/04-query-and-operators.md`
+- SSSP is available (below). LAGraph is not vendored (`docs/design/04-query-and-operators.md`
   section 8): BFS, components, PageRank, triangles and degree statistics are native kernels.
+
+### Weighted shortest paths (SSSP)
+
+`Snapshot::sssp(relation, column, WeightSide, source) -> Result<SsspResult>` (Python
+`snap.sssp(relation, column, source, side="target")`, returning `vertices`, `distance` and `rounds`
+arrays) runs single-source shortest paths where **edge weights come from a numeric vertex
+property**, because property columns are indexed by vertex slot and edges carry none:
+`WeightSide::Target` weighs `u -> v` by the value at `v`, `Source` by the value at `u`. `I64` and
+`F64` columns work and negative weights are allowed. An edge whose weight endpoint has no value is
+dropped (`EdgeWeights::dropped_edges()`). Unreachable vertices are absent. Errors:
+`Error::InvalidWeight` (non-numeric column, NaN, infinity; Python `ValueError`) and
+`Error::NegativeCycle` (a negative cycle reachable from the source; Python `NegativeCycleError`).
+The kernel is Bellman-Ford over the min-plus semiring; distances are exact for integer-valued
+weights. For several runs on one relation build the weights once:
+`snap.edge_weights(&view, column, side)?` then `view.sssp(&weights, source)`. SSSP performance was
+not measured.
+
+```rust
+// Weighted single-source shortest paths over `knows`. Weights come from a numeric vertex
+// property: with `WeightSide::Target`, the edge u -> v weighs the `age` stored at v.
+let r = s.sssp("knows", "age", WeightSide::Target, alice)?;
+assert_eq!(r.distance_to(alice), Some(0.0));
+assert_eq!(r.distance_to(bob), Some(41.0)); // alice -> bob
+assert_eq!(r.distance_to(carol), Some(29.0)); // alice -> carol beats alice -> bob -> carol (70)
+assert_eq!(r.distance_to(dave), Some(64.0)); // 29 + 35
+assert!(r.distance_to(heidi).is_some());
+// Unreachable vertices are absent; a non-numeric column and a reachable negative cycle are errors.
+assert_eq!(r.distance_to(acme), None); // an Org: not reachable over `knows`
+assert!(matches!(s.sssp("knows", "city", WeightSide::Target, alice), Err(Error::InvalidWeight(_))));
+```
+
+```python
+# Weighted shortest paths over "knows"; with side="target" the edge u -> v weighs the `age` at v.
+r = s.sssp("knows", "age", alice, side="target")
+dist = dict(zip(r["vertices"].tolist(), r["distance"].tolist()))
+assert dist[alice] == 0.0 and dist[bob] == 41.0
+assert dist[carol] == 29.0 and dist[dave] == 64.0  # alice -> carol beats alice -> bob -> carol
+try:
+    s.sssp("knows", "city", alice)  # a string column cannot be a weight
+except ValueError:
+    pass
+else:
+    raise AssertionError("expected ValueError")
+```
+
+### Sparse column scans (`Column::iter_present`)
+
+Property columns are chunked by slot. `Column::iter_entries()` visits every slot of every chunk;
+`Column::iter_present()` (in `nodus-core`; `nodus::Column` is not re-exported, use `nodus_core::Column`)
+yields the same `(index, value)` sequence but skips unallocated chunks and scans each validity bitmap
+one 64-bit word at a time. Measured (release): a column with 400 chunks holding one entry each, 17.4 ms
+with `iter_entries` against 0.148 ms with `iter_present`, about 117x. On dense columns the cost is
+dominated by building each value and no difference is expected (not benchmarked). SSSP's weight
+extraction uses it; checkpoint, the invariant checker and the oracle still use `iter_entries`.
+
+```rust
+// `Column::iter_present` yields the same (index, value) pairs as `iter_entries`, but skips
+// unallocated chunks and scans validity bitmaps a word at a time: use it for sparse columns.
+let mut col = nodus_core::Column::new();
+col.set_at_index(3, Value::I64(7));
+col.set_at_index(1_000_000, Value::I64(9));
+let present: Vec<_> = col.iter_present().collect();
+assert_eq!(present, [(3, Value::I64(7)), (1_000_000, Value::I64(9))]);
+assert_eq!(present, col.iter_entries().collect::<Vec<_>>());
+```
 
 ## 8. CSR export
 
@@ -1139,10 +1253,10 @@ price of more levels to read. Set it with `with_policy`/`set_policy`.
 ## 11. Threads, processes, fork, and OpenMP
 
 **Threads (Rust).** `Database` and `Snapshot` are `Clone + Send + Sync`: clone them into threads.
-The model is single writer, many readers. A database-wide guard around GraphBLAS operations remains
-in place (decision-log D-17: retained although its original justification was withdrawn), so
-concurrent use is correct but this guide makes **no scaling claim**; no concurrent-read throughput
-was measured here.
+The model is single writer, many readers. The database-wide read/write guard that earlier versions
+kept around GraphBLAS operations has been **removed** (decision-log D-14/D-17, `V0-SCAFFOLD-STATUS.md`
+section 44): readers do not exclude each other or the committer. This guide still makes **no scaling
+claim**; no concurrent-read throughput was measured here.
 
 ```rust
 // Database and Snapshot are cheap to clone and are Send + Sync. Many reader threads, one writer.
@@ -1195,12 +1309,35 @@ as below. Importing `nodus` and then forking is fine as long as no `Database` wa
 is not, so set it explicitly. `NODUS_ALLOW_FORK=1` disables the check and is unsupported. Honest
 status: no fork failure was reproduced on macOS (8 of 8 hostile rounds survived without the guard);
 the refusal rests on the library's documented contract, and Linux was not tested. **The Rust API has
-no such guard**: a Rust program that forks after opening a database gets no error.
+the same guard, with the limits below.**
 
 ```python
 ctx = multiprocessing.get_context("spawn")  # supported; "fork" with an open Database is refused
 with ctx.Pool(2) as pool:
     assert pool.map(_worker, [ckpt, ckpt]) == [14, 14]
+```
+
+**Fork guard (Rust).** A `Database` refuses to be used in a process other than the one that opened
+it (`std::process::id()` is recorded at open). `save`, `try_write`, `commit`, `try_snapshot` and
+`check_fork` return `Error::ForkUnsafe { owner, current }`; `write` and `snapshot`, which have no
+`Result`, panic with the same message. Opening a database in the child after `fork()` is fine.
+`NODUS_ALLOW_FORK=1` (also `on`, `true`, `yes`) disables the check (unsupported). Prefer spawning
+workers and opening the database in each. **Limits:** a `Snapshot` or `WriteTxn` obtained before the
+fork is not itself guarded, so a pre-fork snapshot used in the child is not caught; the tests inject
+the pid source and cover the pure check, and there is **no real-fork test and no test of the
+environment opt-out at `Database` level**.
+
+```rust
+// A Database records the pid that opened it. In that process the check is a no-op:
+db.check_fork()?;
+let snap = db.try_snapshot()?; // the non-panicking form of `snapshot()`
+let txn = db.try_write()?; // likewise for `write()`
+txn.abort();
+// In a forked child the same calls return this error (`write`/`snapshot` panic with its message):
+match db.check_fork() {
+    Err(Error::ForkUnsafe { owner, current }) => panic!("opened in pid {owner}, used in pid {current}"),
+    other => other?,
+}
 ```
 
 **OpenMP and PyTorch (D-03, `V0-SCAFFOLD-STATUS.md` section 33).** A wheel built with
@@ -1232,7 +1369,9 @@ The Python binding maps each variant to an exception (all subclass `nodus.NodusE
 | `Hif { stage, message }` | `HifError` | HIF rejected |
 | `NotInView { slot }`, `ViewNotSquare` | `ViewError` | kernel given the wrong kind of view, or an id not in it |
 | `Internal(String)` | `NodusError` | engine fault, not caller-actionable |
-| (Python only) | `ForkUnsafeError` | engine used in a forked child ([section 11](#11-threads-processes-fork-and-openmp)) |
+| `ForkUnsafe { owner, current }` | `ForkUnsafeError` | engine used in a forked child ([section 11](#11-threads-processes-fork-and-openmp)) |
+| `InvalidWeight(String)` | `ValueError` | SSSP weight column is non-numeric, NaN or infinite |
+| `NegativeCycle` | `NegativeCycleError` | SSSP reached a negative cycle |
 
 Python exceptions carry the Rust `Display` text, not the structured fields (the guard's estimate is
 in the message: `"estimate 6 exceeds budget 1"`).
@@ -1315,26 +1454,26 @@ constants were reproduced byte-exactly by an independent model.
 ## 14. Limitations, stated plainly
 
 - **No durability between saves.** There is a checkpoint and nothing else: no write-ahead log, no
-  crash recovery beyond "the last `MANIFEST`". Checkpoints are uncompressed, have no CRC, are
-  full rewrites, and `save` allocates O(entries) heap (it does not stream). Load is 13-40x slower than
+  crash recovery beyond "the last `MANIFEST`". A checkpoint is fsynced and ends in a CRC32C per file
+  (`V0-SCAFFOLD-STATUS.md` sections 40, 45); it is uncompressed, a full rewrite, and `save` allocates O(entries) heap (it does not stream). Load is 13-40x slower than
   save.
 - **Predicates are `Eq`, `Ne`, `IsNull`, `IsNotNull` only.** No ordering (`<`, `>`, between), prefix or
   regex, so "Persons over 40" cannot be written as a query step; filter in your own code after
   `gather`.
 - **No edge or hyperedge properties.** Property columns are indexed by vertex slot. Edge identity
   (`EdgeId`) is all an edge carries; CSV and HIF import skip edge attributes.
-- **No joins, sort or group-by in the facade.** `hash_join` exists in `nodus-algo` but is not
-  reachable here. `count()` and the analytics kernels are the only aggregations. The builder is one
+- **No sort or group-by in the facade.** Joins exist (section 6, "Joins") but are terminal and pairwise;
+  `count()` and the analytics kernels are the only aggregations. The builder is one
   linear chain over one accumulating vertex set: no named variables, no multi-endpoint patterns.
 - **One writer.** No concurrent write transactions, no optimistic concurrency.
-- **Analytics:** no SSSP, no LAGraph. Python results are copies.
+- **Analytics:** SSSP exists (weights from a vertex property only); no LAGraph. Python results are copies.
 - **Python:** the builder is lazy (errors surface at the terminal); `LiveView` is not sendable between
   threads; engine calls hold the GIL; matrices are exposed as CSR only (no COO/CSC).
 - **Platforms:** macOS arm64 only has been built and run. Linux (including the Linux wheel recipe and
   `fork` behaviour) is untested.
 - **Not published:** no crate, no wheel, no stable API promise; the project is pre-funding
   scaffolding (`docs/V0-SCAFFOLD-STATUS.md` section 0).
-- **Rust has no fork guard** ([section 11](#11-threads-processes-fork-and-openmp)).
+- **Rust fork guard is per call site**, not per handle ([section 11](#11-threads-processes-fork-and-openmp)).
 
 Where to go next: [`golden-queries.md`](golden-queries.md) (the contract), [`format.md`](format.md)
 (file formats), [`memory-model.md`](memory-model.md), `docs/design/` (decisions), and

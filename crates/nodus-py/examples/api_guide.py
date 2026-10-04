@@ -449,6 +449,47 @@ def processes():
         # [/py-spawn]
 
 
+def sssp():
+    db, ids, _, _ = build()
+    s = db.snapshot()
+    alice, bob, carol, dave = ids["alice"], ids["bob"], ids["carol"], ids["dave"]
+    # [py-sssp]
+    # Weighted shortest paths over "knows"; with side="target" the edge u -> v weighs the `age` at v.
+    r = s.sssp("knows", "age", alice, side="target")
+    dist = dict(zip(r["vertices"].tolist(), r["distance"].tolist()))
+    assert dist[alice] == 0.0 and dist[bob] == 41.0
+    assert dist[carol] == 29.0 and dist[dave] == 64.0  # alice -> carol beats alice -> bob -> carol
+    try:
+        s.sssp("knows", "city", alice)  # a string column cannot be a weight
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError")
+    # [/py-sssp]
+
+
+def joins():
+    db, *_ = build()
+    s = db.snapshot()
+    # [py-join]
+    everyone = s.with_label("Person").gather(["name", "city"])
+    zurich = s.with_label("Person").filter_mask("city", nodus.eq("Zurich")).gather(["name", "city"])
+    inner = everyone.join(zurich, "city", "city")  # kind="inner" is the default
+    assert inner.count() == 9  # 3 Zurich people x 3 Zurich people
+    left = everyone.join(zurich, "city", "city", kind="left")  # inner / left / right / full
+    assert left.count() == 9 + 5  # + dave, erin, frank, heidi, and carol (null key)
+    padded = [r for r in left.rows() if r["right"] is None]  # None marks the padded side
+    assert len(padded) == 5 and all(r["left"] is not None for r in padded)
+    assert left.right_columns() == ["name", "city"]
+    try:
+        everyone.join(zurich, "nope", "city").rows()  # a key that was not gathered
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError")
+    # [/py-join]
+
+
 def errors():
     db, ids, _, _ = build()
     s = db.snapshot()
@@ -481,5 +522,7 @@ if __name__ == "__main__":
     snapshots_and_transactions()
     threads()
     processes()
+    sssp()
+    joins()
     errors()
     print("api_guide.py: all sections passed")

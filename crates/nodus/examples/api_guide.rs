@@ -10,8 +10,8 @@
 
 use nodus::{
     explain, BridgeKind, CompactionPolicy, ComembershipForm, CsvOptions, CsvType, Database, Direction, EdgeId, Error,
-    Executor, Field, MatrixMarketOptions, MaxHops, PageRankOptions, Plan, Predicate, QuerySpec, QueryStep, RelationKind,
-    Side, StepKind, Value, VertexId,
+    Executor, Field, JoinKind, MatrixMarketOptions, MaxHops, PageRankOptions, Plan, Predicate, QuerySpec, QueryStep, RelationKind,
+    Side, StepKind, Value, VertexId, WeightSide,
 };
 
 /// The fixture of `docs/golden-queries.md` section 1, named so the samples read like the prose.
@@ -568,6 +568,80 @@ fn threads() -> nodus::Result<()> {
     Ok(())
 }
 
+fn sssp() -> nodus::Result<()> {
+    let Fx { db, alice, bob, carol, dave, heidi, acme, .. } = build()?;
+    let s = db.snapshot();
+    // [sssp]
+    // Weighted single-source shortest paths over `knows`. Weights come from a numeric vertex
+    // property: with `WeightSide::Target`, the edge u -> v weighs the `age` stored at v.
+    let r = s.sssp("knows", "age", WeightSide::Target, alice)?;
+    assert_eq!(r.distance_to(alice), Some(0.0));
+    assert_eq!(r.distance_to(bob), Some(41.0)); // alice -> bob
+    assert_eq!(r.distance_to(carol), Some(29.0)); // alice -> carol beats alice -> bob -> carol (70)
+    assert_eq!(r.distance_to(dave), Some(64.0)); // 29 + 35
+    assert!(r.distance_to(heidi).is_some());
+    // Unreachable vertices are absent; a non-numeric column and a reachable negative cycle are errors.
+    assert_eq!(r.distance_to(acme), None); // an Org: not reachable over `knows`
+    assert!(matches!(s.sssp("knows", "city", WeightSide::Target, alice), Err(Error::InvalidWeight(_))));
+    // [/sssp]
+    Ok(())
+}
+
+fn joins() -> nodus::Result<()> {
+    let Fx { db, .. } = build()?;
+    let s = db.snapshot();
+    // [join]
+    // Both operands must be row-valued (gathered); a join key must be a gathered column.
+    let everyone = s.with_label("Person")?.gather(&["name", "city"])?;
+    let zurich = s
+        .with_label("Person")?
+        .filter_mask("city", Predicate::Eq(Value::String("Zurich".into())))?
+        .gather(&["name", "city"])?;
+    let inner = everyone.join(&zurich, "city", "city", JoinKind::Inner)?;
+    assert_eq!(inner.count(), 9); // 3 Zurich people x 3 Zurich people
+    // A left join keeps unmatched left rows, padded on the right with `None`; a null key never matches.
+    let left = everyone.join(&zurich, "city", "city", JoinKind::Left)?;
+    assert_eq!(left.count(), 9 + 5); // + dave, erin, frank, heidi, and carol (no city)
+    assert!(left.rows().iter().any(|r| r.left.is_some() && r.right.is_none()));
+    assert_eq!(left.right_columns(), &["name".to_string(), "city".to_string()]);
+    // A key that was not gathered is an error, not an empty result.
+    assert!(matches!(everyone.join(&zurich, "nope", "city", JoinKind::Inner), Err(Error::UngatheredColumn(_))));
+    // [/join]
+    Ok(())
+}
+
+fn fork_guard() -> nodus::Result<()> {
+    let Fx { db, .. } = build()?;
+    // [fork-guard]
+    // A Database records the pid that opened it. In that process the check is a no-op:
+    db.check_fork()?;
+    let snap = db.try_snapshot()?; // the non-panicking form of `snapshot()`
+    let txn = db.try_write()?; // likewise for `write()`
+    txn.abort();
+    // In a forked child the same calls return this error (`write`/`snapshot` panic with its message):
+    match db.check_fork() {
+        Err(Error::ForkUnsafe { owner, current }) => panic!("opened in pid {owner}, used in pid {current}"),
+        other => other?,
+    }
+    // [/fork-guard]
+    drop(snap);
+    Ok(())
+}
+
+fn sparse_column() -> nodus::Result<()> {
+    // [iter-present]
+    // `Column::iter_present` yields the same (index, value) pairs as `iter_entries`, but skips
+    // unallocated chunks and scans validity bitmaps a word at a time: use it for sparse columns.
+    let mut col = nodus_core::Column::new();
+    col.set_at_index(3, Value::I64(7));
+    col.set_at_index(1_000_000, Value::I64(9));
+    let present: Vec<_> = col.iter_present().collect();
+    assert_eq!(present, [(3, Value::I64(7)), (1_000_000, Value::I64(9))]);
+    assert_eq!(present, col.iter_entries().collect::<Vec<_>>());
+    // [/iter-present]
+    Ok(())
+}
+
 fn errors() -> nodus::Result<()> {
     let Fx { db, alice, .. } = build()?;
     // [errors]
@@ -612,6 +686,10 @@ fn main() -> nodus::Result<()> {
     interchange()?;
     snapshots_and_transactions()?;
     threads()?;
+    sssp()?;
+    joins()?;
+    fork_guard()?;
+    sparse_column()?;
     errors()?;
     println!("api_guide: all sections passed");
     Ok(())
