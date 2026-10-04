@@ -60,7 +60,8 @@ pub enum Error {
     },
     /// Another write transaction is open on this database (single writer, D-14).
     WriterBusy,
-    /// The `Database` was opened in process `owner` and is being used in process `current`,
+    /// The database (or its write transaction) belongs to process `owner` and is being
+    /// used in process `current`,
     /// which inherited it across `fork()`. The embedded GraphBLAS is not fork-safe (S-01).
     /// Open a database in the child instead, or set `NODUS_ALLOW_FORK=1` (unsupported).
     ForkUnsafe {
