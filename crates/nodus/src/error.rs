@@ -60,6 +60,15 @@ pub enum Error {
     },
     /// Another write transaction is open on this database (single writer, D-14).
     WriterBusy,
+    /// The `Database` was opened in process `owner` and is being used in process `current`,
+    /// which inherited it across `fork()`. The embedded GraphBLAS is not fork-safe (S-01).
+    /// Open a database in the child instead, or set `NODUS_ALLOW_FORK=1` (unsupported).
+    ForkUnsafe {
+        /// The pid that opened the database.
+        owner: u32,
+        /// The pid that is using it.
+        current: u32,
+    },
     /// The transaction was already committed or aborted.
     TransactionFinished,
     /// An operation was applied to a relation of the wrong kind (e.g. `add_identified_edge`
@@ -135,6 +144,13 @@ impl fmt::Display for Error {
                 write!(f, "co-membership matrix form refused: estimate {estimate} exceeds budget {budget}")
             }
             Error::WriterBusy => write!(f, "another write transaction is open on this database"),
+            Error::ForkUnsafe { owner, current } => write!(
+                f,
+                "this nodus Database was opened in process {owner} and is being used in process {current}, which \
+                 inherited it across fork(); the embedded SuiteSparse:GraphBLAS library is not fork-safe. \
+                 Open a database in the child process instead (opening after fork is fine), or set \
+                 NODUS_ALLOW_FORK=1 to disable this check (unsupported)"
+            ),
             Error::TransactionFinished => write!(f, "write transaction already committed or aborted"),
             Error::WrongRelationKind { name, expected } => {
                 write!(f, "relation {name:?} is not a {expected} relation")

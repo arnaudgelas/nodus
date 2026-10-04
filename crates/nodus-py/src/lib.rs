@@ -149,6 +149,7 @@ fn to_py_err(e: Error) -> PyErr {
         Error::NegativeCycle => NegativeCycleError::new_err(msg),
         Error::CardinalityGuardExceeded { .. } => CardinalityGuardError::new_err(msg),
         Error::WriterBusy => WriterBusyError::new_err(msg),
+        Error::ForkUnsafe { .. } => ForkUnsafeError::new_err(msg),
         Error::TransactionFinished => PyRuntimeError::new_err(msg),
         Error::Io(_) => PyOSError::new_err(msg),
         Error::Checkpoint(_) | Error::Internal(_) => NodusError::new_err(msg),
