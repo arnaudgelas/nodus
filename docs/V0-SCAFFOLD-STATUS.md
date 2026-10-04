@@ -7547,3 +7547,129 @@ $ git diff 2499ffe..HEAD -- crates/nodus-core | grep '^+' | grep -vE '^\+\s*(///
 normal dependencies. `cargo deny check` is unchanged. The one licence question this lane hit
 (`libfuzzer-sys`'s vendored NCSA-licensed libFuzzer, not on the D-01 allow-list) was **not
 taken unilaterally** — see §38.3.
+
+## 39. Checkpoint save/load at scale (T-051/T-052) -- `nodus-store`, `nodus-bench`
+
+**Provenance of this section: reconstructed, not original.** `docs/format.md` §15,
+`docs/design/05-persistence.md` §1a and `docs/design/decision-log.md` D-24 all cite
+"`V0-SCAFFOLD-STATUS.md` §39" for the T-051/T-052 measurements, but the section was never
+committed to any branch. It is rebuilt here from exactly four sources and nothing else:
+`docs/format.md` §15, `docs/design/05-persistence.md` §1a, `docs/design/decision-log.md` D-24,
+and `crates/nodus-bench/src/checkpoint.rs`. Every figure below is copied from one of them.
+Anything the original section may have contained that those four do not carry (commit hashes,
+the exact command lines and seeds of the runs, per-run wall-clock dates other than D-24's
+2026-09-27 measurement date, raw JSON records, the vertex counts beyond `entries / 10`) is
+**not recorded** and is not guessed at. The numbers could not be re-run for this section.
+
+### 39.1 What was measured, and how
+
+- **Tool:** `nodus-bench checkpoint` (`crates/nodus-bench/src/checkpoint.rs`). Options as in
+  its `--help`: `--kind structural|identified|incidence|hyper`, `--family er|pa|grid`,
+  `--hyper-sizes`, `--dir`, `--phase build-save|load|all`, `--column`, `--keep`.
+- **Per run it records** (the `Record` struct): build, save and load wall time; total bytes and
+  file count under the checkpoint directory; peak RSS after build, after save and after load;
+  the counting-allocator's peak live Rust heap over the save window and over the load window;
+  whether the load RSS was measured in a process that did not also build
+  (`load_rss_isolated`); and the result of a structural comparison.
+- **Why `--phase` exists:** `ru_maxrss` is a process-wide high-water mark, so a `load` measured
+  in the same process as the build is dominated by the build's own peak. `build-save` and
+  `load` are therefore run as two processes against the same `--dir`; `all` is honest for
+  timings but not for load RSS.
+- **Rust-heap meter:** it sees every Rust allocation and not the GraphBLAS arena. A writer that
+  streamed would allocate O(1) Rust heap per relation; one that materialises the entry set
+  allocates O(entries). That is the finer test of "streams or not" than RSS.
+- **Configuration (05 §1a):** release build, macOS arm64 (Apple Silicon, 14 cores, 24 GiB),
+  vendored GraphBLAS 10.5.1 with OpenMP ON, `CompactionPolicy::EveryCommit` (one level),
+  Erdos-Renyi topology, one `I64` property column per vertex, `vertices = entries / 10`.
+  Each half of the round trip in its own process.
+- **Scales:** 10^6 and 10^7 stored entries (2-role incidence: 2*10^6 and 2*10^7). **10^8 was
+  not attempted.**
+- **Correctness criterion:** `Database::check()` did not exist at the measured commit
+  (`checkpoint.rs` records "none exists in this tree at `2499ffe`; searched for, not
+  assumed"). T-052's correctness criterion was met instead by
+  `nodus_bench::checkpoint::structural_eq`: allocator generation vectors and free lists, every
+  relation's complete entry set, every identified relation's full `(s, t, EdgeId)` triple list,
+  every role's incidence set, every column's entry list; it reports the first difference
+  found. It was run at 10^6 entries for all four relation kinds. (The figures below therefore
+  do **not** include the cost of the `check()` that `CheckpointStore::load` now runs; see 05
+  §0/§1a and §38.)
+
+### 39.2 Save and load
+
+| kind | entries | file | save | write MB/s | write ent/s | load | read MB/s | read ent/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Structural` | 10^6 | 11.1 MB | 30.5 ms | 365 | 3.3e7 | 409 ms | 27.3 | 2.4e6 |
+| `Structural` | 10^7 | 109.4 MB | 206.5 ms | 530 | 4.8e7 | 7.49 s | 14.6 | 1.3e6 |
+| `Identified` | 10^6 | 30.1 MB | 56.6 ms | 532 | 1.8e7 | 2.40 s | 12.6 | 4.2e5 |
+| `Identified` | 10^7 | 301.0 MB | 933 ms | 323 | 1.1e7 | 37.7 s | 8.0 | 2.7e5 |
+| 2-role incidence | 2e6 | 24.2 MB | 40.5 ms | 598 | 4.9e7 | 516 ms | 46.9 | 3.9e6 |
+| 2-role incidence | 2e7 | 237.8 MB | 251.6 ms | 945 | 7.9e7 | 8.93 s | 26.6 | 2.2e6 |
+| `Hyper` | 10^6 | 12.0 MB | 21.6 ms | 553 | 4.6e7 | 304 ms | 39.3 | 3.3e6 |
+| `Hyper` | 10^7 | 117.3 MB | 168.7 ms | 696 | 5.9e7 | 7.38 s | 15.9 | 1.4e6 |
+
+Load is 13-40x slower than save. Save writes arrays; load re-derives a database
+(`GrB_Matrix_build` per relation, and for `Identified` a full side-table rebuild), which is why
+`Identified` at 10^7 loads in 37.7 s against a 0.93 s save. Load peak RSS and load
+Rust-heap figures: **not recorded** in the four sources (the `Record` has fields for them; the
+tables in 05 §1a do not carry them).
+
+### 39.3 Peak memory: "streamed from the container arrays" does not hold
+
+| kind | entries | peak RSS after build | after save | delta | Rust-heap peak inside save |
+|---|---:|---:|---:|---:|---:|
+| `Structural` | 10^6 / 10^7 | 0.19 / 1.63 GB | 0.19 / 1.63 GB | 0 / 0 MB | 30.4 / 201.3 MB |
+| `Identified` | 10^6 / 10^7 | 0.50 / 4.24 GB | 0.54 / 4.24 GB | 38.4 / 0.3 MB | 25.2 / 402.7 MB |
+| 2-role incidence | 2e6 / 2e7 | 0.30 / 2.74 GB | 0.30 / 2.74 GB | 0 / 0 MB | 30.4 / 201.3 MB |
+| `Hyper` | 10^6 / 10^7 | 0.11 / 1.07 GB | 0.13 / 1.14 GB | 14.7 / 72.0 MB | 28.3 / 310.4 MB |
+
+Peak RSS is flat across `save`, but that is not evidence of streaming: `save` allocates
+O(entries) Rust heap (20 B/entry for `Structural` at 10^7, 40 B/entry for `Identified`). The
+writer calls `PublishedStructuralRelation::entries()`, which materialises the whole entry set
+as a `Vec<(u64, u64)>`, and `build_csr` then allocates a fresh dense `Ap` and an `Ai`: three
+O(n) allocations per relation. RSS does not move because the build has already peaked higher
+(it clones the slot allocator per commit). The correct statement is that peak RSS is flat
+because the build's peak dominates, not because the writer streams. A streaming writer would
+allocate O(1) per relation and is unclaimed work.
+
+### 39.4 File size against the in-memory model, and the zstd option
+
+On-disk bytes per stored entry, and the ratio to the T-085 in-memory total
+(`docs/memory-model.md` §4, GraphBLAS arrays plus engine Rust heap):
+
+| kind | on disk | / in memory |
+|---|---:|---:|
+| `Structural` | 10.94-11.15 B/entry | 1.06-1.08x |
+| 2-role incidence | 11.89-12.10 B/entry | 1.03x |
+| `Hyper` | 11.74-11.95 B/entry | 1.06-1.08x |
+| `Identified` | 30.10 B/entry | 0.13x |
+
+The three BOOL-backed kinds cost about what they cost in memory (the same two `u64` arrays
+plus a dense `Ap`). `Identified` is 24 B of triple on disk against 200+ B/edge of Rust side
+tables in memory; those tables are rebuilt on load, which is the 37.7 s above.
+
+zstd is not in the format, so its compression ratio as shipped is 1.00. Priced externally by
+piping a whole 10^6-entry checkpoint through the `zstd` CLI (level 3 / level 19): `Structural`
+3.55x / 4.29x, `Identified` 5.41x / 6.36x, 2-role incidence 5.09x / 6.00x, `Hyper` 3.75x /
+4.38x. Adding it needs a `deny.toml` allow-list entry for a compression crate (D-01 has none),
+which is a licence decision.
+
+### 39.5 Findings, as recorded in D-24 (2026-09-27)
+
+(a) no zstd and no compression of any kind in the checkpoint format; (b) no CRC in a
+checkpoint (the CRC32C in `nodus-store` belongs to the D-23 log); (c) save is not streaming
+(39.3). Versioning, the atomic-rename `MANIFEST`, no GraphBLAS blobs and orphan GC are as
+specified. Closing (a)-(c) is a format change. 05 §1a also lists: one self-describing file per
+object rather than the `rel/<R>.{ap,ah,ai,ax}` split; no `labels/` (labels are `Bool` columns
+named `@label:L`); every `save` is a full rewrite.
+
+### 39.6 Not recorded / not done
+
+- Commit hash and date of the measured runs (only `2499ffe` appears, in a code comment about
+  `check()` not existing); exact command lines, seeds, and raw JSON records.
+- Load-side peak RSS and load-side Rust-heap figures.
+- 10^8 entries: not attempted.
+- Timings with `Database::check()` included.
+- Other statements in the tree that cite "§39" for different content (for example
+  `docs/golden-queries.md` §4 item 3, which says a `RowQuery::join` task is listed in §39, and
+  a comment in `crates/nodus-py/tests/test_golden_queries.py` about Python parity additions)
+  are not covered by this reconstruction; their original §39 content is also not recorded.
