@@ -165,8 +165,14 @@ impl Database {
     /// and (as a panic, since they cannot return an error) [`Database::write`],
     /// [`Database::snapshot`], [`Database::policy`], [`Database::set_policy`] and
     /// [`Database::commit`] via `write`. Transactions acquired before a fork also check
-    /// before mutation, schema construction, and commit. A read-only handle
-    /// obtained before the fork (a [`Snapshot`]) is not itself guarded.
+    /// before mutation, schema construction, and commit.
+    ///
+    /// **Acquired snapshots are not guarded and not supported across a fork.** A
+    /// [`Snapshot`] (and views derived from it) carries no owner pid, so it cannot refuse;
+    /// reading one in a forked child is outside the contract (GraphBLAS/OpenMP runtime
+    /// state is not fork-safe). Reopen or load a `Database` in the child instead. Real-fork
+    /// tests (`tests/fork_process.rs`) pin the guarded paths and the current unguarded
+    /// behaviour.
     pub fn check_fork(&self) -> Result<()> {
         self.inner.check_fork()
     }

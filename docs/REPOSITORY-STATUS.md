@@ -45,7 +45,7 @@ Independent review also fixed empty-state recovery dropping transaction zero; ch
 watermark zero still correctly skips transaction zero. Inherited WriteTxn mutation/schema,
 commit, abort/drop now refuse use before accessing inherited locks; child-only refusal leaks
 the inherited working state/Inner rather than destroying GraphBLAS objects in the child.
-The opt-out is tested in isolation; real-fork and acquired Snapshot behavior remain unverified.
+The opt-out is tested in isolation; real-fork tests cover Database and WriteTxn, and acquired Snapshots are documented unguarded/unsupported across fork.
 
 ## Important remaining work
 
@@ -60,7 +60,7 @@ The opt-out is tested in isolation; real-fork and acquired Snapshot behavior rem
 | Persistence | Detect missing final log segments | The current segment format has no durable expected-tail manifest/header chain, so deletion of a suffix cannot always be detected. Earlier torn segments are rejected without a repair path. |
 | Validation | LDBC SNB and remaining real-data probes | Multi-role/multi-level hypergraphs, full LiveJournal identified relations on a larger-memory host, concurrent-read scaling, SSSP/join performance and repeat measurements on a quiet machine. |
 | Performance | Hypergraph slot dedup and direct sorted-COO imports | Benchmark-local slot dedup is not yet an engine path. Imports still pay per-entry write-map overhead. |
-| API | Forked inherited snapshots | Database and inherited transaction entry guards exist. Already-acquired snapshots remain explicitly unguarded; add real-fork process tests and settle that contract. |
+| API | Forked inherited snapshots | Done: real `fork(2)` tests (`crates/nodus/tests/fork_process.rs`, Unix) cover Database and inherited WriteTxn refusal. Already-acquired `Snapshot`s are deliberately unguarded (no owner pid; ~80 mostly infallible methods plus derived views) and documented as unsupported across a fork; the test pins current behaviour only. |
 | API | Scoped planner/statistics and indexes | Filter-before-expand is not mechanically enforced. Indexes remain deliberately deferred unless users need them. |
 | Interchange | Parquet and richer edge-property interchange | The evaluated Arrow tree conflicts with the licence allowlist. Reevaluate dependencies or explicitly change policy; CSV/MatrixMarket remain structural and HIF skips edge attrs. |
 | Data | Dataset provenance | Some benchmark source terms/provenance are unverified; inputs are preserved locally, not redistributed. |
