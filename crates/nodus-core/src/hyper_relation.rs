@@ -790,6 +790,15 @@ impl WorkingHyperRelation {
         Ok(w)
     }
 
+    /// Restores a role from a validated checkpoint CSR as one immutable base level.
+    /// Publication reuses the level without expanding memberships into a write-set.
+    pub fn restore_role_csr(&mut self, role: &str, ap: &[u64], ai: &[u64], epoch: u64) -> Result<()> {
+        self.role(role)?;
+        let level = Arc::new(Level::<bool>::from_bool_csr(self.vertex_capacity, self.edge_capacity, ap, ai, epoch)?);
+        self.roles.insert(role.to_owned(), WorkingLevels::from_base(vec![level], self.vertex_capacity, self.edge_capacity));
+        Ok(())
+    }
+
     /// This type's declared role names, in declaration order.
     pub fn roles(&self) -> impl Iterator<Item = &str> {
         self.role_order.iter().map(String::as_str)

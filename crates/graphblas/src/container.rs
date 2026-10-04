@@ -590,7 +590,7 @@ impl<T: GraphBlasType> CsrArena<T> {
         iso: bool,
     ) -> Result<Self> {
         let invalid = || crate::GraphBlasError(ffi::GrB_Info::GrB_INVALID_VALUE);
-        if ap.len() as u64 != nrows + 1 {
+        if nrows.checked_add(1) != Some(ap.len() as u64) {
             return Err(invalid());
         }
         if ap[0] != 0 || ap[nrows as usize] != ai.len() as u64 {
@@ -609,11 +609,10 @@ impl<T: GraphBlasType> CsrArena<T> {
         if ai.iter().any(|&c| c >= ncols) {
             return Err(invalid());
         }
-        debug_assert!(
-            ap.windows(2)
-                .all(|w| ai[w[0] as usize..w[1] as usize].windows(2).all(|c| c[0] < c[1])),
-            "CsrArena::from_csr: column indices must be strictly increasing within a row"
-        );
+        if !ap.windows(2)
+            .all(|w| ai[w[0] as usize..w[1] as usize].windows(2).all(|c| c[0] < c[1])) {
+            return Err(invalid());
+        }
         let _ = graphblas_malloc_fn()?;
         // SAFETY: built-in `GrB_Type` handles, valid after init -- which the
         // `graphblas_malloc_fn` -> `ensure_init` call just above guarantees.
@@ -2042,5 +2041,8 @@ mod tests {
         assert!(CsrArena::<bool>::from_csr(2, 2, &[0, 1, 1], &[0], &[true, true], true).is_err());
         // non-iso with wrong ax length
         assert!(CsrArena::<bool>::from_csr(2, 2, &[0, 1, 1], &[0], &[], false).is_err());
+        assert!(CsrArena::<bool>::from_csr(1, 3, &[0, 2], &[2, 1], &[true], true).is_err());
+        assert!(CsrArena::<bool>::from_csr(1, 3, &[0, 2], &[1, 1], &[true], true).is_err());
+        assert!(CsrArena::<bool>::from_csr(u64::MAX, 3, &[], &[], &[true], true).is_err());
     }
 }

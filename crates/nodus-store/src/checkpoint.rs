@@ -43,13 +43,13 @@
 //!   `(row, col)` pairs (`PublishedStructuralRelation::entries` / `PublishedHyperRelation::
 //!   role_entries`, read directly off the levels' `PublishedMatrix::arena()` arrays in Rust,
 //!   per D-24's "streamed from the read-only container arrays" requirement), and
-//!   `build_csr` re-derives a fresh, dense `Ap`/`Ai` pair from those pairs -- the on-disk
+//!   The saved image contains a dense `Ap`/`Ai` pair -- the on-disk
 //!   format is always dense CSR (`Ap` has exactly `nrows + 1` entries), never hypersparse,
 //!   regardless of what format the live `PublishedMatrix` happened to be in. This avoids needing to persist or
-//!   reconstruct GraphBLAS's own hypersparse/iso/jumbled bookkeeping (`CsrArena`'s private
-//!   `iso`/`jumbled` fields), which would otherwise require new public API in
-//!   `graphblas::container` beyond the small, justified accessors this task actually added
-//!   (`IndexArray::len`). The tradeoff: a checkpoint of a very large, very sparse
+//!   reconstruct hypersparse bookkeeping. Loading validates the dense CSR (including
+//!   strictly sorted, duplicate-free rows), copies its arrays into an iso BOOL arena,
+//!   and adopts one immutable level directly; it does not expand pairs or rebuild a
+//!   GraphBLAS mutable matrix or a transaction write-set. The tradeoff: a checkpoint of a very large, very sparse
 //!   (hypersparse) relation stores a dense `Ap` sized to its full row capacity rather than a
 //!   compact present-vector list -- acceptable for v0's stated scope (a first, honest save/
 //!   load implementation), not optimized for that case.
@@ -133,9 +133,9 @@ use std::path::{Path, PathBuf};
 use graphblas::Context;
 
 use nodus_core::columns::{Column, Value};
-use nodus_core::hyper_relation::{HyperRelation, HyperRelationError};
+use nodus_core::hyper_relation::{HyperRelationError, WorkingHyperRelation};
 use nodus_core::id::{EdgeId, EdgeSlotAllocator, SlotAllocator, VertexSlotAllocator};
-use nodus_core::relation::{IdentifiedRelation, RelationError, StructuralRelation};
+use nodus_core::relation::{IdentifiedRelation, RelationError, WorkingStructuralRelation};
 use nodus_core::snapshot::{Snapshot, SnapshotError, WorkingSnapshot};
 
 /// The only checkpoint format version this module can read or write.
@@ -472,12 +472,13 @@ fn build_csr(nrows: u64, mut pairs: Vec<(u64, u64)>) -> (Vec<u64>, Vec<u64>) {
     (ap, ai)
 }
 
-/// Reverses [`build_csr`]: expands a dense `(Ap, Ai)` pair back into `(row, col)` pairs.
+/// Validates dense CSR pointers and strictly increasing column indices before loading
+/// the arrays directly into an immutable arena.
 ///
 /// T-083: every `Ap` value read off disk is validated before it is used as a slice index.
 /// The previous version indexed `ai[start..end]` directly, so a single flipped byte in `Ap`
 /// was a panic (slice index out of range), not an error.
-fn decode_csr(what: &str, ap: &[u64], ai: &[u64], ncols: u64) -> Result<Vec<(u64, u64)>> {
+fn validate_csr(what: &str, ap: &[u64], ai: &[u64], ncols: u64) -> Result<()> {
     if ap.first().copied().unwrap_or(0) != 0 {
         return Err(CheckpointError::Corrupt(format!("{what}: Ap[0] != 0")));
     }
@@ -488,7 +489,6 @@ fn decode_csr(what: &str, ap: &[u64], ai: &[u64], ncols: u64) -> Result<Vec<(u64
             ai.len()
         )));
     }
-    let mut out = Vec::with_capacity(ai.len());
     for row in 0..ap.len().saturating_sub(1) {
         let start = ap[row];
         let end = ap[row + 1];
@@ -499,16 +499,19 @@ fn decode_csr(what: &str, ap: &[u64], ai: &[u64], ncols: u64) -> Result<Vec<(u64
                 ai.len()
             )));
         }
-        for &col in &ai[start as usize..end as usize] {
+        let columns = &ai[start as usize..end as usize];
+        if columns.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(CheckpointError::Corrupt(format!("{what}: columns are not strictly increasing at row {row}")));
+        }
+        for &col in columns {
             if col >= ncols {
                 return Err(CheckpointError::Corrupt(format!(
                     "{what}: column index {col} >= ncols {ncols}"
                 )));
             }
-            out.push((row as u64, col));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Writes a BOOL matrix image from its complete, newest-wins `(row, col)` entry set (what
@@ -524,10 +527,10 @@ fn write_bool_matrix(path: &Path, nrows: u64, pairs: Vec<(u64, u64)>) -> Result<
     Ok(())
 }
 
-/// Reads a `.grbmat` file back into `(nrows, entries)`, with `expect_nrows`/`ncols` from the
+/// Reads a `.grbmat` file into validated `(Ap, Ai)` arrays, with `expect_nrows`/`ncols` from the
 /// (already validated) catalog: a matrix image whose own `nrows` disagrees with the catalog
 /// is corrupt, not a `debug_assert!`.
-fn read_bool_matrix(path: &Path, expect_nrows: u64, ncols: u64, limit: u64) -> Result<Vec<(u64, u64)>> {
+fn read_bool_matrix(path: &Path, expect_nrows: u64, ncols: u64, limit: u64) -> Result<(Vec<u64>, Vec<u64>)> {
     let bytes = read_file_bounded(path, limit, MAGIC_BOOL_MATRIX)?;
     let mut r = Rd::new(&bytes, format!("matrix image {path:?}"));
     read_header(&mut r, MAGIC_BOOL_MATRIX)?;
@@ -546,7 +549,8 @@ fn read_bool_matrix(path: &Path, expect_nrows: u64, ncols: u64, limit: u64) -> R
             nrows + 1
         )));
     }
-    decode_csr(&r.what, &ap, &ai, ncols)
+    validate_csr(&r.what, &ap, &ai, ncols)?;
+    Ok((ap, ai))
 }
 
 fn write_identified_matrix(path: &Path, edges: impl Iterator<Item = (u64, u64, EdgeId)>) -> Result<()> {
@@ -1192,14 +1196,14 @@ impl CheckpointStore {
 
         for entry in &catalog.structural {
             let cap = checked_capacity(&format!("structural {:?}", entry.name), entry.capacity, v_slots)?;
-            let pairs = read_bool_matrix(
+            let (ap, ai) = read_bool_matrix(
                 &dir.join("rel").join(format!("{}.grbmat", entry.name)),
                 cap,
                 cap,
                 limit,
             )?;
-            let rel = StructuralRelation::from_entries(ctx, cap, pairs)?;
-            working.insert_structural(entry.name.clone(), rel)?;
+            let rel = WorkingStructuralRelation::from_csr(cap, &ap, &ai, 1)?;
+            working.insert_working_structural(entry.name.clone(), rel)?;
         }
 
         for entry in &catalog.identified {
@@ -1224,19 +1228,18 @@ impl CheckpointStore {
                 entry.edge_capacity,
                 e_slots,
             )?;
-            let mut role_entries: Vec<(String, Vec<(u64, u64)>)> = Vec::with_capacity(entry.roles.len());
+            let role_refs: Vec<&str> = entry.roles.iter().map(String::as_str).collect();
+            let mut rel = WorkingHyperRelation::new_empty(&role_refs, vcap, ecap)?;
             for role in &entry.roles {
-                let pairs = read_bool_matrix(
+                let (ap, ai) = read_bool_matrix(
                     &dir.join("inc").join(format!("{}__{}.grbmat", entry.name, role)),
                     vcap,
                     ecap,
                     limit,
                 )?;
-                role_entries.push((role.clone(), pairs));
+                rel.restore_role_csr(role, &ap, &ai, 1)?;
             }
-            let role_refs: Vec<&str> = entry.roles.iter().map(String::as_str).collect();
-            let rel = HyperRelation::from_role_entries(ctx, &role_refs, vcap, ecap, role_entries)?;
-            working.insert_hyper(entry.name.clone(), rel)?;
+            working.insert_working_hyper(entry.name.clone(), rel)?;
         }
 
         for name in &catalog.columns {
@@ -1273,6 +1276,7 @@ impl CheckpointStore {
 mod tests {
     use super::*;
     use nodus_core::id::VertexId;
+    use nodus_core::{HyperRelation, StructuralRelation};
     use nodus_core::snapshot::Database;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1290,6 +1294,31 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn bool_csr_loader_rejects_malformed_and_unsorted_rows() {
+        let dir = temp_dir("malformed-csr");
+        let path = dir.join("matrix.grbmat");
+        for (ap, ai) in [
+            (vec![1, 1], vec![]),
+            (vec![0, 3], vec![0, 1]),
+            (vec![0, 2], vec![2, 1]),
+            (vec![0, 2], vec![1, 1]),
+            (vec![0, 1], vec![3]),
+            (vec![0, 1, 1], vec![0]),
+        ] {
+            let mut bytes = Vec::new();
+            write_header(&mut bytes, MAGIC_BOOL_MATRIX, FORMAT_VERSION).unwrap();
+            write_u64(&mut bytes, 1).unwrap();
+            write_u64_vec(&mut bytes, &ap).unwrap();
+            write_u64_vec(&mut bytes, &ai).unwrap();
+            write_checked(&path, bytes).unwrap();
+            assert!(matches!(read_bool_matrix(&path, 1, 3, 1 << 20), Err(CheckpointError::Corrupt(_))));
+        }
+        write_bool_matrix(&path, 1, vec![(0, 0), (0, 2)]).unwrap();
+        assert_eq!(read_bool_matrix(&path, 1, 3, 1 << 20).unwrap(), (vec![0, 2], vec![0, 2]));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Builds a small, non-trivial database: a structural relation, an identified relation
@@ -1388,6 +1417,20 @@ mod tests {
         // this is belt-and-braces on the `loaded` side and the real check on the `original`.)
         original.check().assert_clean();
         loaded.check().assert_clean();
+        assert_eq!(loaded.epoch(), 1);
+        for (_, relation) in loaded.structural_iter() {
+            assert_eq!(relation.levels().len(), 1);
+            assert_eq!(relation.levels()[0].epoch(), 1);
+            assert!(relation.levels()[0].tombstones().is_none());
+        }
+        for (_, relation) in loaded.hyper_iter() {
+            for role in relation.roles() {
+                let levels = relation.role_levels(role).unwrap();
+                assert_eq!(levels.len(), 1);
+                assert_eq!(levels[0].epoch(), 1);
+                assert!(levels[0].tombstones().is_none());
+            }
+        }
 
         let verts = original.vertex_allocator();
         let loaded_verts = loaded.vertex_allocator();
