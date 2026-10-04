@@ -528,7 +528,7 @@ pub fn edge_weights(view: &LiveView, snapshot: &Snapshot, column: &str, side: We
     let n = require_square(view)?;
     let col = snapshot.column(column).ok_or_else(|| QueryError::UnknownColumn(column.to_string()))?;
     let mut by_slot: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
-    for (slot, v) in col.iter_entries() {
+    for (slot, v) in col.iter_present() {
         let w = match v {
             Value::Null => continue,
             Value::I64(i) => i as f64,
