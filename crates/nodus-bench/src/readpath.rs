@@ -169,7 +169,7 @@ pub fn one_hop_probe(snap: &Snapshot, calls: u32) -> OneHopProbe {
     let verts = snap.vertex_allocator();
     let n = verts.gens().len() as u64;
     let ps = probes(n, calls);
-    let exp = Expander::structural(rel, Direction::Forward, snap.guard()).expect("expander");
+    let exp = Expander::structural(rel, Direction::Forward).expect("expander");
     let exps = std::slice::from_ref(&exp);
     let mut scratch = Scratch::new();
     let old = |p: u64| nodus_core::k_hop(rel, verts, &[verts.id_from_index(p)], 1, Direction::Forward).expect("k_hop").len();
