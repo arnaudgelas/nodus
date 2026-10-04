@@ -262,6 +262,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nodus-gql"
+version = "0.0.0"
+dependencies = [
+ "nodus",
+]
+
+[[package]]
 name = "nodus-oracle"
 version = "0.0.0"
 dependencies = [
