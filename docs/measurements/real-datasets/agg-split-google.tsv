@@ -1,0 +1,26 @@
+record	name	frame	cols	field	n	median	min	max	spread
+split	1_hop_neighbours			total_ns	3	91	62	101	0.43
+split	1_hop_neighbours			topology_ns	3	72	68	101	0.46
+split	1_hop_neighbours			gather_ns	3	0	0	33	0.00
+split	1_hop_neighbours			gather_fraction	3	0	0	0.3267	0.00
+split	1_hop_neighbours			result_size	3	5.85	5.85	5.85	0.00
+split	reverse_neighbours_d08			total_ns	3	82	78	83	0.06
+split	reverse_neighbours_d08			topology_ns	3	73	72	83	0.15
+split	reverse_neighbours_d08			gather_ns	3	6	0	9	1.50
+split	reverse_neighbours_d08			gather_fraction	3	0.0769	0	0.1098	1.43
+split	reverse_neighbours_d08			result_size	3	5.29	5.29	5.29	0.00
+split	bfs_3_hop			total_ns	3	1.882e+04	1.775e+04	1.925e+04	0.08
+split	bfs_3_hop			topology_ns	3	4268	3553	1.542e+04	2.78
+split	bfs_3_hop			gather_ns	3	1.42e+04	3394	1.498e+04	0.82
+split	bfs_3_hop			gather_fraction	3	0.7783	0.1804	0.7998	0.80
+split	bfs_3_hop			result_size	3	148.5	148.5	148.5	0.00
+split	property_gather			total_ns	3	102	92	108	0.16
+split	property_gather			topology_ns	3	52	49	61	0.23
+split	property_gather			gather_ns	3	41	40	59	0.46
+split	property_gather			gather_fraction	3	0.4348	0.402	0.5463	0.33
+split	property_gather			result_size	3	5.85	5.85	5.85	0.00
+split	co_membership			total_ns	3	733	700	1403	0.96
+split	co_membership			topology_ns	3	550	522	564	0.08
+split	co_membership			gather_ns	3	183	178	839	3.61
+split	co_membership			gather_fraction	3	0.2543	0.2497	0.598	1.37
+split	co_membership			result_size	3	0.82	0.82	0.82	0.00

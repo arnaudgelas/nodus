@@ -28,7 +28,11 @@
 
 pub mod build;
 pub mod checkpoint;
+pub mod ckpt2;
+pub mod followups;
 pub mod gen;
+pub mod hyperfmt;
+pub mod hyperpath;
 pub mod load;
 pub mod memory;
 pub mod meter;

@@ -1,0 +1,120 @@
+record	name	frame	cols	field	n	median	min	max	spread
+readpath_pair	traversal_1_hop			before_ns	3	764	757	780	0.03
+readpath_pair	traversal_1_hop			after_ns	3	513	457	563	0.21
+readpath_pair	traversal_1_hop			speedup	3	1.476	1.385	1.672	0.19
+readpath_pair	traversal_1_hop			result_size	3	7.969	7.969	7.969	0.00
+readpath_pair	traversal_3_hop			before_ns	3	1.006e+06	9.752e+05	1.012e+06	0.04
+readpath_pair	traversal_3_hop			after_ns	3	7.698e+04	7.291e+04	7.709e+04	0.05
+readpath_pair	traversal_3_hop			speedup	3	13.13	13.06	13.37	0.02
+readpath_pair	traversal_3_hop			result_size	3	6065	6065	6065	0.00
+readpath_pair	traversal_unbounded_reach			before_ns	3	1.319e+07	1.309e+07	1.344e+07	0.03
+readpath_pair	traversal_unbounded_reach			after_ns	3	1.465e+06	1.42e+06	1.582e+06	0.11
+readpath_pair	traversal_unbounded_reach			speedup	3	8.932	8.339	9.465	0.13
+readpath_pair	traversal_unbounded_reach			result_size	3	4.172e+04	4.172e+04	4.172e+04	0.00
+readpath_pair	predicate_i64_eq			before_ns	3	2.322e+05	2.322e+05	2.366e+05	0.02
+readpath_pair	predicate_i64_eq			after_ns	3	1.774e+05	1.741e+05	1.775e+05	0.02
+readpath_pair	predicate_i64_eq			speedup	3	1.333	1.308	1.333	0.02
+readpath_pair	predicate_i64_eq			result_size	3	1	1	1	0.00
+readpath_pair	predicate_bool_eq			before_ns	3	2.518e+05	2.471e+05	2.583e+05	0.04
+readpath_pair	predicate_bool_eq			after_ns	3	1.784e+05	1.716e+05	1.874e+05	0.09
+readpath_pair	predicate_bool_eq			speedup	3	1.44	1.344	1.448	0.07
+readpath_pair	predicate_bool_eq			result_size	3	2.529e+04	2.529e+04	2.529e+04	0.00
+readpath_pair	predicate_string_interned_eq			before_ns	3	1.386e+06	1.374e+06	1.399e+06	0.02
+readpath_pair	predicate_string_interned_eq			after_ns	3	1.361e+06	1.354e+06	1.393e+06	0.03
+readpath_pair	predicate_string_interned_eq			speedup	3	1.018	0.9865	1.034	0.05
+readpath_pair	predicate_string_interned_eq			result_size	3	4743	4743	4743	0.00
+readpath_pair	predicate_null_heavy_is_not_null			before_ns	3	1.887e+05	1.883e+05	1.942e+05	0.03
+readpath_pair	predicate_null_heavy_is_not_null			after_ns	3	1.321e+05	1.314e+05	1.338e+05	0.02
+readpath_pair	predicate_null_heavy_is_not_null			speedup	3	1.436	1.425	1.451	0.02
+readpath_pair	predicate_null_heavy_is_not_null			result_size	3	2372	2372	2372	0.00
+split	bfs_3_hop			total_ns	3	9.697e+05	9.448e+05	9.748e+05	0.03
+split	bfs_3_hop			topology_ns	3	1.084e+05	1e+05	1.116e+05	0.11
+split	bfs_3_hop			gather_ns	3	8.581e+05	8.364e+05	8.748e+05	0.04
+split	bfs_3_hop			gather_fraction	3	0.8852	0.8849	0.8974	0.01
+split	bfs_3_hop			result_size	3	6065	6065	6065	0.00
+split	bfs_3_hop_fast			total_ns	3	7.398e+04	7.126e+04	7.448e+04	0.04
+split	bfs_3_hop_fast			topology_ns	3	1.154e+05	1.069e+05	1.156e+05	0.08
+split	bfs_3_hop_fast			gather_ns	3	0	0	0	0.00
+split	bfs_3_hop_fast			gather_fraction	3	0	0	0	0.00
+split	bfs_3_hop_fast			result_size	3	6065	6065	6065	0.00
+split	bfs_3_hop_fast_newfloor			total_ns	3	7.147e+04	6.934e+04	7.17e+04	0.03
+split	bfs_3_hop_fast_newfloor			topology_ns	3	4.512e+04	4.509e+04	4.741e+04	0.05
+split	bfs_3_hop_fast_newfloor			gather_ns	3	2.422e+04	2.407e+04	2.662e+04	0.11
+split	bfs_3_hop_fast_newfloor			gather_fraction	3	0.3493	0.3367	0.3712	0.10
+split	bfs_3_hop_fast_newfloor			result_size	3	6065	6065	6065	0.00
+readpath_gather	gather_1col		1	before_ns	3	2.616e+06	2.612e+06	2.939e+06	0.12
+readpath_gather	gather_1col		1	after_ns	3	3.455e+05	3.449e+05	3.467e+05	0.01
+readpath_gather	gather_1col		1	gather_ns	3	3.455e+05	3.449e+05	3.467e+05	0.01
+readpath_gather	gather_1col		1	matrix_ns	3	1763	1638	1889	0.14
+readpath_gather	gather_1col		1	rows_per_sec_before	3	2.901e+07	2.582e+07	2.905e+07	0.11
+readpath_gather	gather_1col		1	rows_per_sec_after	3	2.196e+08	2.189e+08	2.2e+08	0.01
+readpath_gather	gather_3col		3	before_ns	3	6.723e+06	6.636e+06	7.317e+06	0.10
+readpath_gather	gather_3col		3	after_ns	3	1.882e+06	1.865e+06	2.036e+06	0.09
+readpath_gather	gather_3col		3	gather_ns	3	1.882e+06	1.865e+06	2.036e+06	0.09
+readpath_gather	gather_3col		3	matrix_ns	3	1764	1736	1777	0.02
+readpath_gather	gather_3col		3	rows_per_sec_before	3	1.129e+07	1.037e+07	1.143e+07	0.09
+readpath_gather	gather_3col		3	rows_per_sec_after	3	4.032e+07	3.727e+07	4.07e+07	0.08
+readpath_sweep	expand_rows	1		rust_ns	3	58	58	66	0.14
+readpath_sweep	expand_rows	1		graphblas_ns	3	3408	3341	4216	0.26
+readpath_sweep	expand_rows	2		rust_ns	3	41	41	50	0.22
+readpath_sweep	expand_rows	2		graphblas_ns	3	3416	3175	3600	0.12
+readpath_sweep	expand_rows	4		rust_ns	3	50	41	58	0.34
+readpath_sweep	expand_rows	4		graphblas_ns	3	3049	2958	3125	0.05
+readpath_sweep	expand_rows	8		rust_ns	3	66	49	75	0.39
+readpath_sweep	expand_rows	8		graphblas_ns	3	3241	3191	3308	0.04
+readpath_sweep	expand_rows	16		rust_ns	3	75	58	83	0.33
+readpath_sweep	expand_rows	16		graphblas_ns	3	3891	3725	5266	0.40
+readpath_sweep	expand_rows	64		rust_ns	3	300	300	308	0.03
+readpath_sweep	expand_rows	64		graphblas_ns	3	6425	5308	8399	0.48
+readpath_sweep	expand_rows	256		rust_ns	3	1158	1108	1158	0.04
+readpath_sweep	expand_rows	256		graphblas_ns	3	1.348e+04	1.305e+04	1.591e+04	0.21
+readpath_sweep	expand_rows	512		rust_ns	3	2425	2333	2441	0.04
+readpath_sweep	expand_rows	512		graphblas_ns	3	2.088e+04	2.058e+04	3.008e+04	0.45
+readpath_sweep	expand_rows	1024		rust_ns	3	5366	5275	5383	0.02
+readpath_sweep	expand_rows	1024		graphblas_ns	3	4.465e+04	4.126e+04	4.624e+04	0.11
+readpath_sweep	expand_rows	1536		rust_ns	3	8191	8008	8425	0.05
+readpath_sweep	expand_rows	1536		graphblas_ns	3	6.582e+04	5.83e+04	7.535e+04	0.26
+readpath_sweep	expand_rows	2048		rust_ns	3	1.199e+04	1.177e+04	1.222e+04	0.04
+readpath_sweep	expand_rows	2048		graphblas_ns	3	8.054e+04	8.053e+04	8.088e+04	0.00
+readpath_sweep	expand_rows	3072		rust_ns	3	1.553e+04	1.513e+04	1.567e+04	0.03
+readpath_sweep	expand_rows	3072		graphblas_ns	3	1.13e+05	1.13e+05	1.226e+05	0.08
+readpath_sweep	expand_rows	4096		rust_ns	3	2.477e+04	2.388e+04	2.817e+04	0.17
+readpath_sweep	expand_rows	4096		graphblas_ns	3	1.657e+05	1.525e+05	1.69e+05	0.10
+readpath_sweep	expand_rows	8192		rust_ns	3	4.654e+04	4.644e+04	4.658e+04	0.00
+readpath_sweep	expand_rows	8192		graphblas_ns	3	3.249e+05	3.098e+05	3.88e+05	0.24
+readpath_sweep	expand_rows	16384		rust_ns	3	1.26e+05	1.121e+05	1.301e+05	0.14
+readpath_sweep	expand_rows	16384		graphblas_ns	3	8.136e+05	7.584e+05	1.67e+07	19.59
+readpath_sweep	expand_rows	65536		rust_ns	3	5.745e+05	5.707e+05	5.772e+05	0.01
+readpath_sweep	expand_rows	65536		graphblas_ns	3	2.691e+06	2.691e+06	6.381e+06	1.37
+readpath_sweep	small_frontier_vxm	1		rust_ns	3	958	833	1000	0.17
+readpath_sweep	small_frontier_vxm	1		graphblas_ns	3	4191	3916	4633	0.17
+readpath_sweep	small_frontier_vxm	2		rust_ns	3	766	674	766	0.12
+readpath_sweep	small_frontier_vxm	2		graphblas_ns	3	3408	3025	4133	0.33
+readpath_sweep	small_frontier_vxm	4		rust_ns	3	1208	1108	1216	0.09
+readpath_sweep	small_frontier_vxm	4		graphblas_ns	3	3225	3166	3350	0.06
+readpath_sweep	small_frontier_vxm	8		rust_ns	3	1266	1208	1266	0.05
+readpath_sweep	small_frontier_vxm	8		graphblas_ns	3	3408	3400	3533	0.04
+readpath_sweep	small_frontier_vxm	16		rust_ns	3	1433	1366	1817	0.31
+readpath_sweep	small_frontier_vxm	16		graphblas_ns	3	4458	3699	4933	0.28
+readpath_sweep	small_frontier_vxm	64		rust_ns	3	3583	3374	4125	0.21
+readpath_sweep	small_frontier_vxm	64		graphblas_ns	3	9125	8791	1.028e+04	0.16
+readpath_sweep	small_frontier_vxm	256		rust_ns	3	1.189e+04	1.09e+04	1.195e+04	0.09
+readpath_sweep	small_frontier_vxm	256		graphblas_ns	3	3.031e+04	2.602e+04	3.232e+04	0.21
+readpath_sweep	small_frontier_vxm	512		rust_ns	3	2.129e+04	2.072e+04	2.162e+04	0.04
+readpath_sweep	small_frontier_vxm	512		graphblas_ns	3	5.533e+04	5.185e+04	6.189e+04	0.18
+readpath_sweep	small_frontier_vxm	1024		rust_ns	3	4.502e+04	4.255e+04	4.62e+04	0.08
+readpath_sweep	small_frontier_vxm	1024		graphblas_ns	3	1.263e+05	1.098e+05	1.279e+05	0.14
+readpath_sweep	small_frontier_vxm	1536		rust_ns	3	7.386e+04	6.599e+04	1.873e+05	1.64
+readpath_sweep	small_frontier_vxm	1536		graphblas_ns	3	1.858e+05	1.711e+05	6.742e+05	2.71
+readpath_sweep	small_frontier_vxm	2048		rust_ns	3	9.207e+04	8.11e+04	2.169e+05	1.48
+readpath_sweep	small_frontier_vxm	2048		graphblas_ns	3	1.973e+05	1.944e+05	5.121e+05	1.61
+readpath_sweep	small_frontier_vxm	3072		rust_ns	3	1.076e+05	1.066e+05	1.139e+05	0.07
+readpath_sweep	small_frontier_vxm	3072		graphblas_ns	3	3.041e+05	2.919e+05	9.709e+05	2.23
+readpath_sweep	small_frontier_vxm	4096		rust_ns	3	1.477e+05	1.461e+05	4.078e+05	1.77
+readpath_sweep	small_frontier_vxm	4096		graphblas_ns	3	3.607e+05	3.355e+05	1.031e+06	1.93
+readpath_sweep	small_frontier_vxm	8192		rust_ns	3	2.823e+05	2.743e+05	3.087e+05	0.12
+readpath_sweep	small_frontier_vxm	8192		graphblas_ns	3	6.796e+05	6.754e+05	8.576e+05	0.27
+readpath_sweep	small_frontier_vxm	16384		rust_ns	3	5.298e+05	5.225e+05	5.377e+05	0.03
+readpath_sweep	small_frontier_vxm	16384		graphblas_ns	3	1.104e+06	1.075e+06	1.255e+06	0.16
+readpath_sweep	small_frontier_vxm	65536		rust_ns	3	1.515e+06	1.511e+06	1.521e+06	0.01
+readpath_sweep	small_frontier_vxm	65536		graphblas_ns	3	2.976e+06	2.569e+06	3.532e+06	0.32
