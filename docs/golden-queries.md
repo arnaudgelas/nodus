@@ -217,10 +217,10 @@ Recorded because a golden-query set is also a list of what is missing.
    columns by vertex slot), so `gather` over an edge set has nothing to read. GQ-21 checks
    edge identity instead and says so.
 3. **`hash_join`.** `nodus_algo::join::hash_join` exists (D-28, §23) but is not reachable
-   through the facade — it takes two `nodus_algo::Query<RowSet>` values, and the facade
-   exposes no `RowQuery::join`. A golden query joining two independently-gathered row sets
+   through the facade (as originally written; now `RowQuery::join` exists in Rust only, see
+   below) — it takes two `nodus_algo::Query<RowSet>` values. A golden query joining two independently-gathered row sets
    therefore cannot be written against the facade. Adding `RowQuery::join` is additive; it is
-   listed as a remaining task in `V0-SCAFFOLD-STATUS.md` §39.
+   closed by the integration lane (`RowQuery::join(&right, left_key, right_key, JoinKind)` in the Rust facade, `V0-SCAFFOLD-STATUS.md` §41); it is still not surfaced in Python, so a Python golden query cannot join yet.
 4. **Sort / order-by, group-by, and aggregate expressions.** `count()` and the analytics
    kernels are the only aggregations; there is no `ORDER BY`, no `GROUP BY`, and no
    `sum(column)`. GQ-22 uses what exists.

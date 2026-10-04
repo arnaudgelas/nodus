@@ -375,7 +375,7 @@ def test_every_golden_answer_survives_save_and_load(f, tmp_path):
     assert s2.degree_stats("knows")["out"]["max"] == 2
 
 
-# --- Python parity additions closed in this pass (see docs/V0-SCAFFOLD-STATUS.md §39) ------
+# --- Python parity additions closed in this pass (see the Python deferred list in docs/V0-SCAFFOLD-STATUS.md §31, 'Deferred / not done') ------
 
 
 def test_timestamp_round_trips_through_a_property(f):

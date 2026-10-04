@@ -5,14 +5,16 @@ as sparse matrices and queried with semiring algebra on
 [SuiteSparse:GraphBLAS](https://github.com/DrTimothyAldenDavis/GraphBLAS). Rust core,
 Python first.
 
-> **Status: Phase P (prototype), not yet funded past it.** There is no engine here yet —
-> see below before you go looking for one.
+> **Status: Phase P (prototype) done in the main docs; a v0 engine exists on this branch.**
+> A Rust engine over SuiteSparse:GraphBLAS (`crates/`: core, algo, store, facade `nodus`, Python
+> `nodus-py`) is built and tested here; it is a library, not a database. Its honest state,
+> including what is deferred, is [`docs/V0-SCAFFOLD-STATUS.md`](docs/V0-SCAFFOLD-STATUS.md).
 
 ## Where things actually are
 
 | Phase | What it is | Status |
 |---|---|---|
-| **v0 — engine** | In-memory Rust engine + Python package. A library, not a database. | **Not funded.** Conditional on Phase P's exit criteria — see `docs/PLAN.md` Part 0. Don't expect Rust code until those are met. |
+| **v0 — engine** | In-memory Rust engine + Python package. A library, not a database. | **Scaffold built (this branch).** Immutable-level storage, query IR with two executors, analytics (BFS, CC, PageRank, triangles, weighted SSSP), hash joins (inner/left/right/full), checkpoints with per-file CRC32C (format v2), facade and Python bindings. Still open: zstd and streaming save (D-24 a, c), Linux wheels, LDBC. Funding is still conditional on Phase P's exit criteria — see `docs/PLAN.md` Part 0. |
 | **v1 — database** | Durable, concurrent, on evidence from v0. | Design only (`docs/design/06-concurrency-v1.md`), unfunded. |
 
 ## Branches
@@ -112,6 +114,7 @@ view = s.live_view("knows")
 view.bfs(a)["level"]                       # uint64 hops, one per reached vertex
 view.connected_components()["component"]   # uint64 representative vertex per vertex
 view.pagerank(damping=0.85)["rank"]        # float64, sums to 1
+s.sssp("knows", "cost", a, side="target")  # weighted shortest paths over a numeric property column
 view.triangle_count(); view.degree_stats()
 hv = s.hyper_live_view("meeting", ["organizer", "attendee"])
 hv.hyperdegree(); hv.s_components(s=1, side="hyperedges"); hv.hyper_clustering()

@@ -154,7 +154,7 @@ not as an engine figure. The engine's own resident footprint at 10⁸ edges is 9
 - `Structural`: **10⁸ edges / 10⁷ vertices**, with swapping (above).
 - `Identified`, 2-role incidence, `HyperRelation`: **10⁷**, comfortably — the worst peak RSS
   at 10⁷ was `Identified`'s 4.84 GB of 24 GB.
-- 10⁸ was **not attempted for `Identified`**: the measured side tables are 206 B per edge, so
+- 10⁸ was **not attempted for `Identified`** (note: the real-dataset sweep puts the constant at 210-400 B/edge, so ≈ 21-40 GB; Identified is infeasible beyond ~50 M edges on 24 GiB): the measured side tables are 206 B per edge, so
   10⁸ edges is ≈ 20.6 GB of `HashMap`/`BTreeMap`/`Vec` nodes on a 24 GB machine already
   several GB into swap from other jobs. That sentence is a **prediction from a measured
   constant, labelled as such**, not a measurement.
@@ -198,7 +198,7 @@ So, per component:
 | cached transpose, square kinds | **× 2** on both of the above | exactly, as §28 already reported |
 | cached transpose, hyper-backed kinds | 8 B/entry + 8 B per `cap(#hyperedges)` slot | **can exceed the level**: 2.42× for incidence at 10⁷ |
 | slot→gen (`Vec<u32>`, D-05) | **4 B per vertex slot**, + 4 B per edge slot | `Identified`/incidence/hyper mint `EdgeId`s, `Structural` does not |
-| `Identified` side tables | **203.6 B/edge at 10⁶, 206.2 B/edge at 10⁷** | derived; see below |
+| `Identified` side tables | **203.6 B/edge at 10⁶, 206.2 B/edge at 10⁷** (ER, V = E/10) -- **superseded-by 210-400 B/edge** (real-dataset sweep, `docs/lane-notes/real-datasets.md` §2; the constant varies 210-370 B with V/E on ER alone and real skewed graphs add +5 % to +21 %: ca-GrQc 281.5, Epinions 255.6, web-Google 261.8, roadNet-CA 385.8 B/edge) | derived; see below |
 | property column, `I64` | **532 480 B per 2¹⁶-slot chunk** = 8.125 B/slot when full | 8 B data + 1 validity bit |
 | property column, `Bool` (= a label) | **73 728 B per chunk** = 1.125 B/slot when full | 1 B data + 1 validity bit |
 
@@ -213,7 +213,7 @@ slot→gen vector, which is known exactly.
 
 (`Structural`'s own non-allocator Rust heap is 1 141 B at 10⁶ and 1 141 B at 10⁷ — a
 constant, so it does not enter the per-edge figure.) The two scales agree to 1.3 %, so the
-side tables really are linear in edges, at roughly **200 bytes each**, for what is
+side tables really are linear in edges, at roughly **200 bytes each** *at V = E/10 on ER* (**superseded-by 210-400 B/edge for capacity planning**: the per-vertex chunk terms make it depend on V/E, and real graphs are higher; the original measurement above is kept as measured), for what is
 semantically one `u64`. That is the dominant term in the whole memory model: at 10⁷ edges the
 side tables are **12× the entire GraphBLAS topology** of the same relation and **23× the
 topology of the equivalent `Structural` relation**.

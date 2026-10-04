@@ -174,7 +174,7 @@ Measured (14-core arm64, `--release`, Erdős–Rényi, one level unless stated):
 
 | | 10⁵ edges / 10⁴ vertices | 10⁶ edges / 10⁵ vertices | 10⁶ edges, 5 levels |
 |---|---:|---:|---:|
-| 1-hop (via `k_hop`, not `neighbours_out`) | 923 ns → 200 ns (**4.6×**) | 953 ns → 531 ns (**1.8×**) | 1.16 µs → 734 ns (**1.6×**) |
+| 1-hop (via `k_hop`, not `neighbours_out`) | 923 ns → 200 ns (**4.6×**) | 953 ns → 531 ns (**1.8×**) | 1.16 µs → 734 ns (**1.6×**) -- **but see the note below: superseded-by a regression at ≥ 8·10⁵ vertices** |
 | 3-hop | 99.3 µs → 5.47 µs (**18.1×**) | 88.6 µs → 4.94 µs (**18.0×**) | 113 µs → 20.1 µs (**5.6×**) |
 | unbounded reach | 7.25 ms → 527 µs (**13.8×**) | 40.5 ms → 5.02 ms (**8.1×**) | 134 ms → 55.0 ms (**2.4×**) |
 
@@ -308,3 +308,16 @@ criterion 4.
   a per-row filter, join, or return forces it.
 - The planner needs statistics (degree distributions, label cardinalities) and a
   golden-semantics suite; both are WS6 items in Part II.
+
+### 8b. Real-dataset check of the read-path crossovers (lane `real-datasets`, engine `f20a980`)
+
+Superseded-by note for the 1-hop row of §7's table (the original measurements above stand as
+measured at V = 10⁴-10⁵ on Erdős–Rényi). On real graphs and on ER at the same V, the 1-hop
+fast path is **slower** than the old path at large V: after/before = **0.36x** web-Google
+(651 -> 1 815 ns, V = 875 713), **0.17x** roadNet-CA (460 -> 2 717 ns, V = 1.97 M), **0.11x**
+soc-LiveJournal1 (1.07 -> 9.8 us, V = 4.85 M); ER at the same V gives 0.31x. It scales with V
+(per-call O(V) work), not with skew. **Regression open**, not fixed on this branch. The 3-hop
+and unbounded rows still win on real graphs (unbounded reach 8.4-9x on Google/road/LJ; 3-hop
+BFS 6.2-183x except road-like bounded-degree graphs, 1.0x). The `ExpandRows` and
+small-frontier crossover sweeps (§6) were run on real graphs but not analysed
+(`docs/measurements/real-datasets/readpath-*`). Source: `docs/lane-notes/real-datasets.md` §4.

@@ -3335,12 +3335,12 @@ and plan inspection respectively.
   uninhabited extension point for exactly this, documented inline in `plan.rs`'s module doc
   comment rather than silently omitted. Treated as a best-practice builder-ordering convention
   for now, stated plainly, not enforced.
-- **Left/right/full-outer join forms** are not implemented — inner join only, stated above and
+- **[Done, see §41]** ~~**Left/right/full-outer join forms** are not implemented~~ — original text: inner join only, stated above and
   in `join.rs`'s own doc comment. An outer form is a small, additive follow-up (pad the
   unmatched side with an all-`None`-valued row) once there's a concrete caller need; not
   attempted here because the oracle-differential test this task asked for is cleanest to state
   exactly for inner join.
-- **No cost-based side selection for the hash join's build side** — always builds from the
+- **[Done, see §41: smaller input is built, ties build right]** ~~**No cost-based side selection for the hash join's build side**~~ — original text: always builds from the
   right operand, never dynamically picks the smaller side. A real cost-based optimizer's job,
   out of scope for the same "straight-line plan, no reordering" reason `plan::Plan` itself
   states.
@@ -5300,7 +5300,7 @@ ViewNotSquare}`; `nodus_core::Snapshot::guard`; the `graphblas` items listed abo
 
 ### Deferred / decision-worthy (flagged, not edited into `docs/PLAN.md`)
 
-1. **Weighted SSSP** — needs a weight matrix materialised from a property column; not built.
+1. **[Done, see §41]** **Weighted SSSP** — original text: needs a weight matrix materialised from a property column; not built. (Built as `analytics::sssp` over `edge_weights`; negative weights allowed, negative cycle is an error.)
 2. **"Within 2× of LAGraph"** — unmeasurable without LAGraph; either vendor LAGraph
    (licence check first: BSD-2, fine) or drop the clause from 04 §8.
 3. **`with_guard` on kernels** excludes the writer's publish for one iteration at a time on
@@ -5558,8 +5558,8 @@ Environment: rustc 1.98.1 (Homebrew), Python 3.12.14 in a worktree-local `.venv`
 - `Snapshot::vertices()`/`vertex_count()` are O(slots ever allocated); no live-count is
   maintained in the core allocator.
 - `Database::write()` blocks on a `Condvar` with no timeout; the Python binding avoids it.
-- `join::hash_join` (D-28) is not surfaced through the facade — it takes two `RowSet`
-  queries and a key; adding a `RowQuery::join` is additive if wanted.
+- **[Done in Rust, see §41]** `join::hash_join` (D-28) is not surfaced through the facade — it takes two `RowSet`
+  queries and a key; adding a `RowQuery::join` is additive if wanted. (`RowQuery::join(&right, left_key, right_key, JoinKind)` now exists in the Rust facade; **still not surfaced in Python**.)
 - SciPy zero-copy is not achievable from our side while SciPy downcasts index dtype; a
   `scipy.sparse` constructor path that keeps `int64` (large shapes) would keep the buffers,
   untested.
@@ -7091,6 +7091,9 @@ No new third-party dependency was added. `graphblas-sys` was added to `nodus-alg
   and it is a `nodus-core` change.
 - **No real datasets**, as §35 and `memory-model.md` §9 already record: every figure here is
   from generated Erdős–Rényi graphs, and the read-path split is fan-out sensitive.
+  **Superseded-by §42:** the real-dataset run found the §37 1-hop fast path **slower** than the
+  old path at V ≥ 8·10⁵ (0.11x-0.36x; §37 measured only V ≤ 10⁵, where it was a 1.8x-4.6x win).
+  The original §37 figures are unchanged and correct for their V; the regression is open.
 - **Reverse-direction and co-membership traversal were not swept** across scales; only the
   forward `Structural` path has a full before/after table (the reverse path is implemented,
   goes through the same `CsrView` over the D-08 transposes, and is covered by the oracle
@@ -7377,6 +7380,8 @@ rather than allocating; `RecoveryPlan::from_checkpoint(watermark, log, limit)` o
 loaded checkpoint replays only the post-watermark transaction, `RecoveryMode::ReadOnly` never
 invokes the apply callback (asserted on a counter, not on absence of output), and a 1-byte
 limit refuses the plan with `LogTooLarge`.
+
+**[Superseded-by §40: the checkpoint format now has per-file CRC32C (`FORMAT_VERSION` 2) and a value-payload bit flip is detected. The paragraph below describes the state as measured at this section's time and is kept as written.]**
 
 **The gap this makes visible, stated plainly: the checkpoint format has no checksums.**
 `record.rs` puts CRC32C on every log record; checkpoint files carry only a 4-byte magic and a
@@ -7673,3 +7678,122 @@ named `@label:L`); every `save` is a full rewrite.
   `docs/golden-queries.md` §4 item 3, which says a `RowQuery::join` task is listed in §39, and
   a comment in `crates/nodus-py/tests/test_golden_queries.py` about Python parity additions)
   are not covered by this reconstruction; their original §39 content is also not recorded.
+
+---
+
+## 40. Checkpoint CRC32C, `FORMAT_VERSION` 2 (D-24 gap (b)) -- `nodus-store` (lane `checkpoint-crc`)
+
+Source: `docs/lane-notes/checkpoint-crc.md`; verified against `crates/nodus-store/src/checkpoint.rs`
+(`FORMAT_VERSION: u32 = 2`, `CheckpointError::ChecksumMismatch { what, stored, computed }`) and
+`docs/format.md` (§13 v1 rejection rule, byte layouts, worked hexdump, CRC cost).
+
+- **What changed.** Every checkpoint file, and the `MANIFEST` (now 28 bytes), ends in a 4-byte
+  little-endian CRC32C over all preceding bytes (the module is the D-23 log's `crc32c.rs`).
+  `FORMAT_VERSION` 1 -> 2. **v1 files are rejected** with `UnsupportedVersion { found: 1,
+  max_known: 2 }`; there is no migration (nothing was deployed).
+- **Check order per file** (`read_file_bounded`): size limit, magic, version, minimum length, CRC,
+  then parsing. The header is checked first so an old or foreign file gets a versioned error, not
+  a checksum one.
+- **Corrects §38.3.** §38.3 said a bit flip inside a value payload is undetectable by
+  construction. That is no longer true: `every_single_bit_flip_is_detected` flips all 8 bits of
+  every header/trailer byte and one rotating bit per payload byte over all corpora, and requires
+  past-header flips (including column `i64` payloads and matrix `Ai`) to be `ChecksumMismatch`.
+  The fuzz sweep is now half raw, half "resealed" (trailer recomputed) so the parser's structural
+  guards stay fuzzed behind the checksum. Exhaustive matches on `CheckpointError` elsewhere need
+  a new arm (the workspace needed none). Save now assembles each file in a `Vec` and writes once.
+- **Limits and caveats kept from the lane.** `crc32c.rs` is byte-at-a-time (478 MB/s): about 55 %
+  of structural save time at 10^6 edges; slice-by-8 or hardware CRC is an open local follow-up.
+  **No fsync of checkpoint files** (unchanged). Zstd (D-24 a) and streaming save (D-24 c) are
+  **still open**. A CRC detects accidental corruption, not tampering. Crash injection at the real
+  `fsync`/`rename` syscalls is still not done.
+
+## 41. Weighted SSSP, outer joins, build-side selection, `RowQuery::join` -- `nodus-algo`, `nodus`, `nodus-py` (lane `sssp-joins`)
+
+Source: `docs/lane-notes/sssp-joins.md`; verified against `crates/nodus-algo/src/{analytics,join}.rs`,
+`crates/nodus/src/query.rs` (`RowQuery::join`) and `crates/nodus-py/src/lib.rs` (`sssp`). Read-side
+only. Closes: §23 deferred outer joins and build-side selection, §30 Deferred item 1 (SSSP), §31
+Deferred `RowQuery::join` (Rust only).
+
+- **SSSP.** `analytics::{edge_weights, sssp, EdgeWeights, SsspResult, WeightSide}`. Property
+  columns are keyed by vertex slot (no edge columns), so the weight of `u -> v` is the column
+  value at `v` (`WeightSide::Target`) or at `u` (`Source`). `I64`/`F64`, negatives allowed;
+  other types, NaN and infinity give `QueryError::NonNumericWeight`. An edge whose weight endpoint
+  has no value is **dropped** (`EdgeWeights::dropped_edges()`). Kernel: private FP64 matrix,
+  `d' = d min (d min.+ W)` via `vxm` over `MIN_PLUS_FP64`, accum `MIN`, at most `n` rounds, one
+  guarded stretch per round; if round `n` still changes, `QueryError::NegativeCycle` (only cycles
+  reachable from the source count). Unreachable vertices are absent. **Exact for integer-valued
+  weights (what the tests use); non-integer floats may differ in the last bit under a different
+  summation order.** New `graphblas::Semiring::min_plus_fp64` and an `allowlist_var` in
+  `graphblas-sys/build.rs` (and the committed `bindings_generated.rs`).
+- **Facade/Python.** `Snapshot::edge_weights`, `LiveView::sssp`, one-shot `Snapshot::sssp`,
+  `Error::{InvalidWeight, NegativeCycle}`; Python `Snapshot.sssp(relation, column, source,
+  side="target")`, `nodus.NegativeCycleError`, non-numeric column -> `ValueError`.
+- **Joins.** `join::{hash_join_with, JoinKind::{Inner,Left,Right,Full}, BuildSide, OuterRow,
+  OuterJoinResult}`; `hash_join` (inner) keeps its signature. The padded side is `None` (all-`None`
+  over `left_columns()`/`right_columns()`; no padded `Row` was invented). Output order is canonical
+  and independent of the hashed side. **Build side:** the smaller input, ties build right (the old
+  behaviour); `BuildSide::{Left,Right}` forces it.
+- **Caveats kept.** `PlanOp::Join` is unchanged: it has no kind field, so **a plan does not record
+  its join kind** (the IR step is the inner join; outer joins are called directly). The facade's
+  `RowQuery::join(&right, left_key, right_key, JoinKind) -> JoinedRows` is **not surfaced in
+  Python** (Python's `RowQuery` is a `QuerySpec` replay; a join would need a spec step).
+- **Tests.** `nodus-algo/tests/sssp.rs` (naive Bellman-Ford oracle, both sides, holes, negative
+  weights with both outcomes, self-loop), `nodus/tests/sssp_joins.rs`, `nodus-py/tests/test_sssp.py`
+  (30 seeds vs a Python Bellman-Ford), and in `join.rs` a nested-loop oracle over 4 kinds x 3 build
+  sides x 24 random fixtures (288 cases). Not measured: SSSP performance and the build-side
+  selection's effect on join speed.
+
+## 42. Real-dataset runs of the T-005 harness -- `nodus-bench`, `scripts/` (lane `real-datasets`)
+
+Source: `docs/lane-notes/real-datasets.md`; raw records in `docs/measurements/real-datasets/`
+(`README.md` there). Engine `f20a980`. **LDBC SNB was not run; no LDBC claim is made.** Datasets:
+SNAP ca-GrQc, soc-Epinions1, web-Google, soc-LiveJournal1; SuiteSparse roadNet-CA; three HIF
+hypergraphs (contacts-high-school, email-Enron, publications; their underlying-data terms were
+**not verified**). Data is git-ignored under `data/real/`. Harness changes: `--path` honoured by
+`split`, `readpath`, `checkpoint`; a HIF loader for `--kind hyper --path`.
+
+Findings that change earlier claims (originals are kept and marked superseded-by):
+
+1. **Identified side tables are 210-400 B/edge, not ~200.** Rust heap per edge, real vs ER at the
+   same (V,E): ca-GrQc 281.5, Epinions 255.6, web-Google 261.8, roadNet-CA 385.8 (real/ER 1.05-1.21).
+   The ~200 B constant (`memory-model.md`, 203.6/206.2) holds for ER at V = E/10 only; it varies
+   210-370 B with V/E on ER alone. Identified on LJ would be ~18-25 GB (not run); infeasible beyond
+   ~50 M edges on 24 GiB. `memory-model.md` annotated.
+2. **The §37 1-hop fast path is slower at large V, regression open.** after/before 0.36x web-Google
+   (651 -> 1 815 ns), 0.17x roadNet-CA, 0.11x LiveJournal (1.07 -> 9.8 us); ER at the same V 0.31x. It
+   scales with V (per-call O(V) work), not skew; §37 only measured V <= 10^5, where it won 1.8x-4.6x.
+   Needs the fast-path owner. Annotated in §37.10 and `design/04` §8b.
+3. **No change:** topology memory, transposes and checkpoint file sizes are formula-exact and
+   byte-identical to ER at the same (V,E); skew does not touch them. Section-7 split verdicts hold;
+   post-frontier-fix gather share rises from 0-4 % (ER) to 21-31 % on high-fan-out graphs
+   (Epinions, Google, LJ), and on bounded-degree road-like graphs the fast path buys 1.0x with 46 %
+   gather share. Checkpoint **load is 10-30x slower than save** (LJ: 34.3 s for 0.63 GB, 18 MB/s;
+   save 1.25 s), ~0.5 us/entry linear.
+- **Caveats kept.** Identified, ER controls, transposed incidence at LJ scale, and multi-level
+  runs on LJ were skipped (RAM/time). Real hypergraphs are tiny (<= 353 k memberships, 148-1 960
+  nodes); HIF split/readpath not run. BFS probes are 25 (8 in `readpath`) and noisy on skewed
+  graphs; timings are single runs (one Epinions rerun). Load RSS is not isolated
+  (`load_rss_isolated=false`). The `expand_rows` and `small_frontier_vxm` sweeps are recorded in
+  the `readpath-*` files but **not analysed**.
+
+## 43. Docs, licence notice and API guide -- `docs/`, `scripts/`, `ci/` (lane `docs-notice`)
+
+Verified by listing the files and running `ci/check-notice.sh` and `scripts/check-api-guide.py`.
+
+- **NOTICE** (root, 1 764 lines): vendored-C licences read from `vendor/GraphBLAS` at generation
+  time plus `cargo-about` Rust crates; `scripts/gen-notice.sh` (`--check` for CI) first checks every
+  SPDX identifier in the compiled vendored directories against `deny.toml`'s allow list and adds no
+  exceptions; `ci/check-notice.sh` = `cargo deny check licenses` + `gen-notice.sh --check`;
+  workflow `.github/workflows/notice.yml`. The lane found no licence conflicts. Running the gate
+  needs `cargo-about` and the submodule.
+- **`docs/api-guide.md`** (T-093): Rust facade and `nodus-py` guide whose samples are excerpts of
+  compiled/run examples (`crates/nodus/examples/api_guide.rs`, `crates/nodus-py/examples/api_guide.py`);
+  `scripts/check-api-guide.py` fails if a fenced block drifts (22 Rust + 22 Python blocks match at
+  merge). It predates §41, so SSSP and `RowQuery::join` are not in the guide.
+- **Section 39 reconstruction.** The original §39 text was lost; the lane rebuilt it from
+  `format.md` §15, `05` §1a, D-24 and `nodus-bench` `checkpoint.rs`, and states unrecorded items as
+  such (§39.6). Dangling §39 citations in `docs/golden-queries.md` and `test_golden_queries.py` were
+  re-pointed in the integration lane.
+- **`docs/lane-notes/main-sync.patch`**: a doc-only patch for `main` (README quick start, 06/07,
+  decision-log) with per-hunk safety notes. **Not applied to `main`**; it carries explicit "do not
+  apply automatically" warnings.
