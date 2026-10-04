@@ -314,7 +314,7 @@ impl StructuralRelation {
 /// first level mentioning the pair decides (tombstone -> absent, add -> present); row reads
 /// are [`crate::level::levels_row`] (the one-row Rust merge-join, `merge_row`, over the
 /// levels' arenas -- D-33'', no FFI); column reads are [`crate::level::levels_col`] (one-hot
-/// `mxv` per level under the shared guard, masked by the *decided* set so an older add
+/// the transposed-level row merge, masked by the *decided* set so an older add
 /// shadowed by a newer tombstone is excluded). For one tombstone-free level every one of
 /// these short-circuits to the single-level read Stage 1 had.
 ///
@@ -323,27 +323,21 @@ impl StructuralRelation {
 /// never touches this one; the old level is freed when its last `Arc` drops -- nothing is
 /// ever cleared, emptied, or reused (guardrail 4).
 ///
-/// **`Sync`, `guard`, and the T-034 hazard** (unchanged by the level structure -- read
-/// before assuming "PublishedMatrix is Sync" is the whole story). `PublishedMatrix<bool>`
-/// (`graphblas::container`'s audited `unsafe impl`), `Arc<Level>`, `u64`, and
-/// `Arc<RwLock<()>>` are all `Sync`, so this type is `Sync` via ordinary auto-trait
-/// derivation -- no `unsafe impl` anywhere in this module. But this vendored, OpenMP-less
-/// GraphBLAS build is not safe for a thread running the container publish/unpublish/dup
-/// **lifecycle** (`GrB_Matrix_wait(MATERIALIZE)`, `GrB_Matrix_dup`,
-/// `GxB_unload_Matrix_into_Container`, `GxB_load_Matrix_from_Container`) at the same instant
-/// as another thread's GraphBLAS work, even on unrelated objects (found empirically in T-034,
-/// scope corrected by an independent check -- ordinary reads/writes on independent objects
-/// were *not* observed to race). So `guard` is **one database-wide `Arc<RwLock<()>>`**,
-/// created once (`Snapshot::empty`) and threaded forward by `Arc::clone`, never recreated:
-/// every read method here takes it `read()` for its whole GraphBLAS-touching sequence, and
-/// the write path takes it `write()` around **only** the O(1) container load
-/// (`Level::from_arenas`) -- the merge and the array copies run outside it. That is the
-/// entire point of Stage 1: readers are blocked for the O(1) load, not for the O(nnz) work.
+/// **`Sync` and the (former) T-034 guard.** `PublishedMatrix<bool>` (`graphblas::container`'s
+/// audited `unsafe impl`), `Arc<Level>` and `u64` are all `Sync`, so this type is `Sync` via
+/// ordinary auto-trait derivation -- no `unsafe impl` anywhere in this module. There is **no
+/// database-wide lock**: an earlier revision threaded one `Arc<RwLock<()>>` through every
+/// relation on the belief that this vendored GraphBLAS build could not run the container
+/// publish/unpublish/dup lifecycle concurrently with other GraphBLAS work. That was never a
+/// GraphBLAS limitation; the crash T-034 saw was a double free in `container::publish`
+/// (fixed in `e70d5a2`), and the remaining reader-vs-reader race on the lazily cached
+/// `nvec_nonempty` field is closed by materialising it before publication (§36). Gates
+/// `ci/sanitizers.sh` (TSan/ASan x OpenMP on/off) and `ci/hazard-probes.sh` pass without it.
+/// A commit's only GraphBLAS work is the O(1) container load; readers are never blocked.
 pub struct PublishedStructuralRelation {
     /// Newest first. Under `EveryCommit`: exactly one tombstone-free level after every commit.
     levels: Vec<Arc<Level>>,
     capacity: u64,
-    guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
 impl PublishedStructuralRelation {
@@ -368,12 +362,10 @@ impl PublishedStructuralRelation {
 
     /// Whether edge `s -> t` exists: probe the levels newest -> oldest, the first level
     /// mentioning the pair decides. Each probe is a `PublishedMatrix::extract_element`
-    /// (T-015-P's tested `extractElement`) on that level's tombstones then adds, under the
-    /// shared `guard` for the whole loop. O(#levels).
+    /// (T-015-P's tested `extractElement`) on that level's tombstones then adds. O(#levels).
     pub fn has_edge(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
-        let _read_guard = self.guard.read().expect("relation guard poisoned");
         for level in &self.levels {
             if s_idx >= level.nrows() || t_idx >= level.ncols() {
                 continue;
@@ -412,8 +404,8 @@ impl PublishedStructuralRelation {
 
     /// Newest-wins row (`Out`: [`levels_row`], pure Rust over the arenas) or column (`In`:
     /// [`levels_col`] -- D-08: the same pure-Rust row merge over each level's lazily built,
-    /// cached transpose; the first column read touching a level builds its transpose, which
-    /// is why this path does **not** hold the guard -- see `Level::transposed`).
+    /// cached transpose; the first column read touching a level builds its transpose -- see
+    /// `Level::transposed`).
     fn neighbours(&self, verts: &VertexSlotAllocator, v: VertexId, dir: Direction) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
         if v_idx >= self.capacity {
@@ -421,7 +413,7 @@ impl PublishedStructuralRelation {
         }
         let idx = match dir {
             Direction::Out => levels_row(&self.levels, v_idx),
-            Direction::In => levels_col(&self.levels, v_idx, &self.guard)?,
+            Direction::In => levels_col(&self.levels, v_idx)?,
         };
         Ok(idx.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
     }
@@ -433,7 +425,6 @@ impl PublishedStructuralRelation {
     pub fn to_working(&self) -> WorkingStructuralRelation {
         WorkingStructuralRelation {
             levels: WorkingLevels::from_base(self.levels.clone(), self.capacity, self.capacity),
-            guard: Arc::clone(&self.guard),
         }
     }
 }
@@ -491,16 +482,14 @@ impl StructuralRelation {
 /// by [`Self::publish`] to build a peer level, never a delta to a base).
 pub struct WorkingStructuralRelation {
     levels: WorkingLevels<bool>,
-    guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
 impl WorkingStructuralRelation {
     /// A working relation with no base at all, at `capacity` -- the state of a relation
     /// declared inside the current commit.
-    pub fn new_empty(capacity: u64, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Self {
+    pub fn new_empty(capacity: u64) -> Self {
         WorkingStructuralRelation {
             levels: WorkingLevels::new_empty(capacity, capacity),
-            guard,
         }
     }
 
@@ -508,13 +497,12 @@ impl WorkingStructuralRelation {
     /// `from_entries`) as a working relation with no base: every entry it holds becomes an
     /// add in this commit's write-set. O(nnz of `rel`) -- the content was just built, so
     /// this is proportional to the work that created it, not to any pre-existing state.
-    /// Takes the shared guard around the one `extractTuples` call.
-    pub fn from_relation(rel: &StructuralRelation, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Result<Self> {
+    /// One `extractTuples` call.
+    pub fn from_relation(rel: &StructuralRelation) -> Result<Self> {
         let entries = {
-            let _read_guard = guard.read().expect("relation guard poisoned");
             rel.entries()?
         };
-        let mut w = Self::new_empty(rel.capacity(), guard);
+        let mut w = Self::new_empty(rel.capacity());
         for (r, c) in entries {
             w.levels.record_add(r, c, true);
         }
@@ -614,7 +602,7 @@ impl WorkingStructuralRelation {
         let v_idx = resolve_vertex(verts, v)?.index();
         Ok(self
             .levels
-            .col(v_idx, &self.guard)?
+            .col(v_idx)?
             .into_iter()
             .map(|i| verts.id(Slot::from_index(i)))
             .collect())
@@ -638,7 +626,7 @@ impl WorkingStructuralRelation {
         for c in self.levels.row(idx) {
             self.levels.record_delete(idx, c);
         }
-        for r in self.levels.col(idx, &self.guard)? {
+        for r in self.levels.col(idx)? {
             self.levels.record_delete(r, idx);
         }
         Ok(())
@@ -646,11 +634,11 @@ impl WorkingStructuralRelation {
 
     /// The commit path for one relation: [`WorkingLevels::publish`] under `policy` (reuse the
     /// base `Arc<Level>`s if untouched; else build this commit's level, merge by policy, all
-    /// outside the guard, O(1) container load inside it). Updates
+    /// O(1) container load last). Updates
     /// `stats.relations_merged`/`stats.relations_reused`.
     pub fn publish(self, epoch: u64, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<PublishedStructuralRelation> {
         let capacity = self.capacity();
-        let published = self.levels.publish(epoch, &self.guard, stats, policy)?;
+        let published = self.levels.publish(epoch, stats, policy)?;
         if published.merged {
             stats.relations_merged += 1;
         } else {
@@ -659,7 +647,6 @@ impl WorkingStructuralRelation {
         Ok(PublishedStructuralRelation {
             levels: published.levels,
             capacity,
-            guard: self.guard,
         })
     }
 }
@@ -1288,15 +1275,12 @@ impl IdentifiedRelation {
 /// lookup) so tests can check the matrix agrees with the tables.
 ///
 /// `Sync` for free: `Arc<Level<EdgeIdRaw>>` (`PublishedMatrix<T>`'s audited impl is generic
-/// over any `GraphBlasType`), `Arc<SideTables>`, `u64`, `Arc<RwLock<()>>` -- no `unsafe impl`.
-/// `guard` is the database-wide `Arc<RwLock<()>>` every relation shares (see
-/// [`PublishedStructuralRelation`]); the write path takes it exclusively around only the O(1)
-/// container load of the merged level. No read method here needs it.
+/// over any `GraphBlasType`), `Arc<SideTables>`, `u64` -- no `unsafe impl`. No lock (see
+/// [`PublishedStructuralRelation`]).
 pub struct PublishedIdentifiedRelation {
     levels: Vec<Arc<Level<EdgeIdRaw>>>,
     capacity: u64,
     tables: Arc<SideTables>,
-    guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
 impl PublishedIdentifiedRelation {
@@ -1322,13 +1306,12 @@ impl PublishedIdentifiedRelation {
 
     /// The same as [`Self::representative`], but read through GraphBLAS
     /// (`PublishedMatrix::extract_element` on each level's tombstones then `UINT64` adds,
-    /// newest -> oldest, first mention decides; under the shared `guard`) rather than the
+    /// newest -> oldest, first mention decides) rather than the
     /// arena: exercises the container-loaded matrices themselves. Tests use it to confirm the
     /// published levels agree with the side tables; no query path needs it.
     pub fn matrix_representative(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Option<EdgeId>> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
-        let _read_guard = self.guard.read().expect("relation guard poisoned");
         for level in &self.levels {
             if s_idx >= level.nrows() || t_idx >= level.ncols() {
                 continue;
@@ -1416,7 +1399,6 @@ impl PublishedIdentifiedRelation {
             adds: BTreeMap::new(),
             removes: BTreeMap::new(),
             touched_by_t: BTreeSet::new(),
-            guard: Arc::clone(&self.guard),
         }
     }
 }
@@ -1452,20 +1434,18 @@ pub struct WorkingIdentifiedRelation {
     removes: BTreeMap<(u64, u64), Vec<EdgeId>>,
     /// `(t, s)` of every key in `adds` or `removes`, for column-side reads.
     touched_by_t: BTreeSet<(u64, u64)>,
-    guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
 impl WorkingIdentifiedRelation {
     /// A working relation with no base at all, at `capacity` -- the state of a relation
     /// declared inside the current commit.
-    pub fn new_empty(capacity: u64, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Self {
+    pub fn new_empty(capacity: u64) -> Self {
         WorkingIdentifiedRelation {
             levels: WorkingLevels::new_empty(capacity, capacity),
             base_tables: Arc::new(SideTables::default()),
             adds: BTreeMap::new(),
             removes: BTreeMap::new(),
             touched_by_t: BTreeSet::new(),
-            guard,
         }
     }
 
@@ -1473,8 +1453,8 @@ impl WorkingIdentifiedRelation {
     /// `from_edges`) as a working relation with no base: every edge it holds becomes an add
     /// in this commit's write-set. O(edges of `rel`); reads only its side tables (the matrix
     /// cell is derived from them), so **no GraphBLAS call**.
-    pub fn from_relation(rel: &IdentifiedRelation, guard: std::sync::Arc<std::sync::RwLock<()>>) -> Self {
-        let mut w = Self::new_empty(rel.capacity(), guard);
+    pub fn from_relation(rel: &IdentifiedRelation) -> Self {
+        let mut w = Self::new_empty(rel.capacity());
         // Preserve each pair's insertion order (the representative is the last one).
         let mut per_pair: BTreeMap<(u64, u64), Vec<EdgeId>> = BTreeMap::new();
         for (s, t, e) in rel.edges() {
@@ -1668,7 +1648,7 @@ impl WorkingIdentifiedRelation {
 
     /// The commit path for one identified relation: the representative matrix goes through
     /// [`WorkingLevels::publish`] under `policy` (reuse the base `Arc<Level>`s if untouched;
-    /// else build + merge by policy outside the guard, O(1) container load inside it), and
+    /// else build + merge by policy, O(1) container load last), and
     /// the side tables are
     /// either the base `Arc<SideTables>` reused (untouched) or a **new** `SideTables` built in
     /// Rust by [`SideTables::with_changes`] -- a copy-on-write derivation from the base plus
@@ -1680,7 +1660,7 @@ impl WorkingIdentifiedRelation {
     pub fn publish(self, epoch: u64, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<PublishedIdentifiedRelation> {
         let capacity = self.capacity();
         let touched = !self.adds.is_empty() || !self.removes.is_empty();
-        let published = self.levels.publish(epoch, &self.guard, stats, policy)?;
+        let published = self.levels.publish(epoch, stats, policy)?;
         // A removal that leaves the representative unchanged changes the tables but not the
         // matrix: the level is reused, the tables are rebuilt, the relation counts as merged.
         if published.merged || touched {
@@ -1691,7 +1671,7 @@ impl WorkingIdentifiedRelation {
         let tables = if touched {
             let t0 = std::time::Instant::now();
             let tables = self.base_tables.with_changes(&self.removes, &self.adds);
-            stats.unguarded += t0.elapsed();
+            stats.rust_build += t0.elapsed();
             Arc::new(tables)
         } else {
             self.base_tables
@@ -1700,7 +1680,6 @@ impl WorkingIdentifiedRelation {
             levels: published.levels,
             capacity,
             tables,
-            guard: self.guard,
         })
     }
 }

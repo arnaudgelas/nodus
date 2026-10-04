@@ -3,12 +3,11 @@
 //!
 //! Every relation kind's published form is a list of immutable peer [`crate::level::Level`]s; a
 //! commit builds one new level from the transaction's write-set, merges it with the base level(s)
-//! by a **Rust merge-join** into a *new* level (outside the guard), container-loads that level
-//! (O(1), inside the guard), and swaps in a new `Snapshot` whose untouched relations share their
-//! `Arc<Level>`s with the previous one. No matrix-matrix arithmetic, no count-of-changes trigger,
-//! nothing cleared and reused, no resize. Stage 1 policy = compact after every commit. The reader
-//! side is the plain, decades-old MVCC pattern (a reader holds an `Arc<Snapshot>`; a writer swaps
-//! a pointer to a new immutable one).
+//! by a **Rust merge-join** into a *new* level, container-loads that level (O(1)), and swaps in a
+//! new `Snapshot` whose untouched relations share their `Arc<Level>`s with the previous one. No
+//! matrix-matrix arithmetic, no count-of-changes trigger, nothing cleared and reused, no resize.
+//! Stage 1 policy = compact after every commit. The reader side is the plain, decades-old MVCC
+//! pattern (a reader holds an `Arc<Snapshot>`; a writer swaps a pointer to a new immutable one).
 //!
 //! Builds on T-020's [`crate::id`] (`VertexSlotAllocator`/`EdgeSlotAllocator`), T-021's
 //! [`crate::relation`] (`StructuralRelation`/`IdentifiedRelation` and their published and
@@ -148,18 +147,6 @@ pub struct Snapshot {
     /// Number of commits that produced this snapshot (0 for [`Snapshot::empty`]). Stamped on
     /// every level a commit creates (`Level::epoch`, D-15').
     epoch: u64,
-    /// **The single, database-wide `Arc<RwLock<()>>` every relation in this `Snapshot`
-    /// shares** -- see [`crate::relation::PublishedStructuralRelation`]'s doc comment for the
-    /// full, empirically-found reason this exists: this vendored, OpenMP-less GraphBLAS
-    /// build is not safe for a thread running the container publish/unpublish/dup lifecycle
-    /// concurrently with another thread's GraphBLAS work, even against unrelated matrices
-    /// (an independent check ruled out the broader reading that *any* two GraphBLAS calls
-    /// race on unrelated objects -- see the linked comment) -- so a per-relation-*name* lock
-    /// (this task's first attempt) is not enough -- every relation's read methods and every
-    /// relation's write-side `to_mutable`/`publish` calls must contend for the *identical*
-    /// lock. Created once ([`Snapshot::empty`]) and threaded forward, `Arc::clone`d (never
-    /// recreated), for as long as this `Database` exists.
-    guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
 impl fmt::Debug for Snapshot {
@@ -188,7 +175,6 @@ impl Snapshot {
             hyper: HashMap::new(),
             columns: HashMap::new(),
             epoch: 0,
-            guard: std::sync::Arc::new(std::sync::RwLock::new(())),
         }
     }
 
@@ -202,10 +188,10 @@ impl Snapshot {
     ///
     /// **All three relation kinds (D-15'/D-16' Stage 1):** `to_working()` -- O(#levels) `Arc`
     /// clones of the published levels (plus, for an identified relation, one `Arc` clone of
-    /// its side tables), **no GraphBLAS call, no copy, no guard taken**. Each working form
+    /// its side tables), **no GraphBLAS call, no copy**. Each working form
     /// reads its levels in place and records this commit's changes separately (see
     /// [`WorkingStructuralRelation`]/[`WorkingIdentifiedRelation`]/[`WorkingHyperRelation`]).
-    /// T-034's `to_mutable()` (`GrB_Matrix_dup`, O(nnz), under the exclusive guard) is gone
+    /// T-034's `to_mutable()` (`GrB_Matrix_dup`, O(nnz)) is gone
     /// from every kind.
     pub fn to_working(&self) -> WorkingSnapshot {
         let mut structural = HashMap::with_capacity(self.structural.len());
@@ -228,25 +214,12 @@ impl Snapshot {
             hyper,
             columns: self.columns.clone(),
             epoch: self.epoch,
-            guard: std::sync::Arc::clone(&self.guard),
         }
     }
 
     /// The vertex id allocator as it stood at this snapshot's commit.
     pub fn vertex_allocator(&self) -> &VertexSlotAllocator {
         &self.vertex_allocator
-    }
-
-    /// The **database-wide** GraphBLAS guard (see the `guard` field's doc comment), shared
-    /// by every relation in this snapshot and every snapshot of the same `Database`. Added
-    /// for T-072 (`nodus-algo`'s live-induced view): a read-side operator that builds its
-    /// own owned matrix (`GrB_Matrix_new`/`build`/`wait`, or a `dup`) must do so under the
-    /// shared `read()` lock so it never overlaps a commit's container load, and this is the
-    /// only way to reach that lock from outside `nodus-core`. Holding a clone of this `Arc`
-    /// pins **nothing** of the snapshot's state -- not a level, not an epoch -- it is the
-    /// same object for the lifetime of the `Database`.
-    pub fn guard(&self) -> &std::sync::Arc<std::sync::RwLock<()>> {
-        &self.guard
     }
 
     /// The edge id allocator (shared, per D-12, by binary edges and hyperedges alike) as it
@@ -320,10 +293,6 @@ pub struct WorkingSnapshot {
     /// Epoch of the snapshot this was built from; the commit publishing this produces
     /// epoch `+ 1`.
     epoch: u64,
-    /// The same database-wide `Arc<RwLock<()>>` the [`Snapshot`] this was built from carries
-    /// (or a fresh one, for [`Self::empty`]) -- threaded into every relation [`Self::publish`]
-    /// produces. See [`Snapshot`]'s own `guard` field doc comment.
-    guard: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
 impl WorkingSnapshot {
@@ -338,21 +307,18 @@ impl WorkingSnapshot {
             hyper: HashMap::new(),
             columns: HashMap::new(),
             epoch: 0,
-            guard: std::sync::Arc::new(std::sync::RwLock::new(())),
         }
     }
 
     /// Publishes every relation in this working copy (D-33''/T-019'' publication) into a
     /// fresh, immutable, genuinely-`Sync` [`Snapshot`] — the reverse of
     /// [`Snapshot::to_working`], and the last step of [`Database::commit`]'s write lifecycle.
-    /// Every relation's `publish()` call below is handed a clone of `self.guard` -- the same
-    /// underlying lock, not a fresh one -- so it contends correctly against any reader still
-    /// holding the *previous* generation of this `Snapshot`. See [`Snapshot`]'s `guard` field
-    /// doc comment for why this must be a single shared lock, not one per relation.
+    /// No database-wide lock is involved: the new generation is built from immutable levels
+    /// and swapped in; readers still holding the previous generation are unaffected.
     ///
     /// **D-15'/D-16' Stage 1:** every relation kind goes through its working form's
     /// `publish` ([`WorkingStructuralRelation::publish`]/[`WorkingIdentifiedRelation::
-    /// publish`]/[`WorkingHyperRelation::publish`]) -- Rust merge outside the guard, O(1)
+    /// publish`]/[`WorkingHyperRelation::publish`]) -- Rust merge, then O(1)
     /// container load inside it, untouched relations reuse their level `Arc` -- and reports
     /// where the time went in `stats`. No relation kind uses `container::publish` or
     /// `dup_to_owned` on this path any more. `ctx` is kept in the signature for callers
@@ -395,7 +361,6 @@ impl WorkingSnapshot {
             hyper,
             columns: self.columns,
             epoch,
-            guard: self.guard,
         })
     }
 
@@ -439,7 +404,7 @@ impl WorkingSnapshot {
     pub fn insert_structural(&mut self, name: impl Into<String>, rel: StructuralRelation) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
-        let working = WorkingStructuralRelation::from_relation(&rel, std::sync::Arc::clone(&self.guard))?;
+        let working = WorkingStructuralRelation::from_relation(&rel)?;
         self.structural.insert(name, working);
         Ok(())
     }
@@ -462,7 +427,7 @@ impl WorkingSnapshot {
     pub fn insert_identified(&mut self, name: impl Into<String>, rel: IdentifiedRelation) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
-        let working = WorkingIdentifiedRelation::from_relation(&rel, std::sync::Arc::clone(&self.guard));
+        let working = WorkingIdentifiedRelation::from_relation(&rel);
         self.identified.insert(name, working);
         Ok(())
     }
@@ -484,7 +449,7 @@ impl WorkingSnapshot {
     pub fn insert_hyper(&mut self, name: impl Into<String>, rel: HyperRelation) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
-        let working = WorkingHyperRelation::from_relation(&rel, std::sync::Arc::clone(&self.guard))?;
+        let working = WorkingHyperRelation::from_relation(&rel)?;
         self.hyper.insert(name, working);
         Ok(())
     }
@@ -592,8 +557,8 @@ impl Database {
     /// [`WorkingSnapshot`] is O(#relations · #levels) `Arc` clones (plus a clone of the two
     /// slot allocators and the columns), with no GraphBLAS call. Publishing costs, per
     /// *touched* relation, building its new level from the write-set -- O(changes + capacity)
-    /// -- plus whatever compaction [`Database::policy`] fires, all outside the database-wide
-    /// guard, and one O(1) container load per new level inside it; an untouched relation is
+    /// -- plus whatever compaction [`Database::policy`] fires, all in Rust, and one O(1)
+    /// container load per new level; an untouched relation is
     /// O(1) (its `Arc<Level>`s are reused). Under the default
     /// [`CompactionPolicy::EveryCommit`] compaction is a full merge every commit, so commit
     /// latency is O(nnz of the touched relations); under
@@ -625,7 +590,7 @@ impl Database {
     }
 
     /// [`Self::commit`], returning [`CommitStats`] (where the commit's time went, in
-    /// particular how much of it held the database-wide exclusive guard). Informational.
+    /// particular how much of it was the O(1) container loads). Informational.
     pub fn commit_with_stats<F>(&self, mutate: F) -> Result<CommitStats>
     where
         F: FnOnce(&mut WorkingSnapshot) -> Result<()>,
@@ -645,12 +610,12 @@ impl Database {
 #[cfg(test)]
 mod tests {
 
-    /// Assert that the time a commit spent **under the database-wide guard** is a minority of
+    /// Assert that the time a commit spent in the **O(1) container loads** is a minority of
     /// its wall-clock total -- with a stated noise floor, because below it this ratio is not a
     /// measurement.
     ///
     /// These are wall-clock assertions on a single sample. When the whole commit takes tens of
-    /// microseconds, one scheduler preemption inside the guarded section decides the ratio: the
+    /// microseconds, one scheduler preemption inside the container-load section decides the ratio: the
     /// same test then reports 5 % on an idle machine and 85 % on a loaded one, and it did fail
     /// that way (1 run in 3 with other builds running; `V0-SCAFFOLD-STATUS.md` §36.5 saw the
     /// same flake). A flaky assertion in the workspace suite keeps the §29.5 gate (b) CI job
@@ -658,8 +623,8 @@ mod tests {
     /// **below `NOISE_FLOOR` the sample is reported and not asserted on**; at and above it the
     /// assertion is real and unchanged. The scale tests, which is where the claim matters, run
     /// far above the floor.
-    fn assert_guarded_is_a_minority(
-        guarded: std::time::Duration,
+    fn assert_container_load_is_a_minority(
+        container_load: std::time::Duration,
         total: std::time::Duration,
         what: &str,
     ) {
@@ -669,19 +634,19 @@ mod tests {
         /// the single-edge commits total 1.25-2.4 ms and every *at-scale* commit -- the ones
         /// whose ratio the design actually claims something about -- totals 6-496 ms. A 5 ms
         /// floor therefore leaves every at-scale assertion live and silences only the
-        /// single-edge samples, where a 2.4 ms commit was measured at 50.15 % guarded on a
+        /// single-edge samples, where a 2.4 ms commit was measured at 50.15 % container-load on a
         /// machine running four other builds and at ~5 % idle.
         const NOISE_FLOOR: std::time::Duration = std::time::Duration::from_millis(5);
         if total < NOISE_FLOOR {
             println!(
                 "[timing] {what}: total={total:?} is below the {NOISE_FLOOR:?} noise floor -- \
-                 guarded={guarded:?} reported, not asserted on"
+                 container_load={container_load:?} reported, not asserted on"
             );
             return;
         }
         assert!(
-            guarded < total / 2,
-            "{what}: guarded {guarded:?} should be a minority of the {total:?} commit"
+            container_load < total / 2,
+            "{what}: container_load {container_load:?} should be a minority of the {total:?} commit"
         );
     }
     use super::*;
@@ -2603,13 +2568,13 @@ mod tests {
 
     /// **Informational, not a hard assertion:** commit latency at 10^5 edges (10^6 with
     /// `NODUS_TIMING_LARGE=1`) for a single-edge add and a single-edge delete, and the fraction
-    /// of it spent holding the database-wide exclusive guard (the only time readers'
+    /// of it spent in the O(1) container loads (formerly the only time readers'
     /// GraphBLAS-backed accessors are blocked). Prints, and only asserts the structural facts:
-    /// one level after each commit, the merged level's `nnz` is right, the guarded time is
+    /// one level after each commit, the merged level's `nnz` is right, the container-load time is
     /// bounded far below the total. Run with `--nocapture` (and `--release`) for the numbers
     /// quoted in `docs/V0-SCAFFOLD-STATUS.md` §24.
     #[test]
-    fn timing_commit_latency_and_guarded_fraction_at_scale() {
+    fn timing_commit_latency_and_container_load_fraction_at_scale() {
         let edges: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() { 1_000_000 } else { 100_000 };
         let vertices: u64 = (edges / 10).max(1024);
         let db = Database::new();
@@ -2692,30 +2657,30 @@ mod tests {
         let pct = |g: std::time::Duration, t: std::time::Duration| 100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12);
         println!("[timing] edges={edges} vertices={vertices} (profile: {})", if cfg!(debug_assertions) { "debug" } else { "release" });
         println!(
-            "[timing] bulk-load commit: total={bulk_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            bulk_stats.unguarded, bulk_stats.guarded, pct(bulk_stats.guarded, bulk_total)
+            "[timing] bulk-load commit: total={bulk_total:?} merge+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            bulk_stats.rust_build, bulk_stats.container_load, pct(bulk_stats.container_load, bulk_total)
         );
         println!(
-            "[timing] single-edge ADD commit @ nnz={edges}: total={add_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            add_stats.unguarded, add_stats.guarded, pct(add_stats.guarded, add_total)
+            "[timing] single-edge ADD commit @ nnz={edges}: total={add_total:?} merge+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            add_stats.rust_build, add_stats.container_load, pct(add_stats.container_load, add_total)
         );
         println!(
-            "[timing] single-edge DELETE commit @ nnz={}: total={del_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            edges + 1, del_stats.unguarded, del_stats.guarded, pct(del_stats.guarded, del_total)
+            "[timing] single-edge DELETE commit @ nnz={}: total={del_total:?} merge+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            edges + 1, del_stats.rust_build, del_stats.container_load, pct(del_stats.container_load, del_total)
         );
-        // Structural sanity only: the guard is held for the O(1) load, so it must be a small
+        // Structural sanity only: the O(1) container load must be a small
         // fraction of a commit that merges 10^5+ entries. Generous bound, not a benchmark.
-        assert_guarded_is_a_minority(add_stats.guarded, add_total, "add commit");
-        assert_guarded_is_a_minority(del_stats.guarded, del_total, "delete commit");
+        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit");
+        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit");
     }
 
     /// **Informational, not a hard assertion (§25):** the same measurement for an
     /// `IdentifiedRelation` (valued levels + side tables) and a `HyperRelation` (two roles):
     /// bulk-load N edges / N memberships in one commit, then time a single-edge (single-member)
     /// add commit and a single-edge remove (single-hyperedge delete) commit, reporting the
-    /// guarded fraction. N is 10^5 (10^6 with `NODUS_TIMING_LARGE=1`).
+    /// container-load fraction. N is 10^5 (10^6 with `NODUS_TIMING_LARGE=1`).
     #[test]
-    fn timing_identified_and_hyper_commit_guarded_fraction_at_scale() {
+    fn timing_identified_and_hyper_commit_container_load_fraction_at_scale() {
         let n: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() { 1_000_000 } else { 100_000 };
         let vertices: u64 = (n / 10).max(1024);
         let pct = |g: std::time::Duration, t: std::time::Duration| 100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12);
@@ -2783,19 +2748,19 @@ mod tests {
         assert_eq!(after_add.identified("big").unwrap().edges().count() as u64, n + 1, "pinned snapshot unchanged");
         println!("[timing/identified] edges={n} vertices={vertices} pairs={pairs} (profile: {profile})");
         println!(
-            "[timing/identified] bulk-load commit: total={bulk_total:?} merge+copy+tables(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            bulk_stats.unguarded, bulk_stats.guarded, pct(bulk_stats.guarded, bulk_total)
+            "[timing/identified] bulk-load commit: total={bulk_total:?} merge+copy+tables(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            bulk_stats.rust_build, bulk_stats.container_load, pct(bulk_stats.container_load, bulk_total)
         );
         println!(
-            "[timing/identified] single-edge ADD commit @ edges={n}: total={add_total:?} merge+copy+tables(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            add_stats.unguarded, add_stats.guarded, pct(add_stats.guarded, add_total)
+            "[timing/identified] single-edge ADD commit @ edges={n}: total={add_total:?} merge+copy+tables(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            add_stats.rust_build, add_stats.container_load, pct(add_stats.container_load, add_total)
         );
         println!(
-            "[timing/identified] single-edge REMOVE commit @ edges={}: total={del_total:?} merge+copy+tables(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            n + 1, del_stats.unguarded, del_stats.guarded, pct(del_stats.guarded, del_total)
+            "[timing/identified] single-edge REMOVE commit @ edges={}: total={del_total:?} merge+copy+tables(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            n + 1, del_stats.rust_build, del_stats.container_load, pct(del_stats.container_load, del_total)
         );
-        assert_guarded_is_a_minority(add_stats.guarded, add_total, "add commit");
-        assert_guarded_is_a_minority(del_stats.guarded, del_total, "delete commit");
+        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit");
+        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit");
         drop((snap0, after_add, after_del));
 
         // ---- Hyper: two roles, n memberships over n/10 hyperedges ----
@@ -2878,19 +2843,19 @@ mod tests {
         assert_eq!(add_stats.relations_merged, 1);
         println!("[timing/hyper] memberships={n} hyperedges={hyperedges} vertices={vertices} roles=2 (profile: {profile})");
         println!(
-            "[timing/hyper] bulk-load commit: total={bulk_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            bulk_stats.unguarded, bulk_stats.guarded, pct(bulk_stats.guarded, bulk_total)
+            "[timing/hyper] bulk-load commit: total={bulk_total:?} merge+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            bulk_stats.rust_build, bulk_stats.container_load, pct(bulk_stats.container_load, bulk_total)
         );
         println!(
-            "[timing/hyper] single-member ADD commit (one role merged) @ nnz={n}: total={add_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            add_stats.unguarded, add_stats.guarded, pct(add_stats.guarded, add_total)
+            "[timing/hyper] single-member ADD commit (one role merged) @ nnz={n}: total={add_total:?} merge+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            add_stats.rust_build, add_stats.container_load, pct(add_stats.container_load, add_total)
         );
         println!(
-            "[timing/hyper] DELETE-HYPEREDGE commit ({e0_members} members, both roles merged) @ nnz={}: total={del_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            n + 1, del_stats.unguarded, del_stats.guarded, pct(del_stats.guarded, del_total)
+            "[timing/hyper] DELETE-HYPEREDGE commit ({e0_members} members, both roles merged) @ nnz={}: total={del_total:?} merge+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            n + 1, del_stats.rust_build, del_stats.container_load, pct(del_stats.container_load, del_total)
         );
-        assert_guarded_is_a_minority(add_stats.guarded, add_total, "add commit");
-        assert_guarded_is_a_minority(del_stats.guarded, del_total, "delete commit");
+        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit");
+        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit");
     }
 
     // ---------------------------------------------------------------------------------
@@ -3175,7 +3140,7 @@ mod tests {
         assert_eq!(after.structural("a").unwrap().degree_out(after.vertex_allocator(), x).unwrap(), 4);
     }
 
-    /// **(e) Informational (§26): commit latency and guarded fraction under `SizeTiered`, and
+    /// **(e) Informational (§26): commit latency and container-load fraction under `SizeTiered`, and
     /// read latency at 1 vs ~5 levels (read amplification).** A relation of N edges (10^5;
     /// 10^6 with `NODUS_TIMING_LARGE=1`) is bulk-loaded; reads are timed on the single level;
     /// then four single-edge commits are made under a policy that cannot merge them
@@ -3330,17 +3295,17 @@ mod tests {
         println!("[timing/tiered] edges={edges} vertices={vertices} (profile: {profile})");
         for (k, (total, st)) in tiered_commits.iter().enumerate() {
             println!(
-                "[timing/tiered] single-edge ADD commit #{} (no merge; levels after = {}): total={total:?} build+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-                k + 1, k + 2, st.unguarded, st.guarded, pct(st.guarded, *total)
+                "[timing/tiered] single-edge ADD commit #{} (no merge; levels after = {}): total={total:?} build+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+                k + 1, k + 2, st.rust_build, st.container_load, pct(st.container_load, *total)
             );
         }
         println!(
-            "[timing/tiered] single-edge DELETE commit firing a partial merge of 5 small levels (big level untouched): total={partial_total:?} build+merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            partial_stats.unguarded, partial_stats.guarded, pct(partial_stats.guarded, partial_total)
+            "[timing/tiered] single-edge DELETE commit firing a partial merge of 5 small levels (big level untouched): total={partial_total:?} build+merge+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            partial_stats.rust_build, partial_stats.container_load, pct(partial_stats.container_load, partial_total)
         );
         println!(
-            "[timing/tiered] single-edge ADD commit under EveryCommit (full merge @ nnz={}): total={full_total:?} merge+copy(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            edges + 3, full_stats.unguarded, full_stats.guarded, pct(full_stats.guarded, full_total)
+            "[timing/tiered] single-edge ADD commit under EveryCommit (full merge @ nnz={}): total={full_total:?} merge+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            edges + 3, full_stats.rust_build, full_stats.container_load, pct(full_stats.container_load, full_total)
         );
         let amp = |a: std::time::Duration, b: std::time::Duration| b.as_secs_f64() / a.as_secs_f64().max(1e-12);
         println!(
@@ -3348,17 +3313,17 @@ mod tests {
             amp(out1, out5), amp(in1, in5), amp(pt1, pt5)
         );
         for (total, st) in &tiered_commits {
-            assert_guarded_is_a_minority(st.guarded, *total, "commit");
+            assert_container_load_is_a_minority(st.container_load, *total, "commit");
             assert!(*total < full_total, "a no-merge tiered commit must be cheaper than the full merge");
         }
-        assert_guarded_is_a_minority(full_stats.guarded, full_total, "full commit");
+        assert_container_load_is_a_minority(full_stats.container_load, full_total, "full commit");
     }
 
     /// The same measurement for an identified relation, and the §27 side-table measurement:
     /// under tiering a single-edge add and a single-edge remove pay the O(changes) level path
     /// plus the side-table derivation, which §25/§26 measured at O(edges) (6.6 ms of 6.7 ms at
     /// 10^5; ~108 ms at 10^6) and §27 made copy-on-write. Reports, per commit, the total, the
-    /// unguarded part (level build + side tables), the guarded part, and -- measured directly
+    /// rust_build part (level build + side tables), the container-load part, and -- measured directly
     /// on the published tables through the same `SideTables::with_changes` the commit runs --
     /// the side-table part alone. N is 10^5 (10^6 with `NODUS_TIMING_LARGE=1`).
     #[test]
@@ -3454,15 +3419,15 @@ mod tests {
             "[timing/tiered/identified] side tables alone (with_changes on the published tables): ADD one edge={tables_add:?} (first call, cold: {tables_add_cold:?}) REMOVE one edge={tables_remove:?}"
         );
         println!(
-            "[timing/tiered/identified] single-edge ADD commit (no merge; 2 levels after): total={add_total:?} level-build+copy+side-tables(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            add_stats.unguarded, add_stats.guarded, pct(add_stats.guarded, add_total)
+            "[timing/tiered/identified] single-edge ADD commit (no merge; 2 levels after): total={add_total:?} level-build+copy+side-tables(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            add_stats.rust_build, add_stats.container_load, pct(add_stats.container_load, add_total)
         );
         println!(
-            "[timing/tiered/identified] single-edge REMOVE commit (no merge; 3 levels after): total={del_total:?} level-build+copy+side-tables(unguarded)={:?} guarded={:?} ({:.3}% of total)",
-            del_stats.unguarded, del_stats.guarded, pct(del_stats.guarded, del_total)
+            "[timing/tiered/identified] single-edge REMOVE commit (no merge; 3 levels after): total={del_total:?} level-build+copy+side-tables(rust_build)={:?} container_load={:?} ({:.3}% of total)",
+            del_stats.rust_build, del_stats.container_load, pct(del_stats.container_load, del_total)
         );
-        assert_guarded_is_a_minority(add_stats.guarded, add_total, "add commit");
-        assert_guarded_is_a_minority(del_stats.guarded, del_total, "delete commit");
+        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit");
+        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit");
     }
 
     // ---------------------------------------------------------------------------------
@@ -3580,19 +3545,18 @@ mod tests {
         assert_eq!((t2.nrows(), t2.ncols()), (l2.ncols(), l2.nrows()));
 
         // The pre-D-08 `mxv` path agrees, column by column, for both kinds.
-        let local_guard = std::sync::RwLock::new(());
         for col in 0..s.capacity() {
             assert_eq!(
-                crate::level::levels_col(s.levels(), col, &local_guard).unwrap(),
-                crate::level::levels_col_mxv(s.levels(), col, &local_guard).unwrap(),
+                crate::level::levels_col(s.levels(), col).unwrap(),
+                crate::level::levels_col_mxv(s.levels(), col).unwrap(),
                 "structural col {col}"
             );
         }
         let hl = h.role_levels("seller").unwrap();
         for col in 0..h.edge_capacity() {
             assert_eq!(
-                crate::level::levels_col(hl, col, &local_guard).unwrap(),
-                crate::level::levels_col_mxv(hl, col, &local_guard).unwrap(),
+                crate::level::levels_col(hl, col).unwrap(),
+                crate::level::levels_col_mxv(hl, col).unwrap(),
                 "hyper seller col {col}"
             );
         }
@@ -3622,13 +3586,11 @@ mod tests {
     }
 
     /// **(b) Concurrent first column reads on a shared `Arc<Snapshot>` build each level's
-    /// transpose exactly once, with correct results, while other threads hold the shared
-    /// guard in `has_edge` and a writer commits (taking the exclusive guard) underneath.**
-    /// This is the `OnceLock`/build-mutex + T-034-guard interaction: the transpose build takes
-    /// `guard.write()` for its container load, so a reader that entered the column read
-    /// holding `guard.read()` would deadlock itself (or, with two such readers, each other
-    /// through the build mutex). The column read path therefore holds no guard outside the
-    /// build; this test would hang under `--test-threads=1` within its timeout if it did.
+    /// transpose exactly once, with correct results, while other threads run `has_edge`
+    /// and a writer commits underneath.**
+    /// This exercises the `OnceLock`/build-mutex path against concurrent commits and point
+    /// reads (it was written when a database-wide lock existed and the build could deadlock
+    /// against it; the lock is gone, the concurrency coverage is kept).
     /// Run under two tiered policies so the snapshot has several levels with tombstones.
     #[test]
     fn concurrent_first_column_reads_build_each_transpose_once_with_correct_results() {
@@ -3698,7 +3660,7 @@ mod tests {
                 assert!(!l.transpose_built());
             }
 
-            // 8 column readers, 2 point readers (holding the shared guard in `has_edge`), and a
+            // 8 column readers, 2 point readers (`has_edge`), and a
             // writer committing 10 times, all released together.
             let readers = 8usize;
             let barrier = Arc::new(Barrier::new(readers + 3));
@@ -3805,7 +3767,7 @@ mod tests {
     /// "Before" is the pre-D-08 per-level one-hot `mxv` path (`levels_col_mxv`, kept as the
     /// opt-out fallback), "after" the transposed-level row read (`neighbours_in`/`members`).
     /// The build is timed as (i) `Level::transpose_csr` alone (the Rust counting sort) and
-    /// (ii) the first column read (Rust sort + memcpy + guarded O(1) load). Also reports the
+    /// (ii) the first column read (Rust sort + memcpy + O(1) container load). Also reports the
     /// memory the transpose adds. N = 10^5 (10^6 with `NODUS_TIMING_LARGE=1`). Informational
     /// (`println!`); asserts only that the transposed path is not slower than `mxv`.
     #[test]
@@ -3816,7 +3778,6 @@ mod tests {
         const SAMPLE: usize = 200;
         let avg = |t: std::time::Duration| t / SAMPLE as u32;
         let ratio = |before: std::time::Duration, after: std::time::Duration| before.as_secs_f64() / after.as_secs_f64().max(1e-12);
-        let local_guard = std::sync::RwLock::new(());
 
         // ---- Structural: 1 level, then 5 ----
         let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 });
@@ -3863,13 +3824,13 @@ mod tests {
             assert_eq!(rel.levels().len(), target);
             let big = &rel.levels()[target - 1];
             let vidx = |k: usize| verts.resolve(ids[k * 37 % ids.len()]).unwrap().index();
-            // Before: the mxv path (a local guard -- single-threaded here, so contention is
+            // Before: the mxv path (no lock -- single-threaded here, so contention is
             // not what is being measured).
-            let _warm = crate::level::levels_col_mxv(rel.levels(), vidx(0), &local_guard).unwrap();
+            let _warm = crate::level::levels_col_mxv(rel.levels(), vidx(0)).unwrap();
             let t = std::time::Instant::now();
             let mut sum = 0usize;
             for k in 0..SAMPLE {
-                sum += crate::level::levels_col_mxv(rel.levels(), vidx(k), &local_guard).unwrap().len();
+                sum += crate::level::levels_col_mxv(rel.levels(), vidx(k)).unwrap().len();
             }
             let before = avg(t.elapsed());
             // Build cost: the Rust sort alone, then the first real column read.
@@ -3901,7 +3862,7 @@ mod tests {
                 "[timing/d08/structural] levels={target} nnz(big)={}: neighbours_in avg over {SAMPLE}: before(mxv)={before:?} after(transpose)={after:?} (x{:.1} faster); one-time build of the big level: transpose_csr(Rust)={sort_only:?}, first neighbours_in ({})={first_read:?} (returned {first}); memory: levels={bytes}B transposes={tbytes}B (+{:.0}%)",
                 big.adds_nnz(),
                 ratio(before, after),
-                if target == 1 { "builds the big level: sort+memcpy+guarded load" } else { "builds the 4 new size-1 levels; big already built" },
+                if target == 1 { "builds the big level: sort+memcpy+container load" } else { "builds the 4 new size-1 levels; big already built" },
                 100.0 * tbytes as f64 / bytes.max(1) as f64
             ));
             in_before.push(before);
@@ -3962,11 +3923,11 @@ mod tests {
             let levels = rel.role_levels("buyer").unwrap();
             assert_eq!(levels.len(), target);
             let eidx = |k: usize| e_alloc.resolve(hes[k * 37 % hes.len()]).unwrap().index();
-            let _warm = crate::level::levels_col_mxv(levels, eidx(0), &local_guard).unwrap();
+            let _warm = crate::level::levels_col_mxv(levels, eidx(0)).unwrap();
             let t = std::time::Instant::now();
             let mut sum = 0usize;
             for k in 0..SAMPLE {
-                sum += crate::level::levels_col_mxv(levels, eidx(k), &local_guard).unwrap().len();
+                sum += crate::level::levels_col_mxv(levels, eidx(k)).unwrap().len();
             }
             let before = avg(t.elapsed());
             assert!(levels[..target - 1].iter().all(|l| !l.transpose_built()));

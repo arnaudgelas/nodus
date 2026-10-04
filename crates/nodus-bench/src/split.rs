@@ -129,7 +129,7 @@ pub fn reverse_neighbours(snap: &Snapshot, calls: u32) -> Split {
 
     // Warm the D-08 cache and both halves (see the module doc).
     for &p in &ps {
-        std::hint::black_box(level::levels_col(levels, p, snap.guard()).expect("levels_col"));
+        std::hint::black_box(level::levels_col(levels, p).expect("levels_col"));
         std::hint::black_box(rel.neighbours_in(verts, verts.id_from_index(p)).expect("neighbours_in"));
     }
 
@@ -137,7 +137,7 @@ pub fn reverse_neighbours(snap: &Snapshot, calls: u32) -> Split {
     let mut size = 0usize;
     for &p in &ps {
         let t = Instant::now();
-        let col = level::levels_col(levels, p, snap.guard()).expect("levels_col");
+        let col = level::levels_col(levels, p).expect("levels_col");
         topo += t.elapsed();
         size += col.len();
         std::hint::black_box(col);
@@ -242,7 +242,7 @@ pub fn comembership(snap: &Snapshot, kind: Kind, calls: u32) -> Split {
     // Warm the D-08 cache and the rows actually probed, so the timing is steady-state.
     for &p in &ps {
         for e in level::levels_row(levels, p) {
-            std::hint::black_box(level::levels_col(levels, e, snap.guard()).expect("levels_col"));
+            std::hint::black_box(level::levels_col(levels, e).expect("levels_col"));
         }
     }
 
@@ -254,7 +254,7 @@ pub fn comembership(snap: &Snapshot, kind: Kind, calls: u32) -> Split {
         let incident = level::levels_row(levels, p);
         let mut slots: Vec<u64> = Vec::new();
         for e in &incident {
-            slots.extend(level::levels_col(levels, *e, snap.guard()).expect("levels_col"));
+            slots.extend(level::levels_col(levels, *e).expect("levels_col"));
         }
         topo += t.elapsed();
 

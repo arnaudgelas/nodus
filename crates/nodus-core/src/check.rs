@@ -47,7 +47,7 @@
 //!   is not a published object; `check()` only ever looks at a published [`Snapshot`].
 //! - **Whether a level's transpose cache is *correct*.** It checks the transpose's CSR shape
 //!   if one has already been built ([`Level::transpose_if_built`]) but does not force a build
-//!   (that would take the database-wide guard and do real work, which a checker must not do),
+//!   (that would do real work, which a checker must not do),
 //!   so a level whose column direction has never been read is checked in the row direction
 //!   only.
 //! - **Anything about a hyper-hash `Y` attached to an individual published matrix.**

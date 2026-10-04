@@ -103,7 +103,7 @@ pub fn traversal(snap: &Snapshot, calls: u32, depth: Depth) -> Pair {
         }
     };
 
-    let exp = Expander::structural(rel, Direction::Forward, snap.guard()).expect("expander");
+    let exp = Expander::structural(rel, Direction::Forward).expect("expander");
     let exps = std::slice::from_ref(&exp);
     let mut scratch = Scratch::new();
     let run_new = |p: u64, scratch: &mut Scratch| -> usize {
@@ -170,7 +170,7 @@ pub fn traversal_split_kind(snap: &Snapshot, calls: u32, hops: usize, legacy_flo
     let n = verts.gens().len() as u64;
     let ps = probes(n, calls);
     let view = CsrView::rows(rel.levels(), cap);
-    let exp = Expander::structural(rel, Direction::Forward, snap.guard()).expect("expander");
+    let exp = Expander::structural(rel, Direction::Forward).expect("expander");
     let exps = std::slice::from_ref(&exp);
     let mut scratch = Scratch::new();
 
@@ -248,7 +248,7 @@ pub fn traversal_split(snap: &Snapshot, calls: u32, hops: usize) -> crate::split
     let n = verts.gens().len() as u64;
     let ps = probes(n, calls);
 
-    let exp = Expander::structural(rel, Direction::Forward, snap.guard()).expect("expander");
+    let exp = Expander::structural(rel, Direction::Forward).expect("expander");
     let exps = std::slice::from_ref(&exp);
     let mut scratch = Scratch::new();
 
@@ -391,7 +391,7 @@ pub fn gather(snap: &Snapshot, rows: usize, columns: &[&str], reps: u32) -> Gath
 
     // The matrix half of a real gathering query: a 1-hop expansion producing the slot list.
     let rel = snap.structural(REL).expect("structural relation");
-    let exp = Expander::structural(rel, Direction::Forward, snap.guard()).expect("expander");
+    let exp = Expander::structural(rel, Direction::Forward).expect("expander");
     let exps = std::slice::from_ref(&exp);
     let mut scratch = Scratch::new();
     let seeds: Vec<u64> = probes(n, 64);

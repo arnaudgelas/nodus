@@ -129,11 +129,12 @@ class, audited individually.
 - **What would break it.** Adding interior mutability (a `Cell`, an atomic, a `Mutex` whose
   content is the handle) to any of these types, or a `&self` method that performs a mutating
   GraphBLAS call.
-- **Note, from §32.** GraphBLAS built **without OpenMP** is not safe for two threads to call
-  into concurrently even on unrelated objects; that is why `Snapshot` carries a database-wide
-  `RwLock` guard. `Send` is still correct — it is about *moving*, not sharing — but the guard
-  is what makes the engine's actual use of it safe, and removing the guard is gated on §29.5's
-  two gates, one of which currently fails.
+- **Note (updated, guard removal).** `Snapshot` used to carry a database-wide `RwLock`
+  guard on the belief that GraphBLAS built **without OpenMP** is unsafe to call concurrently
+  from two threads. That was never a GraphBLAS limitation: the T-034 crash was a double free
+  in `container::publish` (fixed in `e70d5a2`) and the reader-vs-reader race was closed by §36.
+  With both §29.5 gates green the guard was removed (branch `lane/guard-removal`); `Send`
+  remains about *moving* handles, and `Sync` for `PublishedMatrix` rests on C5 / F1 below.
 
 ### C5 — `unsafe impl Sync for PublishedMatrix<T>` (1 site, the only `Sync`)
 
@@ -148,7 +149,8 @@ class, audited individually.
   and `GrB_Matrix_dup`) lazily computes and **writes back** `A->nvec_nonempty` into the shared
   header. Those accesses are `#pragma omp atomic` — which expands to *nothing* when GraphBLAS
   is built without OpenMP. TSan reports a reader-vs-reader race on the OpenMP-OFF build.
-- **Status — the one genuinely open soundness question in the workspace.** The `Sync` impl's
+- **Status — historical; resolved by §36 (see F1), kept for the reasoning.** Original text:
+  **Status — the one genuinely open soundness question in the workspace.** The `Sync` impl's
   own justification (T-015-P: "no race observed") is weaker than the §32 evidence against it
   on the OpenMP-OFF configuration. On an OpenMP-**ON** build (which is what
   `GRAPHBLAS_OPENMP=on` now produces, and what this machine's default build used for every

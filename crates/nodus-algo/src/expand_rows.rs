@@ -124,7 +124,7 @@ pub fn expand_rows_extract(level: &Level<bool>, rows: &[u64], out: &mut Vec<(u64
 /// by this call's caller; `rows` is a live slice for the duration of the call;
 /// `ffi::GrB_ALL` is the library's own static "every index" marker, read-only. Nothing here
 /// mutates the published matrix, and no container publish/unpublish/dup lifecycle call is
-/// made, so the T-034 guard hazard does not apply.
+/// made.
 fn extract_rows_raw(
     c: &mut Matrix<bool>,
     a: &PublishedMatrix<bool>,
@@ -135,7 +135,7 @@ fn extract_rows_raw(
     // `mxv_published`/`vxm_published` pass a published matrix in, and the role T-015-P's TSan
     // harness exercised); `c` is a private, exclusively-owned output matrix; `rows` outlives
     // the call; `GrB_ALL` is the library's own read-only static; no container
-    // publish/unpublish/dup lifecycle call is made, so the T-034 guard hazard does not apply.
+    // publish/unpublish/dup lifecycle call is made.
     let info = unsafe {
         graphblas_sys::GrB_Matrix_extract(
             c.as_raw(),

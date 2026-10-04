@@ -52,7 +52,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use graphblas::container::{CsrArena, PublishedMatrix};
 use graphblas::{ops, Context, GraphBlasType, Vector};
@@ -108,9 +108,8 @@ impl LevelValue for bool {
 /// empty (`from_arenas`/`from_published`). Building it is a **Rust counting-sort CSR->CSC
 /// over this level's own owned `Ap/Ah/Ai/Ax` arrays** ([`transpose_csr`], D-33'', no FFI,
 /// O(nnz + ncols)), a `memcpy` into GraphBLAS-allocated arrays ([`Level::arenas_from_csr`],
-/// no FFI), then **one O(1) container load** ([`Level::from_arenas`]) under the T-034
-/// database-wide *exclusive* guard -- the same shape as a commit's level load, and the only
-/// GraphBLAS call involved. No `GrB_transpose`, no `eWiseAdd`/`eWiseMult`/`mxm`; nothing is
+/// no FFI), then **one O(1) container load** ([`Level::from_arenas`]) -- the same shape as a
+/// commit's level load, and the only GraphBLAS call involved. No `GrB_transpose`, no `eWiseAdd`/`eWiseMult`/`mxm`; nothing is
 /// modified, resized, or cleared: the input level is read through `&self` and a *new*
 /// published object is produced. Guardrail 3 (no matrix-matrix add/sub on the write path)
 /// is not touched by this: it is a read-side derived view of immutable data, and the
@@ -125,8 +124,7 @@ impl LevelValue for bool {
 /// **Threading:** `OnceLock` makes initialisation single-shot and thread-safe; a
 /// `Mutex<()>` around the build lets a failed build (`Err`) be retried by the next caller
 /// instead of poisoning the cache, and keeps concurrent first readers from double-building
-/// (they wait on the mutex, *not* on the guard -- see [`Self::transposed`] for why a caller
-/// must not hold the guard when it calls in).
+/// (they wait on the mutex; no database-wide lock is involved).
 pub struct Level<V: LevelValue = bool> {
     adds: PublishedMatrix<V>,
     tombstones: Option<PublishedMatrix<bool>>,
@@ -244,7 +242,7 @@ impl<V: LevelValue> Level<V> {
     /// Stage 1 of turning a Rust-built [`LevelCsr`] into a [`Level`]: allocate the arena(s)
     /// and `memcpy` the arrays into GraphBLAS-owned memory (`CsrArena::from_csr`). **No
     /// GraphBLAS call**; O(nnz + nrows). Deliberately separate from [`Self::from_arenas`] so a
-    /// caller can run this *outside* the database-wide guard and only the O(1) load inside it.
+    /// caller can run this ahead of the O(1) container load, which is the only GraphBLAS call.
     pub fn arenas_from_csr(csr: &LevelCsr<V>) -> Result<LevelArenas<V>> {
         let (nrows, ncols) = (csr.nrows, csr.ncols);
         let iso_ax = [V::iso_value()];
@@ -266,7 +264,7 @@ impl<V: LevelValue> Level<V> {
 
     /// Stage 2 of turning a [`LevelCsr`] into a [`Level`]: the **O(1) container load(s)**
     /// (`PublishedMatrix::from_arena`) -- the only GraphBLAS calls on the whole write path.
-    /// This is the step a caller wraps in the T-034 database-wide exclusive guard.
+    /// This is the O(1) container-load step of a publish; it needs no external lock.
     pub fn from_arenas(arenas: LevelArenas<V>) -> Result<Self> {
         let adds = PublishedMatrix::from_arena(arenas.adds)?;
         let tombstones = match arenas.tombstones {
@@ -339,19 +337,11 @@ impl<V: LevelValue> Level<V> {
     /// lock taken (`OnceLock::get`). See the type's doc comment for what it is and is not.
     ///
     /// Build cost, once: O(nnz + ncols) Rust counting sort over the owned arrays + O(nnz)
-    /// `memcpy`, both **outside** any lock but the build mutex; then the O(1) container load
-    /// **inside `guard.write()`** -- a container load is real GraphBLAS work and T-034 (§20)
-    /// showed such calls are unsafe to overlap with any other thread's GraphBLAS call on this
-    /// OpenMP-less build, so it takes the same exclusive guard a commit's load takes.
-    ///
-    /// **The caller must not hold `guard` (read or write) when calling this.** `RwLock` is
-    /// not upgradable: a caller holding `read()` would deadlock against its own `write()`;
-    /// and two concurrent first readers each holding `read()` would deadlock with each other
-    /// through the build mutex (one waits in `write()` for the other's `read()` to drop, the
-    /// other waits on the mutex for the first). This is exactly why the column read path is
-    /// now guard-free except inside this build ([`levels_col`]), where it used to hold
-    /// `read()` for the whole `mxv` loop.
-    pub fn transposed(&self, guard: &RwLock<()>) -> Result<&Arc<Level<V>>> {
+    /// `memcpy`, then the O(1) container load. Concurrent first readers serialise on the
+    /// build mutex only; no database-wide lock exists (the earlier one was never a GraphBLAS
+    /// necessity -- the T-034 hazard it was kept for was a double free in
+    /// `container::publish`, fixed in `e70d5a2`; see `docs/V0-SCAFFOLD-STATUS.md` §36).
+    pub fn transposed(&self) -> Result<&Arc<Level<V>>> {
         if let Some(t) = self.transpose.get() {
             return Ok(t);
         }
@@ -359,13 +349,12 @@ impl<V: LevelValue> Level<V> {
         if let Some(t) = self.transpose.get() {
             return Ok(t);
         }
-        // Outside the guard: pure-Rust CSR -> CSC (D-33'', reads the arenas directly), then
-        // the memcpy into GraphBLAS-allocated arrays.
+        // Pure-Rust CSR -> CSC (D-33'', reads the arenas directly), then the memcpy into
+        // GraphBLAS-allocated arrays.
         let csr = self.transpose_csr();
         let arenas = Level::arenas_from_csr(&csr)?;
-        // Inside the exclusive guard: the O(1) container load(s), nothing else.
+        // The O(1) container load(s), nothing else.
         let level = {
-            let _write_guard = guard.write().expect("relation guard poisoned");
             Level::from_arenas(arenas)?
         };
         self.transpose_builds.fetch_add(1, Ordering::Relaxed);
@@ -968,16 +957,16 @@ fn levels_row_refs<'a, V: LevelValue>(levels: impl IntoIterator<Item = &'a Level
 /// shadowing older adds, read straight off the transposed arenas -- so after the one-time
 /// build per level it makes **no GraphBLAS call and takes no lock**. The first column read
 /// touching a level builds that level's transpose (see [`Level::transposed`] for the cost
-/// and the guard discipline: the caller must *not* hold `guard`). With the cache disabled
+/// and cost). With the cache disabled
 /// ([`set_transpose_cache_enabled`]) this is [`levels_col_mxv`], the per-level `mxv` path.
-pub fn levels_col(levels: &[Arc<Level<bool>>], c: u64, guard: &RwLock<()>) -> Result<Vec<u64>> {
+pub fn levels_col(levels: &[Arc<Level<bool>>], c: u64) -> Result<Vec<u64>> {
     if !transpose_cache_enabled() {
-        return levels_col_mxv(levels, c, guard);
+        return levels_col_mxv(levels, c);
     }
     let mut transposed: Vec<&Level<bool>> = Vec::with_capacity(levels.len());
     for level in levels {
         if c < level.ncols() {
-            transposed.push(level.transposed(guard)?);
+            transposed.push(level.transposed()?);
         }
     }
     Ok(levels_row_refs(transposed, c))
@@ -985,17 +974,15 @@ pub fn levels_col(levels: &[Arc<Level<bool>>], c: u64, guard: &RwLock<()>) -> Re
 
 /// The pre-D-08 column read, kept as the opt-out fallback and as the differential oracle
 /// for the transpose path in tests: levels are read newest -> oldest, each by one-hot `mxv`
-/// on its adds and (if any) its tombstones under the shared `guard` (the caller must *not*
-/// already hold it); a row decided by a newer level -- as an add or as a tombstone -- is not
+/// on its adds and (if any) its tombstones; a row decided by a newer level -- as an add or as a tombstone -- is not
 /// revisited by an older one (the *decided* set), so an older add shadowed by a newer
 /// tombstone is excluded. `bool` levels only (the one-hot `mxv` reads a BOOL matrix over
 /// `LOR_LAND_BOOL`); every column read in the engine is over a BOOL level list.
-pub fn levels_col_mxv(levels: &[Arc<Level<bool>>], c: u64, guard: &RwLock<()>) -> Result<Vec<u64>> {
+pub fn levels_col_mxv(levels: &[Arc<Level<bool>>], c: u64) -> Result<Vec<u64>> {
     let mut rows: BTreeSet<u64> = BTreeSet::new();
     if levels.is_empty() {
         return Ok(Vec::new());
     }
-    let _read_guard = guard.read().expect("relation guard poisoned");
     if levels.len() == 1 && levels[0].tombstones.is_none() {
         let level = &levels[0];
         if c >= level.ncols() {
@@ -1146,16 +1133,17 @@ impl<V: LevelValue> Pending<V> {
 }
 
 /// Where a commit's time went, per `Database::commit` (informational; the timing tests
-/// report these). `guarded` is time spent holding the database-wide exclusive guard --
-/// i.e. time during which every reader's GraphBLAS-backed accessor is blocked -- and at
-/// Stage 1 covers only O(1) container loads. `unguarded` is the Rust-side CSR build +
-/// merge + copy. Neither includes the caller's mutation closure.
+/// report these). `container_load` is the time in the O(1) `GxB_load_Matrix_from_Container`
+/// calls that make new levels visible; `rust_build` is the Rust-side CSR build + merge +
+/// copy. Neither includes the caller's mutation closure. (Before the database-wide lock was
+/// removed these were called `guarded`/`unguarded`; `container_load` was then also the time
+/// readers were excluded. Readers are no longer excluded at all.)
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CommitStats {
-    /// Wall time holding the exclusive guard, summed over every level list published.
-    pub guarded: std::time::Duration,
-    /// Wall time in the Rust-side build/merge/copy, outside the guard.
-    pub unguarded: std::time::Duration,
+    /// Wall time in the O(1) container loads, summed over every level list published.
+    pub container_load: std::time::Duration,
+    /// Wall time in the Rust-side build/merge/copy.
+    pub rust_build: std::time::Duration,
     /// Relations (of any kind) republished by merge this commit. A hyper-relation counts
     /// once if any of its roles merged.
     pub relations_merged: u32,
@@ -1367,11 +1355,11 @@ impl<V: LevelValue> WorkingLevels<V> {
     ///    exactly Stage 1's "merge with every base level".
     /// 4. Copy every still-Rust CSR in the list (normally exactly one: the incoming level or
     ///    the merge that absorbed it) into GraphBLAS-allocated arenas
-    ///    ([`Level::arenas_from_csr`], O(nnz), a `memcpy`). **All of 2-4 runs outside the
-    ///    guard.**
-    /// 5. Take the database-wide **exclusive** `guard` for **only** [`Level::from_arenas`] --
-    ///    the O(1) container load(s) (`PublishedMatrix::from_arena`), the sole GraphBLAS work
-    ///    on this path. `stats.guarded` accumulates exactly the time spent holding it.
+    ///    ([`Level::arenas_from_csr`], O(nnz), a `memcpy`). **All of 2-4 is pure Rust
+    ///    plus a `memcpy`.**
+    /// 5. Run [`Level::from_arenas`] -- the O(1) container load(s)
+    ///    (`PublishedMatrix::from_arena`), the sole GraphBLAS work on this path.
+    ///    `stats.container_load` accumulates exactly that time.
     /// 6. Return the list, newest first. Base levels that were merged are not freed or
     ///    cleared here: they drop when the last `Arc` referencing them (a reader's old
     ///    `Arc<Snapshot>`, or the previous current snapshot) goes away; base levels not
@@ -1384,7 +1372,6 @@ impl<V: LevelValue> WorkingLevels<V> {
     pub fn publish(
         self,
         epoch: u64,
-        guard: &RwLock<()>,
         stats: &mut CommitStats,
         policy: CompactionPolicy,
     ) -> Result<PublishedLevels<V>> {
@@ -1409,7 +1396,7 @@ impl<V: LevelValue> WorkingLevels<V> {
             }
         }
 
-        // --- outside the guard: O(changes) CSR build, merges by policy, O(nnz) memcpy ---
+        // --- Rust only: O(changes) CSR build, merges by policy, O(nnz) memcpy ---
         let t0 = std::time::Instant::now();
         let incoming = LevelCsr::from_sorted_writes(
             self.nrows,
@@ -1451,12 +1438,11 @@ impl<V: LevelValue> WorkingLevels<V> {
                 Pending::Published(level) => Staged::Published(level),
             });
         }
-        stats.unguarded += t0.elapsed();
+        stats.rust_build += t0.elapsed();
 
-        // --- inside the guard: the O(1) container load(s), nothing else ---
+        // --- the O(1) container load(s), nothing else ---
         let levels = {
             let t1 = std::time::Instant::now();
-            let _write_guard = guard.write().expect("relation guard poisoned");
             let mut levels = Vec::with_capacity(staged.len());
             for st in staged {
                 levels.push(match st {
@@ -1467,7 +1453,7 @@ impl<V: LevelValue> WorkingLevels<V> {
                     Staged::Published(level) => level,
                 });
             }
-            stats.guarded += t1.elapsed();
+            stats.container_load += t1.elapsed();
             levels
         };
 
@@ -1478,18 +1464,18 @@ impl<V: LevelValue> WorkingLevels<V> {
 impl WorkingLevels<bool> {
     /// Column `c` as it stands now: base column via [`levels_col`] (a row read of each base
     /// level's D-08 cached transpose, newest wins; the first such read builds a level's
-    /// transpose under the exclusive `guard`, which the caller must not hold), with this
+    /// transpose), with this
     /// commit's write-set applied. Sorted. `bool` only (every column read in the engine is
     /// over a BOOL level list).
-    pub fn col(&self, c: u64, guard: &RwLock<()>) -> Result<Vec<u64>> {
-        let mut rows: BTreeSet<u64> = levels_col(&self.base, c, guard)?.into_iter().collect();
+    pub fn col(&self, c: u64) -> Result<Vec<u64>> {
+        let mut rows: BTreeSet<u64> = levels_col(&self.base, c)?.into_iter().collect();
         self.apply_col_writes(c, &mut rows);
         Ok(rows.into_iter().collect())
     }
 }
 
 /// Row `r` of a published BOOL matrix, as column indices, via `vxm` with a one-hot vector
-/// over the `LOR_LAND_BOOL` semiring. The caller holds the database-wide guard.
+/// over the `LOR_LAND_BOOL` semiring. No lock is required.
 pub fn published_row(matrix: &PublishedMatrix<bool>, nrows: u64, ncols: u64, r: u64) -> Result<Vec<u64>> {
     let ctx = Context::new();
     let mut u = Vector::<bool>::new(&ctx, nrows)?;
@@ -1505,7 +1491,7 @@ pub fn published_row(matrix: &PublishedMatrix<bool>, nrows: u64, ncols: u64, r: 
 }
 
 /// Column `c` of a published BOOL matrix, as row indices, via `mxv` with a one-hot vector
-/// over the `LOR_LAND_BOOL` semiring. The caller holds the database-wide guard.
+/// over the `LOR_LAND_BOOL` semiring. No lock is required.
 pub fn published_column(matrix: &PublishedMatrix<bool>, nrows: u64, ncols: u64, c: u64) -> Result<Vec<u64>> {
     let ctx = Context::new();
     let mut u = Vector::<bool>::new(&ctx, ncols)?;
@@ -1810,13 +1796,12 @@ mod tests {
         let older = Arc::new(Level::from_csr(&csr(4, 1, &[(0, 1), (0, 2), (1, 2), (2, 0)], &[])).unwrap());
         let newer = Arc::new(Level::from_csr(&csr(4, 2, &[(1, 0)], &[(0, 1), (2, 0)])).unwrap());
         let levels = vec![newer, older];
-        let guard = RwLock::new(());
         assert_eq!(levels_row(&levels, 0), vec![2]);
         assert_eq!(levels_row(&levels, 1), vec![0, 2]);
         assert_eq!(levels_row(&levels, 2), Vec::<u64>::new());
-        assert_eq!(levels_col(&levels, 0, &guard).unwrap(), vec![1], "(2,0) shadowed, (1,0) present");
-        assert_eq!(levels_col(&levels, 1, &guard).unwrap(), Vec::<u64>::new(), "(0,1) shadowed");
-        assert_eq!(levels_col(&levels, 2, &guard).unwrap(), vec![0, 1]);
+        assert_eq!(levels_col(&levels, 0).unwrap(), vec![1], "(2,0) shadowed, (1,0) present");
+        assert_eq!(levels_col(&levels, 1).unwrap(), Vec::<u64>::new(), "(0,1) shadowed");
+        assert_eq!(levels_col(&levels, 2).unwrap(), vec![0, 1]);
         assert!(!levels_contain(&levels, 0, 1));
         assert!(levels_contain(&levels, 1, 0));
         assert_eq!(levels_entries(&levels, 4, 4), vec![(0, 2), (1, 0), (1, 2)]);
@@ -1872,12 +1857,11 @@ mod tests {
         let level = Level::<bool>::from_published(published, 1, dim, dim);
         let t = level.transpose_csr();
         assert_eq!(t.adds_pairs(), vec![(7, 5), (7, 4090), (4000, 5), (4095, 4095)]);
-        let guard = RwLock::new(());
         let levels = vec![Arc::new(level)];
-        assert_eq!(levels_col(&levels, 7, &guard).unwrap(), vec![5, 4090]);
-        assert_eq!(levels_col(&levels, 4000, &guard).unwrap(), vec![5]);
-        assert_eq!(levels_col(&levels, 0, &guard).unwrap(), Vec::<u64>::new());
-        assert_eq!(levels_col_mxv(&levels, 7, &guard).unwrap(), vec![5, 4090]);
+        assert_eq!(levels_col(&levels, 7).unwrap(), vec![5, 4090]);
+        assert_eq!(levels_col(&levels, 4000).unwrap(), vec![5]);
+        assert_eq!(levels_col(&levels, 0).unwrap(), Vec::<u64>::new());
+        assert_eq!(levels_col_mxv(&levels, 7).unwrap(), vec![5, 4090]);
     }
 
     /// A valued (`EdgeIdRaw`) level's transpose carries each entry's value with it.
@@ -1896,8 +1880,7 @@ mod tests {
             vec![(0, 1, EdgeIdRaw(11)), (2, 0, EdgeIdRaw(10)), (2, 1, EdgeIdRaw(12))]
         );
         assert_eq!(t.tomb_pairs(), vec![(1, 2)]);
-        let guard = RwLock::new(());
-        let tl = level.transposed(&guard).unwrap();
+        let tl = level.transposed().unwrap();
         assert_eq!(tl.adds_value(2, 1), Some(EdgeIdRaw(12)));
         assert_eq!(tl.adds_value(0, 1), Some(EdgeIdRaw(11)));
         assert!(tl.tombstones_contain(1, 2));
@@ -1911,20 +1894,19 @@ mod tests {
         let _serial = TRANSPOSE_TEST_LOCK.lock().unwrap();
         let level = Arc::new(Level::from_csr(&csr(4, 1, &[(0, 1), (0, 2), (1, 2), (2, 0)], &[])).unwrap());
         let levels = vec![Arc::clone(&level)];
-        let guard = RwLock::new(());
         assert!(!level.transpose_built());
         let _ = levels_row(&levels, 0);
         assert!(!level.transpose_built(), "a row read must not build a transpose");
-        assert_eq!(levels_col(&levels, 2, &guard).unwrap(), vec![0, 1]);
+        assert_eq!(levels_col(&levels, 2).unwrap(), vec![0, 1]);
         assert!(level.transpose_built());
         let first = level.transpose_if_built().unwrap();
         assert!(!first.transpose_built(), "no transpose-of-transpose");
         for c in 0..4 {
-            let _ = levels_col(&levels, c, &guard).unwrap();
+            let _ = levels_col(&levels, c).unwrap();
         }
         let again = level.transpose_if_built().unwrap();
         assert!(Arc::ptr_eq(&first, &again), "later reads must reuse the one built transpose");
-        assert!(Arc::ptr_eq(level.transposed(&guard).unwrap(), &first));
+        assert!(Arc::ptr_eq(level.transposed().unwrap(), &first));
         assert_eq!(Arc::strong_count(&first), 3, "held by the cache + our two clones, nothing else");
         // The transposed level is `ncols x nrows`, same epoch, same size.
         assert_eq!((first.nrows(), first.ncols(), first.epoch(), first.size()), (4, 4, 1, 4));
@@ -1937,7 +1919,6 @@ mod tests {
     /// snapshot-level oracles cover it end to end.
     #[test]
     fn levels_col_via_transpose_matches_levels_col_via_mxv_across_60_seeds() {
-        let guard = RwLock::new(());
         for seed in 0..60u64 {
             let mut rng = Lcg(0xD0_8000 ^ seed);
             let nrows = 4 + (rng.next() % 10);
@@ -1958,8 +1939,8 @@ mod tests {
             }
             for c in 0..ncols {
                 let expected: Vec<u64> = oracle.iter().filter(|(&(_, cc), &a)| a && cc == c).map(|(&(r, _), _)| r).collect();
-                let via_mxv = levels_col_mxv(&levels, c, &guard).unwrap();
-                let via_transpose = levels_col(&levels, c, &guard).unwrap();
+                let via_mxv = levels_col_mxv(&levels, c).unwrap();
+                let via_transpose = levels_col(&levels, c).unwrap();
                 assert_eq!(via_mxv, expected, "seed {seed} col {c}: mxv path vs oracle");
                 assert_eq!(via_transpose, expected, "seed {seed} col {c}: transpose path vs oracle");
             }
@@ -1976,15 +1957,14 @@ mod tests {
         let _serial = TRANSPOSE_TEST_LOCK.lock().unwrap();
         let level = Arc::new(Level::from_csr(&csr(4, 1, &[(0, 1), (3, 1)], &[])).unwrap());
         let levels = vec![Arc::clone(&level)];
-        let guard = RwLock::new(());
         assert!(transpose_cache_enabled());
         set_transpose_cache_enabled(false);
-        let r = levels_col(&levels, 1, &guard);
+        let r = levels_col(&levels, 1);
         let built = level.transpose_built();
         set_transpose_cache_enabled(true);
         assert_eq!(r.unwrap(), vec![0, 3]);
         assert!(!built, "opt-out must not build a transpose");
-        assert_eq!(levels_col(&levels, 1, &guard).unwrap(), vec![0, 3]);
+        assert_eq!(levels_col(&levels, 1).unwrap(), vec![0, 3]);
         assert!(level.transpose_built());
     }
 }
