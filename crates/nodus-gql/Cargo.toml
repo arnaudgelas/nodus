@@ -1,0 +1,15 @@
+[package]
+name = "nodus-gql"
+description = "v2 text language (D-31): a documented GQL-flavoured subset plus the hyperedge pattern extension, lowered onto the nodus facade's owned query builder. No GraphBLAS types in the API."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Only the public facade: its `QuerySpec` is the lowering target. No `graphblas*` crate and
+# no third-party dependency (the lexer and parser are hand-written).
+nodus = { path = "../nodus" }
+
+[lints]
+workspace = true

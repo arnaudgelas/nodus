@@ -139,3 +139,27 @@ actually funded. The concrete, useful next step if v2 work is ever taken up: a p
 this grammar sketch into `nodus-algo`'s existing `PlanOp`/`Query` builder calls — a
 translation layer, not a new execution engine, since every construct above already has a
 tested implementation to compile down to.
+
+## 7. Implementation record (`crates/nodus-gql`)
+
+A first implementation now exists as a separate crate (lexer, parser, AST, binder lowering
+onto the facade's `QuerySpec`/`HyperEdgeQuery`; hand-written, no new dependencies, no GraphBLAS
+types). Tests: `crates/nodus-gql/tests/golden_gql.rs` (golden queries GQ-01..14, 16, 18..20 plus
+the section 3 `Sale` example, checked against the documented answers and an independent naive
+evaluator).
+
+Deviations from the sketch in section 2: `[:a|b]` multi-relation hops; `*`, `*n`, `*..m`
+variable-length forms; `IS [NOT] NULL` and `<>` predicates (the engine's four forms; `<`/`>` are
+refused); an optional hyperedge variable `h` (`RETURN h | COUNT(h) | h.role`); a trailing node
+on a hyperedge hop is a co-membership step (`USING MATRIX [BUDGET n]` selects the guarded form);
+`LIMIT`. A hyperedge constraint pattern is `(x) =[..]=`; role variables must each be the
+terminal of a pattern, and at most one may denote several vertices.
+
+Filter-before-expand is enforced by scope: each `WHERE` predicate is emitted right after the
+node that binds its variable, every emitted step carries an `Origin`, and `verify_scopes`
+rejects any filter ordered after a hop out of its variable.
+
+Gaps: no union (GQ-15) or `or_role` (GQ-17), no `Collect` bridge (GQ-23), no analytics kernels
+(GQ-22/24), no edge identity (GQ-21), no ordered predicates, no multi-variable `RETURN` over
+vertex patterns (a join), no statistics or cost-based reordering (source order only), no
+`OPTIONAL MATCH`/aggregation beyond `COUNT`. Python surface not wired.

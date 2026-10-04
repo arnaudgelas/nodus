@@ -8,6 +8,7 @@ members = [
     "crates/nodus-store",
     "crates/nodus-algo",
     "crates/nodus",
+    "crates/nodus-gql",
     "crates/nodus-py",
     "crates/nodus-bench",
 ]
