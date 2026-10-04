@@ -325,14 +325,14 @@ SHA is that tag's commit and the toolchain is passed as an input). Expect first-
 - `ci.yml`: `test` (x86-64 gcc and clang, aarch64 gcc, macOS arm64; each with `GRAPHBLAS_OPENMP`
   on and off; build, clippy, tests parallel and serial), `deny`, `bindings`, `miri`
   (`ci/miri.sh`, the exact filters of `docs/unsafe-audit.md` 8.2), `asan` (`ci/sanitizers.sh`, on
-  aarch64 Linux; macOS/x86-64 ASan and TSan stay in `concurrency.yml`). Clippy gates on errors
-  only (baseline warnings, 33.7). UBSan is **absent**: the sanitizer plumbing knows `thread` and
-  `address` only. The bindings test is skipped in the `test` legs and gated in its own job
+  aarch64 Linux; macOS/x86-64 ASan and TSan stay in `concurrency.yml`). Clippy gates on `-D warnings` following the warning cleanup. `ubsan` adds
+  vendored-C undefined-behaviour checks on macOS arm64 and both Linux architectures, OpenMP
+  on and off (requiring the sanitizer support from `lane/ubsan-clippy`). The bindings test is skipped in the `test` legs and gated in its own job
   (macOS gates; Linux informational) because bindgen output is not known to be platform-stable.
   A `geiger` job (`ci/geiger.sh`, baseline `ci/geiger-baseline.json`) fails if the `nodus`
   facade gains `unsafe` or `nodus-algo` exceeds its baseline (9 unsafe expressions, the one
-  block in `expand_rows.rs`; `unsafe-audit.md` 8.3 predates it and shows 0). Once
-  `lane/ubsan-clippy` lands, flip the `Clippy` step to `-D warnings`.
+  block in `expand_rows.rs`; `unsafe-audit.md` 8.3 predates it and shows 0). The default Linux wheel also exercises CPU PyTorch in both import orders;
+  these workflow additions remain unrun. Dependabot proposes weekly action SHA updates.
 - `wheels.yml`: manylinux_2_28 x86_64 and aarch64 (native runners), `scripts/manylinux-build.sh`
   -> `scripts/build-wheel.sh` (`maturin --auditwheel=repair`, then an ELF check that every
   `DT_NEEDED` is a manylinux system library or inside `nodus.libs/`, no build-tree RPATH, libgomp

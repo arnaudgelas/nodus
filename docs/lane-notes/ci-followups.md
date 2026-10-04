@@ -54,3 +54,29 @@ the geiger job's apt/cache steps; `ubuntu-24.04-arm` label.
 - Linux-PyTorch/libgomp coexistence with the ON wheel: unmeasured. macOS ON wheel: not built in CI.
 - Refresh `unsafe-audit.md` 8.3 (nodus-algo count).
 - UBSan; hazard-probes/test overlap (from lane/ci) unchanged.
+
+## Swarm integration follow-up (2026-10-04)
+
+Wired Clippy `-D warnings` and a six-leg UBSan matrix, contingent on integration of
+`lane/ubsan-clippy`. Added weekly Dependabot updates for action SHA pins. Enabled
+engine CI on `lane/final` and `integration/**`; wheels now run for every PR because
+all engine crates and lockfile changes affect the Python extension.
+
+Static first-run fixes: Linux concurrency jobs install CMake/libclang/Clang/libomp;
+TSan selects Clang and uses Darwin dynamic-lookup linker flags only on macOS (ELF
+shared-library references resolve against the executable runtime). Standalone CMake
+compiler/OpenMP probes keep their own runtime; only shared-library links suppress it. Hazard suites
+skip the platform-dependent binding snapshot, which remains gated in its own job,
+and use the lockfile. Concurrency uses read-only permissions, cancel groups, and
+failure-log artifacts. Host auditwheel installs into a venv to avoid PEP 668.
+
+Default OFF Linux wheel adds CPU PyTorch coexistence checks in both import orders,
+with actual tensor and graph work plus mapped-runtime checks. The ON wheel is still
+unmeasured and is not advertised as PyTorch-safe. Artifact download layout remains
+unobserved on a runner. No Linux build, wheel build, or runner job was executed.
+
+Validation for this follow-up: actionlint and shellcheck on the modified scripts;
+Rust build-script parse/format inspection only, avoiding large builds on this disk.
+The original branch has pre-existing rustfmt differences; formatting was not swept.
+Unsafe audit remains outside this lane: parent must refresh stale nodus-algo counts
+and reader-race/guard conclusions against the integrated tree.

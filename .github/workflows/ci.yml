@@ -7,7 +7,7 @@ name: ci
 
 on:
   push:
-    branches: [main, v0-engine]
+    branches: [main, v0-engine, lane/final, integration/**]
   pull_request:
   workflow_dispatch:
 
@@ -85,10 +85,9 @@ jobs:
 
       - name: Build
         run: cargo build --workspace --all-targets --locked
-      # clippy at its baseline: the workspace carries known warnings (07 sec. 4 / status
-      # 33.7), so this gates on errors, not on `-D warnings`. See ci/README.md.
+      # The warning cleanup is integrated alongside this gate.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # `generated_bindings_match_committed_snapshot` is skipped here and gated by the
       # dedicated `bindings` job: its output depends on libclang + platform headers, so it
       # is only meaningful against the platform the snapshot was committed from.
@@ -197,6 +196,39 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: asan-${{ matrix.os }}-${{ matrix.omp }}
+          path: target-san-out/
+          retention-days: 7
+
+  # UBSan instruments the vendored C; Rust has no equivalent undefined sanitizer.
+  ubsan:
+    name: UBSan (${{ matrix.os }}, openmp ${{ matrix.omp }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-14]
+        omp: ["on", "off"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: false
+      - run: git submodule update --init --depth 1 vendor/GraphBLAS
+      - name: Install packages (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev clang libomp-dev
+      - name: Install libomp (macOS)
+        if: runner.os == 'macOS' && matrix.omp == 'on'
+        run: brew install libomp
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: stable
+      - run: ci/sanitizers.sh undefined "${{ matrix.omp }}"
+      - name: Upload sanitizer logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ubsan-${{ matrix.os }}-${{ matrix.omp }}
           path: target-san-out/
           retention-days: 7
 

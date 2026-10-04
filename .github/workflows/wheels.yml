@@ -19,12 +19,6 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths:
-      - ".github/workflows/wheels.yml"
-      - "scripts/build-wheel.sh"
-      - "scripts/manylinux-build.sh"
-      - "ci/wheel-smoke.sh"
-      - "crates/nodus-py/**"
   workflow_dispatch:
 
 permissions:
@@ -67,8 +61,9 @@ jobs:
       - name: Show the repaired wheel
         run: |
           ls -l wheelhouse
-          python3 -m pip install --quiet auditwheel
-          auditwheel show wheelhouse/nodus-*.whl
+          python3 -m venv "$RUNNER_TEMP/auditwheel"
+          "$RUNNER_TEMP/auditwheel/bin/pip" install --quiet auditwheel
+          "$RUNNER_TEMP/auditwheel/bin/auditwheel" show wheelhouse/nodus-*.whl
 
       # Self-containment beyond the static check: import in images that have neither the
       # build toolchain nor an OpenMP runtime. python:3.9-slim is the abi3 floor.
@@ -78,7 +73,9 @@ jobs:
             -e EXPECT_OPENMP="${{ matrix.omp }}" \
             python:3.9-slim \
             ci/wheel-smoke.sh "$(ls wheelhouse/nodus-*.whl)" python3
-      - name: Import smoke test on the bare runner (python 3.12)
+      - name: Import smoke test and default-wheel PyTorch coexistence on the bare runner (python 3.12)
+        env:
+          CHECK_TORCH: ${{ matrix.omp == 'off' && '1' || '0' }}
         run: |
           EXPECT_OPENMP="${{ matrix.omp }}" ci/wheel-smoke.sh "$(ls wheelhouse/nodus-*.whl)" python3
 

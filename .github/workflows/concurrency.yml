@@ -6,9 +6,19 @@ name: concurrency
 
 on:
   push:
-    branches: [main, v0-engine]
+    branches: [main, v0-engine, lane/final, integration/**]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: concurrency-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   hazard-probes:
@@ -33,6 +43,10 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev clang libomp-dev
+
       - name: Install libomp (macOS)
         if: runner.os == 'macOS'
         run: brew install libomp
@@ -48,6 +62,10 @@ jobs:
     name: ASan / TSan (${{ matrix.os }}, ${{ matrix.san }}, OpenMP ${{ matrix.omp }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    env:
+      # TSan C instrumentation shares rustc's LLVM runtime, so use Clang.
+      CC: clang
+      CXX: clang++
     strategy:
       fail-fast: false
       matrix:
@@ -61,8 +79,19 @@ jobs:
         with:
           toolchain: nightly
           components: rust-src   # -Zbuild-std needs it
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev clang libomp-dev
+
       - name: Install libomp (macOS)
         if: runner.os == 'macOS'
         run: brew install libomp
       - name: Sanitizer run over the unguarded probes and the core concurrency tests
         run: ci/sanitizers.sh "${{ matrix.san }}" "${{ matrix.omp }}"
+      - name: Upload sanitizer logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sanitizer-${{ matrix.os }}-${{ matrix.san }}-${{ matrix.omp }}
+          path: target-san-out/
+          retention-days: 7

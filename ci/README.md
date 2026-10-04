@@ -12,7 +12,7 @@ OpenMP-on needs `brew install libomp` (macOS) or `libgomp`/`libomp-dev` (Linux).
 
 | Workflow / job | What it gates | Run locally |
 |---|---|---|
-| `ci.yml` / `test` (8 legs: x86-64 gcc, x86-64 clang, aarch64 gcc, macOS arm64; each OpenMP on+off) | the workspace builds, `cargo clippy` has no errors (warnings are baseline, not gated), the whole suite passes parallel and `--test-threads=1` | `GRAPHBLAS_OPENMP=on cargo test --workspace` (and `-- --test-threads=1`); `CC=clang CXX=clang++` for the clang leg |
+| `ci.yml` / `test` (8 legs: x86-64 gcc, x86-64 clang, aarch64 gcc, macOS arm64; each OpenMP on+off) | the workspace builds, `cargo clippy -- -D warnings` is clean, the whole suite passes parallel and `--test-threads=1` | `GRAPHBLAS_OPENMP=on cargo test --workspace` (and `-- --test-threads=1`); `CC=clang CXX=clang++` for the clang leg |
 | `ci.yml` / `deny` | licences, advisories, bans, sources (T-002) | `cargo deny check` |
 | `ci.yml` / `bindings` | committed `graphblas-sys/src/bindings_generated.rs` equals freshly generated bindings (T-011); macOS gates, Linux informational | `cargo test -p graphblas-sys --test bindings_up_to_date`; regenerate with `GRAPHBLAS_SYS_UPDATE_BINDINGS=1 cargo build -p graphblas-sys` |
 | `ci.yml` / `miri` | UB in the pure-Rust code (68 tests; filters and the long-test exclusion in `docs/unsafe-audit.md` sec. 6 / 8.2). Miri cannot cover any FFI | `ci/miri.sh` (needs nightly + `miri`) |
@@ -21,12 +21,21 @@ OpenMP-on needs `brew install libomp` (macOS) or `libgomp`/`libomp-dev` (Linux).
 | `concurrency.yml` / `sanitizers` (pre-existing) | TSan and ASan, macOS + x86-64 Linux, OpenMP on+off (29.5 gate a) | `ci/sanitizers.sh thread on` etc. |
 | `wheels.yml` / `linux-wheel` | manylinux_2_28 wheel builds, `auditwheel repair`, static self-containment (`scripts/build-wheel.sh`), import + pytest in a clean `python:3.9-slim` and on the runner. OpenMP-off is the default artefact, on is opt-in | needs Docker: `docker run --rm -v "$PWD":/io -w /io quay.io/pypa/manylinux_2_28_x86_64 /io/scripts/manylinux-build.sh off /io/wheelhouse`, then `ci/wheel-smoke.sh wheelhouse/nodus-*.whl`. macOS: `scripts/build-wheel.sh` |
 
-Not covered: **UBSan** (`ci/sanitizers.sh` and `GRAPHBLAS_SANITIZE` only know `thread` and
-`address`; adding `undefined` needs a `build.rs` change, which is engine-crate territory),
-Windows (deferred, 07 sec. 4) and macOS ON wheels. `ci.yml`/`geiger` runs `ci/geiger.sh`
-(cleans the workspace first, full rebuild; `--update` rewrites `ci/geiger-baseline.json`);
-`wheels.yml`/`macos-wheel` and `distinct-names` cover the macOS OFF wheel and filename collisions.
-Clippy should flip to `-D warnings` once `lane/ubsan-clippy` lands.
+`ci.yml` / `ubsan` runs `ci/sanitizers.sh undefined on|off` on Linux x86-64,
+Linux aarch64 and macOS arm64. It instruments vendored C only; every unsuppressed
+UBSan report fails. The engine support and Clippy cleanup must be integrated from
+`lane/ubsan-clippy` before these gates can pass. Linux TSan uses Clang and ELF linker
+flags, sharing rustc's sanitizer runtime. No Linux execution has yet verified this.
+
+`ci.yml` / `geiger` runs `ci/geiger.sh` against the committed unsafe-expression budget.
+`wheels.yml` / `macos-wheel` and `distinct-names` cover the macOS OFF wheel and filename
+collisions. Every pull request triggers wheels because any engine crate can affect the
+extension. The Linux bare-runner OFF wheel additionally sets `CHECK_TORCH=1` to install
+CPU PyTorch, execute both import orders, and verify nodus introduces no OpenMP runtime.
+This does not establish coexistence for the opt-in ON wheel. GitHub Actions SHA updates
+are proposed weekly by Dependabot; no update PR has yet been observed.
+
+Not covered: Windows (deferred, design 07 sec. 4) and macOS ON wheels.
 
 ## Flaky by design
 

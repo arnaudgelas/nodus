@@ -73,4 +73,43 @@ if os.path.exists("/proc/self/maps"):
 PYEOF
 echo "== pytest crates/nodus-py/tests against the installed wheel"
 "$VENV/v/bin/python" -m pytest "$REPO_ROOT/crates/nodus-py/tests" -q -p no:cacheprovider
+# Exercise the default serial wheel alongside PyTorch in both import orders. This
+# check is opt-in because PyTorch is large and the Python 3.9 ABI floor need not
+# support the current PyTorch release. The Linux Python 3.12 runner enables it.
+if [ "${CHECK_TORCH:-0}" = 1 ]; then
+  [ "$EXPECT_OPENMP" = off ] || { echo "PyTorch coexistence gate requires the default OFF wheel" >&2; exit 2; }
+  "$VENV/v/bin/python" -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+  for order in nodus-first torch-first; do
+    "$VENV/v/bin/python" - "$order" <<'PYTORCH'
+import sys
+
+def runtimes():
+    with open("/proc/self/maps") as maps:
+        return {line.split()[-1] for line in maps
+                if any(name in line for name in ("libgomp", "libomp", "libiomp"))}
+
+if sys.argv[1] == "nodus-first":
+    import nodus
+    assert not runtimes(), "serial nodus loads an OpenMP runtime"
+    import torch
+else:
+    import torch
+    before = runtimes()
+    import nodus
+    assert runtimes() == before, "serial nodus adds an OpenMP runtime after torch"
+
+torch.set_num_threads(2)
+assert (torch.ones(4, 4) @ torch.ones(4, 4)).sum().item() == 64
+before = runtimes()
+db = nodus.Database()
+with db.write() as txn:
+    txn.declare_relation("edge")
+    a, b = txn.add_vertex(), txn.add_vertex()
+    txn.add_edge("edge", a, b)
+assert db.snapshot().neighbours_out("edge", a) == [b]
+assert runtimes() == before, "nodus graph work adds an OpenMP runtime"
+print("PyTorch coexistence:", sys.argv[1], "PASS")
+PYTORCH
+  done
+fi
 echo "wheel smoke: PASS"

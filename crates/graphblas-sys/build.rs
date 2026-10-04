@@ -300,8 +300,14 @@ fn link_vendored(manifest_dir: &PathBuf, _out_dir: &PathBuf) -> PathBuf {
         // C keeps Apple's own ASan runtime and the Rust side is left uninstrumented
         // instead (see `ci/sanitizers.sh`).
         let (cflags, ldflags) = if san == "thread" {
-            let c = format!("-fsanitize={san} -fno-sanitize-link-runtime -fno-omit-frame-pointer -g");
-            let l = format!("{c} -Wl,-undefined,dynamic_lookup");
+            let c = format!("-fsanitize={san} -fno-omit-frame-pointer -g");
+            // Mach-O needs explicit dynamic lookup; ELF permits unresolved shared
+            // library symbols, supplied by rustc's TSan runtime in the executable.
+            let l = if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+                format!("{c} -fno-sanitize-link-runtime -Wl,-undefined,dynamic_lookup")
+            } else {
+                format!("{c} -fno-sanitize-link-runtime")
+            };
             (c, l)
         } else {
             let c = format!("-fsanitize={san} -fno-omit-frame-pointer -g");
@@ -315,9 +321,11 @@ fn link_vendored(manifest_dir: &PathBuf, _out_dir: &PathBuf) -> PathBuf {
         // inherits these linker flags -- gfortran rejects `-fno-sanitize-link-runtime`
         // and the whole configure fails. GraphBLAS itself needs no Fortran.
         cfg.define("SUITESPARSE_USE_FORTRAN", "OFF");
+        // CMake compiler/OpenMP probes are executables and need their own runtime.
+        // Only the shared GraphBLAS library leaves TSan symbols for rustc to resolve.
         cfg.define("CMAKE_C_FLAGS", &cflags)
             .define("CMAKE_CXX_FLAGS", &cflags)
-            .define("CMAKE_EXE_LINKER_FLAGS", &ldflags)
+            .define("CMAKE_EXE_LINKER_FLAGS", &cflags)
             .define("CMAKE_SHARED_LINKER_FLAGS", &ldflags)
             .define("CMAKE_MODULE_LINKER_FLAGS", &ldflags);
     }
