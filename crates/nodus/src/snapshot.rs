@@ -313,8 +313,8 @@ impl Snapshot {
         crate::query::execute(&self.core, spec)
     }
 
-    /// Execute an owned [`JoinSpec`] (the form the Python builder produces): replays both
-    /// operands and makes the same [`RowQuery::join`] call a Rust caller would.
+    /// Execute an owned [`crate::JoinSpec`] (the form the Python builder produces): replays both
+    /// operands and makes the same [`crate::RowQuery::join`] call a Rust caller would.
     pub fn execute_join(&self, spec: &crate::JoinSpec) -> Result<crate::JoinedRows> {
         crate::query::execute_join(&self.core, spec)
     }

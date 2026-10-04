@@ -5,7 +5,7 @@
 //!
 //! A left row and a right row join iff both have a non-null value in their respective key
 //! columns and those values compare equal (after discriminant-preserving normalisation -- see
-//! [`JoinKey`]). A `Null` key never matches anything, not even another null. [`hash_join`] is
+//! `JoinKey`). A `Null` key never matches anything, not even another null. [`hash_join`] is
 //! the **inner** form (rows with no partner are dropped). [`hash_join_with`] adds the
 //! [`JoinKind::Left`], [`JoinKind::Right`] and [`JoinKind::Full`] outer forms: a row with no
 //! partner (including a row whose key is null) is still emitted, paired with a *padded* other

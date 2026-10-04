@@ -36,6 +36,11 @@ raw measurements. A parent rerun measured 18,497,711 bytes and 24.6 ms load at 1
 entries; timing differs under machine load. These are measurements of the recorded revisions,
 not a claim of end-to-end streaming load or a fixed throughput guarantee.
 
+Checkpoint save/load and garbage collection now use cross-process file locks. Metadata
+preflight rejects unsafe names and filename collisions; files are created without truncating
+existing data. Load rejects inode aliases and symlink traversal, including the snapshot root.
+Concurrency, crash sweeps and malformed metadata fixtures cover these protections.
+
 Independent review also fixed empty-state recovery dropping transaction zero; checkpoint
 watermark zero still correctly skips transaction zero. Inherited WriteTxn mutation/schema,
 commit, abort/drop now refuse use before accessing inherited locks; child-only refusal leaks
@@ -62,7 +67,26 @@ The opt-out is tested in isolation; real-fork and acquired Snapshot behavior rem
 
 ## Validation and cleanup
 
-Final local checks, checkpoint measurements, and branch/worktree counts will be recorded here.
+Final local validation on macOS using system SuiteSparse:GraphBLAS 10.5.1:
+
+- Workspace build and all 440 Rust tests passed; 9 deliberate/manual helpers were ignored.
+- All 97 Python tests and the Python guide example passed against the built extension.
+- Strict workspace Clippy and public Rustdoc passed. Actionlint, guide checks, cargo-deny
+  advisories/bans/licenses/sources, NOTICE verification and whitespace checks passed.
+- Miri passed all 6 selected CRC32C tests and all 20 selected log/record/segment/fsync tests.
+  The first combined run stopped at an unsupported macOS `fclonefileat` fixture operation;
+  replacing that test-only copy with read/write allowed the remaining 20 tests to pass.
+  This is pure-Rust coverage, not GraphBLAS FFI or checkpoint-lock Miri coverage.
+- The inherited-transaction fork opt-out test passed in an isolated environment.
+- Production checkpoint measurements are retained in `measurements/consolidation/`.
+
+Cleanup leaves **2 branches** (`main`, `phase-p-prototype`) and **1 worktree**. Starting
+inventory was 47 branches and 21 worktrees; the consolidation created 4 temporary branches
+and 3 temporary worktrees. All 49 removed branch refs and 23 removed worktrees were
+integrated or superseded; detached review heads have archive tags. The prototype retains
+unique historical experiments. `lane-notes/worktree-cleanup.json` records removed branch
+tips. Ignored real datasets remain in `data/real/`. No Git remote is configured, so these
+changes are committed locally.
 Historical gate records in `V0-SCAFFOLD-STATUS.md` remain evidence of those revisions, not a
 claim that every gate ran again on this consolidation. CI/runner, Linux and power-cut tests
 must not be represented as executed locally.

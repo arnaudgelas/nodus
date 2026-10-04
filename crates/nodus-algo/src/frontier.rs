@@ -367,7 +367,7 @@ impl Visited {
 /// buffers, and the per-row append buffer. Hoisted out of the traversal functions so a
 /// caller running many traversals (an analytics kernel, a benchmark, a batch of probes)
 /// allocates once, not once per call. Cost per call is proportional to the work done, never
-/// to the relation's capacity (see [`Visited`]).
+/// to the relation's capacity (see `Visited`).
 #[derive(Debug, Default)]
 pub struct Scratch {
     mask: Visited,

@@ -128,7 +128,7 @@ impl Log {
         &self.dir
     }
 
-    /// Appends `record` to the log: encode, write, durably flush ([`durable_flush`] —
+    /// Appends `record` to the log: encode, write, durably flush ([`crate::fsync::durable_flush`] —
     /// `F_FULLFSYNC` on macOS, plain `fsync` elsewhere), rolling over to a new segment
     /// first if the current one has already reached the configured size threshold.
     ///
@@ -560,7 +560,12 @@ mod tests {
             let segments = list_segments(&dir).unwrap();
             match mutation {
                 0 => {
-                    std::fs::copy(&segments[0].1, dir.join(segment_file_name(4))).unwrap();
+                    // Explicit byte copy keeps this corruption fixture portable under Miri.
+                    std::fs::write(
+                        dir.join(segment_file_name(4)),
+                        std::fs::read(&segments[0].1).unwrap(),
+                    )
+                    .unwrap();
                 }
                 1 => {
                     std::fs::remove_file(&segments[1].1).unwrap();

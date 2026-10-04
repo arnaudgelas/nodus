@@ -177,6 +177,41 @@
     {
       "branch": "worktree-agent-ae1c0709039ae9191",
       "head": "07e8630d42a7dbdfe541178e788d29037c15c93c"
+    },
+    {
+      "branch": "lane/final",
+      "head": "683eee05e0fd6e7a7ebf8d00fe0d4ace6c325f31"
+    },
+    {
+      "branch": "lane/log-crash",
+      "head": "e333c0994109c98a2d69828bd2fda6afa960a489"
+    },
+    {
+      "branch": "swarm/checkpoint-load",
+      "head": "188a3a899f8bd0e64ca08de805e612fb502d14b8"
+    },
+    {
+      "branch": "swarm/checkpoint-streaming",
+      "head": "ac2b298f241224f774c64bdc8d7188ae14a958dd"
+    },
+    {
+      "branch": "swarm/read-followups",
+      "head": "6994ea1c898cc52ef2fc5999f88fd945c6392fa5"
+    },
+    {
+      "branch": "integration/repository-consolidation",
+      "head": "same as main after consolidation"
     }
-  ]
+  ],
+  "final_branches": [
+    "main",
+    "phase-p-prototype"
+  ],
+  "final_worktrees": [
+    "/Users/arnaud/dev/nodus"
+  ],
+  "initial_branches": 47,
+  "initial_worktrees": 21,
+  "temporary_branches_created": 4,
+  "temporary_worktrees_created": 3
 }
