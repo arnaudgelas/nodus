@@ -146,12 +146,19 @@ mod tests {
             crc ^ 0xFFFF_FFFF
         }
         let buf: Vec<u8> = (0..64u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
-        let t = std::time::Instant::now();
-        let a = std::hint::black_box(bytewise(std::hint::black_box(&buf)));
-        let t1 = t.elapsed();
-        let t = std::time::Instant::now();
-        let b = std::hint::black_box(crc32c(std::hint::black_box(&buf)));
-        let t2 = t.elapsed();
+        // Best of 5: the box is often shared with other builds.
+        let best = |f: &dyn Fn(&[u8]) -> u32| {
+            (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    let r = std::hint::black_box(f(std::hint::black_box(&buf)));
+                    (t.elapsed(), r)
+                })
+                .min_by_key(|x| x.0)
+                .unwrap()
+        };
+        let (t1, a) = best(&bytewise);
+        let (t2, b) = best(&crc32c);
         assert_eq!(a, b);
         let mb = buf.len() as f64 / 1e6;
         eprintln!("bytewise {:.0} MB/s, slice-by-8 {:.0} MB/s", mb / t1.as_secs_f64(), mb / t2.as_secs_f64());
