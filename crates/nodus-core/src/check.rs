@@ -903,7 +903,7 @@ fn check_identified_side_tables(
 fn check_column(r: &mut CheckReport, obj: &str, col: &Column, snap: &Snapshot) {
     let verts = snap.vertex_allocator();
     let kind = col.kind();
-    for (idx, value) in col.iter_entries() {
+    for (idx, value) in col.iter_present() {
         if idx >= verts.slot_count() as u64 {
             r.push(
                 ViolationKind::DeadSlotReferenced,

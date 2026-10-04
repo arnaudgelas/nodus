@@ -162,7 +162,7 @@ impl<'s> Query<'s, VertexSet> {
                 vertices.insert(verts.id_from_index(idx));
             }
         } else {
-            for (idx, value) in col.iter_entries() {
+            for (idx, value) in col.iter_present() {
                 if predicate.matches(Some(&value)) {
                     vertices.insert(verts.id_from_index(idx));
                 }

@@ -270,13 +270,13 @@ pub fn predicate_mask(col: &Column, verts: &VertexSlotAllocator, slots: &[u64], 
 /// **T-031 over a whole column: the label-scan mask.** Every slot whose entry matches, in
 /// ascending slot order.
 ///
-/// `Column::iter_entries` yields only *valid* entries, so `IsNull` matches nothing here --
+/// `Column::iter_present` yields only *valid* entries, so `IsNull` matches nothing here --
 /// exactly as `Query::label_scan` has always behaved, since it iterates the same entries.
 /// The behaviour is preserved, not fixed, so the two paths stay each other's oracle.
 pub fn label_scan_slots(col: &Column, p: &Predicate) -> Vec<u64> {
     let c = CompiledPredicate::compile(p);
     let mut out = Vec::new();
-    for (idx, value) in col.iter_entries() {
+    for (idx, value) in col.iter_present() {
         if c.matches(Some(&value)) {
             out.push(idx);
         }

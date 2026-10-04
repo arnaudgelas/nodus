@@ -689,9 +689,8 @@ impl GraphBlasType for EdgeIdRaw {
         // this module (see the module doc comment -- `GrB_SECOND_UINT64` isn't in
         // `graphblas-sys`'s bindgen allow-list, which is off-limits to widen for T-021, so
         // there is no valid non-null `GrB_BinaryOp` this function *could* honestly return).
-        // Returning null is sound only because it's unreachable in practice; documented
-        // here rather than silently relied upon.
-        std::ptr::null_mut()
+        // Fail before reaching FFI if a new caller ever violates this invariant.
+        unreachable!("Matrix::<EdgeIdRaw>::build is never called by relation.rs")
     }
 
     unsafe fn matrix_set_element(matrix: ffi::GrB_Matrix, value: Self, row: u64, col: u64) -> ffi::GrB_Info {

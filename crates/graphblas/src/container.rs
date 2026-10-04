@@ -1097,6 +1097,8 @@ impl<T: GraphBlasType> PublishedMatrix<T> {
         // manually below) or `CsrArena::drop` (which would free the very
         // arrays this function is about to hand off to a new owner).
         let mut this = std::mem::ManuallyDrop::new(self);
+        // Do not introduce `?` or other early returns before the arena's `ptr::read`
+        // below: until that read, no owner will drop the arrays on an error path.
 
         // SAFETY: `this.matrix` is a valid, non-null `GrB_Matrix` created
         // by `publish`/a prior `unpublish`+`publish` cycle, not yet freed.
@@ -1209,47 +1211,34 @@ impl<T: GraphBlasType> Drop for PublishedMatrix<T> {
 /// `INT64` scalar (the plain `GrB_get`/`GrB_set` macros have no direct
 /// `int64` case for this global option).
 pub(crate) fn disable_hyper_hash_globally() -> Result<()> {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    static RESULT: std::sync::atomic::AtomicI32 =
-        std::sync::atomic::AtomicI32::new(ffi::GrB_Info::GrB_SUCCESS as i32);
-    ONCE.call_once(|| {
+    static RESULT: std::sync::OnceLock<ffi::GrB_Info> = std::sync::OnceLock::new();
+    let stored = *RESULT.get_or_init(|| {
         let mut scalar: ffi::GrB_Scalar = std::ptr::null_mut();
         // SAFETY: `scalar` is a valid out-pointer.
         let info = unsafe { ffi::GrB_Scalar_new(&mut scalar, ffi::GrB_INT64) };
         if info != ffi::GrB_Info::GrB_SUCCESS {
-            RESULT.store(info as i32, std::sync::atomic::Ordering::SeqCst);
-            return;
+            return info;
         }
         // SAFETY: `scalar` was just created with type `GrB_INT64`.
-        let info = unsafe { ffi::GrB_Scalar_setElement_INT64(scalar, 0) };
+        let mut info = unsafe { ffi::GrB_Scalar_setElement_INT64(scalar, 0) };
         if info == ffi::GrB_Info::GrB_SUCCESS {
             // SAFETY: `GrB_GLOBAL` is a process-lifetime built-in handle;
             // `scalar` is valid and holds an `INT64` value.
-            let info = unsafe {
+            info = unsafe {
                 ffi::GrB_Global_set_Scalar(
                     ffi::GrB_GLOBAL,
                     scalar,
                     ffi::GxB_Option_Field::GxB_HYPER_HASH as std::os::raw::c_int,
                 )
             };
-            RESULT.store(info as i32, std::sync::atomic::Ordering::SeqCst);
-        } else {
-            RESULT.store(info as i32, std::sync::atomic::Ordering::SeqCst);
         }
         // SAFETY: `scalar` is valid and no longer needed.
         unsafe {
             ffi::GrB_Scalar_free(&mut scalar);
         }
+        info
     });
-    let stored = RESULT.load(std::sync::atomic::Ordering::SeqCst);
-    if stored == ffi::GrB_Info::GrB_SUCCESS as i32 {
-        Ok(())
-    } else {
-        // SAFETY: `stored` was written from a real `GrB_Info` value above.
-        Err(crate::GraphBlasError(unsafe {
-            std::mem::transmute::<i32, ffi::GrB_Info>(stored)
-        }))
-    }
+    check(stored)
 }
 
 /// Publish an owned, mutable [`Matrix<T>`] as a read-only

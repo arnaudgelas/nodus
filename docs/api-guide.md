@@ -778,8 +778,8 @@ owned form is `JoinSpec` + `Snapshot::execute_join`. In Python, `Query.join(righ
 right_key, kind="inner")` returns a `Join` with `rows()` (`[{"left": row|None, "right": row|None}]`),
 `count()`, `left_columns()` and `right_columns()`; an unknown `kind`, an operand that never
 gathered, or a key that was not gathered raises `ValueError`. A join yields pairs, not a query, so
-it is terminal: it cannot be followed by `project` or `limit`, and `PlanOp::Join` records only the
-inner join.
+it is terminal: it cannot be followed by `project` or `limit`, and `PlanOp::Join` records the
+join kind and the right operand's nested plan.
 
 ```rust
 // Both operands must be row-valued (gathered); a join key must be a gathered column.

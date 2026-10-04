@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn join_and_intersect_carry_an_inspectable_nested_plan() {
         let right_plan = vec![PlanOp::FromVertices { count: 1 }, PlanOp::Gather { columns: vec!["k".into()] }];
-        let ops = vec![PlanOp::Join { left_key: "k".into(), right_key: "k".into(), right_plan: right_plan.clone() }];
+        let ops = vec![PlanOp::Join { kind: crate::join::JoinKind::Inner, left_key: "k".into(), right_key: "k".into(), right_plan: right_plan.clone() }];
         let plan = Plan::build(&ops);
         assert_eq!(plan.steps().len(), 1);
         let nested = plan.steps()[0].nested.as_ref().expect("join carries a nested plan");
