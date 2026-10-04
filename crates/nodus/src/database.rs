@@ -35,7 +35,22 @@ pub fn label_column(label: &str) -> String {
     format!("{LABEL_COLUMN_PREFIX}{label}")
 }
 
+/// S-01 fork guard, pure form: refuse when `owner != current` unless `allow` (the value of
+/// `NODUS_ALLOW_FORK`) is truthy. Same truthy set as the Python binding.
+fn fork_check(owner: u32, current: u32, allow: Option<&str>) -> Result<()> {
+    if owner == current || matches!(allow.map(str::trim), Some("1" | "on" | "true" | "yes")) {
+        return Ok(());
+    }
+    Err(Error::ForkUnsafe { owner, current })
+}
+
 struct Inner {
+    /// The pid that opened this database (S-01). Compared against the current pid on entry
+    /// to the fallible operations; opening a database in a forked child records the child's
+    /// pid, so open-after-fork is unaffected.
+    owner_pid: u32,
+    /// Where "the current pid" comes from; `std::process::id` outside tests.
+    pid_source: fn() -> u32,
     current: Mutex<Arc<CoreSnapshot>>,
     /// `true` while a [`WriteTxn`] is open. Paired with `writer_cv` so [`Database::write`]
     /// can block until the open transaction commits or drops.
@@ -69,6 +84,8 @@ impl Database {
     fn from_core(snapshot: CoreSnapshot, policy: CompactionPolicy, ctx: Context) -> Self {
         Database {
             inner: Arc::new(Inner {
+                owner_pid: std::process::id(),
+                pid_source: std::process::id,
                 current: Mutex::new(Arc::new(snapshot)),
                 writer_busy: Mutex::new(false),
                 writer_cv: Condvar::new(),
@@ -107,8 +124,9 @@ impl Database {
     /// Readers and an open [`WriteTxn`] are not blocked; the checkpoint is of the snapshot
     /// current when this is called.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<u64> {
+        self.check_fork()?;
         let store = CheckpointStore::open(path)?;
-        let snap = self.snapshot();
+        let snap = self.snapshot_unchecked();
         Ok(store.save(snap.core(), 0)?)
     }
 
@@ -122,9 +140,40 @@ impl Database {
         *self.inner.policy.lock().expect("policy lock poisoned") = policy;
     }
 
+    /// S-01: [`Error::ForkUnsafe`] if this process is not the one that opened the database
+    /// (it inherited the handle across `fork()`), unless `NODUS_ALLOW_FORK` is `1`/`on`/
+    /// `true`/`yes`. Opening a database in the child is fine and records the child's pid.
+    /// Checked by [`Database::save`], [`Database::try_write`], [`Database::try_snapshot`]
+    /// and (as a panic, since they cannot return an error) [`Database::write`],
+    /// [`Database::snapshot`] and [`Database::commit`] via `write`. A read-only handle
+    /// obtained before the fork (a [`Snapshot`]) is not itself guarded.
+    pub fn check_fork(&self) -> Result<()> {
+        let current = (self.inner.pid_source)();
+        if current == self.inner.owner_pid {
+            return Ok(());
+        }
+        fork_check(self.inner.owner_pid, current, std::env::var("NODUS_ALLOW_FORK").ok().as_deref())
+    }
+
+    /// Like [`Database::snapshot`] but returns [`Error::ForkUnsafe`] instead of panicking
+    /// when used from a forked child.
+    pub fn try_snapshot(&self) -> Result<Snapshot> {
+        self.check_fork()?;
+        Ok(self.snapshot_unchecked())
+    }
+
     /// The current snapshot. O(1) (an `Arc` clone); the returned handle never changes,
-    /// however many commits follow.
+    /// however many commits follow. Panics with the [`Error::ForkUnsafe`] message when used
+    /// from a forked child (see [`Database::check_fork`]; use [`Database::try_snapshot`] to
+    /// get the error instead).
     pub fn snapshot(&self) -> Snapshot {
+        if let Err(e) = self.check_fork() {
+            panic!("{e}");
+        }
+        self.snapshot_unchecked()
+    }
+
+    fn snapshot_unchecked(&self) -> Snapshot {
         let arc = Arc::clone(&self.inner.current.lock().expect("snapshot lock poisoned"));
         Snapshot::from_arc(arc)
     }
@@ -133,7 +182,13 @@ impl Database {
     /// database has committed or dropped. Use [`Database::try_write`] to fail instead of
     /// waiting (the Python binding does, so a transaction opened inside another on the same
     /// thread raises instead of deadlocking).
+    ///
+    /// Panics with the [`Error::ForkUnsafe`] message from a forked child (see
+    /// [`Database::check_fork`]); [`Database::try_write`] returns the error instead.
     pub fn write(&self) -> WriteTxn {
+        if let Err(e) = self.check_fork() {
+            panic!("{e}");
+        }
         let mut busy = self.inner.writer_busy.lock().expect("writer lock poisoned");
         while *busy {
             busy = self.inner.writer_cv.wait(busy).expect("writer lock poisoned");
@@ -145,6 +200,7 @@ impl Database {
 
     /// Begins a write transaction, or returns [`Error::WriterBusy`] if one is already open.
     pub fn try_write(&self) -> Result<WriteTxn> {
+        self.check_fork()?;
         let mut busy = self.inner.writer_busy.lock().expect("writer lock poisoned");
         if *busy {
             return Err(Error::WriterBusy);
@@ -154,8 +210,14 @@ impl Database {
         Ok(self.begin())
     }
 
+    /// [`Database::write`] that returns the fork error instead of panicking.
+    fn try_write_blocking(&self) -> Result<WriteTxn> {
+        self.check_fork()?;
+        Ok(self.write())
+    }
+
     fn begin(&self) -> WriteTxn {
-        let base = self.snapshot();
+        let base = self.snapshot_unchecked();
         let core = base.core();
         let structural: Vec<String> = core.structural_iter().map(|(n, _)| n.to_string()).collect();
         let identified: Vec<String> = core.identified_iter().map(|(n, _)| n.to_string()).collect();
@@ -177,7 +239,7 @@ impl Database {
     where
         F: FnOnce(&mut WriteTxn) -> Result<()>,
     {
-        let mut txn = self.write();
+        let mut txn = self.try_write_blocking()?;
         f(&mut txn)?;
         txn.commit()
     }
@@ -590,5 +652,58 @@ impl WriteTxn {
             }),
             None => Err(Error::UnknownName(name.to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod fork_guard_tests {
+    use super::*;
+
+    #[test]
+    fn pure_check_refuses_other_pid_unless_opted_out() {
+        assert!(fork_check(7, 7, None).is_ok());
+        assert!(matches!(fork_check(7, 8, None), Err(Error::ForkUnsafe { owner: 7, current: 8 })));
+        assert!(matches!(fork_check(7, 8, Some("0")), Err(Error::ForkUnsafe { .. })));
+        assert!(matches!(fork_check(7, 8, Some("")), Err(Error::ForkUnsafe { .. })));
+        for v in ["1", "on", "true", "yes", " 1 "] {
+            assert!(fork_check(7, 8, Some(v)).is_ok(), "{v:?}");
+        }
+    }
+
+    // A real fork needs `libc` (or `unsafe`), which this crate forbids; the pid source is
+    // injected instead. Tests assume NODUS_ALLOW_FORK is not set in the environment.
+    fn pretend_pid(db: &mut Database, pid: fn() -> u32) {
+        let inner = Arc::get_mut(&mut db.inner).expect("unique handle");
+        inner.pid_source = pid;
+    }
+
+    #[test]
+    fn database_operations_refuse_in_a_pretend_child() {
+        if std::env::var_os("NODUS_ALLOW_FORK").is_some() {
+            return;
+        }
+        let mut db = Database::open_in_memory();
+        db.commit(|t| t.declare_relation("r")).unwrap();
+        let dir = std::env::temp_dir().join(format!("nodus-forkguard-{}", std::process::id()));
+        // same pid: fine
+        db.try_write().unwrap().abort();
+        db.save(&dir).unwrap();
+
+        pretend_pid(&mut db, || std::process::id().wrapping_add(1));
+        assert!(matches!(db.check_fork(), Err(Error::ForkUnsafe { .. })));
+        assert!(matches!(db.try_write(), Err(Error::ForkUnsafe { .. })));
+        assert!(matches!(db.try_snapshot(), Err(Error::ForkUnsafe { .. })));
+        assert!(matches!(db.save(&dir), Err(Error::ForkUnsafe { .. })));
+        assert!(matches!(db.commit(|_| Ok(())), Err(Error::ForkUnsafe { .. })));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.snapshot())).is_err();
+        assert!(panicked);
+        // the refusal did not leave the writer lock held
+        pretend_pid(&mut db, std::process::id);
+        db.try_write().unwrap().abort();
+
+        // open-after-fork: a database opened by the child records the child's pid
+        let child = Database::open_in_memory();
+        child.try_snapshot().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

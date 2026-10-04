@@ -224,6 +224,21 @@ impl Bitset {
     }
 }
 
+/// Iterates the set bit positions (ascending) of one validity word.
+struct PresentBits(u64);
+
+impl Iterator for PresentBits {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        if self.0 == 0 {
+            return None;
+        }
+        let bit = self.0.trailing_zeros() as usize;
+        self.0 &= self.0 - 1;
+        Some(bit)
+    }
+}
+
 /// One chunk's typed backing storage, `CHUNK_SIZE` elements long regardless of variant.
 /// Which variant a chunk uses always matches its owning [`Column`]'s current [`ColumnKind`]
 /// at the time the chunk was allocated or last rewritten (widening/`Any`-conversion rewrite
@@ -495,7 +510,12 @@ impl Column {
         if !chunk.validity.get(offset) {
             return None;
         }
-        Some(match &chunk.data {
+        Some(self.value_in(chunk, offset))
+    }
+
+    /// The value stored at `offset` of `chunk`; the caller has checked the validity bit.
+    fn value_in(&self, chunk: &Chunk, offset: usize) -> Value {
+        match &chunk.data {
             ChunkStorage::Bool(a) => Value::Bool(a[offset]),
             ChunkStorage::I64(a) => Value::I64(a[offset]),
             ChunkStorage::F64(a) => Value::F64(a[offset]),
@@ -503,7 +523,7 @@ impl Column {
             ChunkStorage::Bytes(a) => Value::Bytes(a[offset].clone()),
             ChunkStorage::Timestamp(a) => Value::Timestamp(a[offset]),
             ChunkStorage::Any(a) => a[offset].clone(),
-        })
+        }
     }
 
     /// Writes `value` at raw slot index `idx` -- equivalent to
@@ -525,6 +545,26 @@ impl Column {
     pub fn iter_entries(&self) -> impl Iterator<Item = (u64, Value)> + '_ {
         let total = self.chunks.len() as u64 * CHUNK_SIZE as u64;
         (0..total).filter_map(move |idx| self.get(Slot::from_index(idx)).map(|v| (idx, v)))
+    }
+
+    /// Same `(slot index, value)` sequence as [`Self::iter_entries`] (ascending index, only
+    /// valid entries), but sparse-aware: unallocated chunks are skipped without a look, and
+    /// inside an allocated chunk the validity bitmap is scanned a 64-bit word at a time, so
+    /// the cost is O(allocated chunks * words per chunk + present entries) rather than one
+    /// `get` per allocated slot. A chunk is `2^16` slots = 1024 words; a column with one
+    /// value per chunk pays 1024 word tests per chunk instead of 65536 slot lookups.
+    pub fn iter_present(&self) -> impl Iterator<Item = (u64, Value)> + '_ {
+        self.chunks.iter().enumerate().flat_map(move |(ci, chunk)| {
+            let base = (ci as u64) << CHUNK_BITS;
+            chunk.iter().flat_map(move |chunk| {
+                chunk.validity.words.iter().enumerate().flat_map(move |(wi, &word)| {
+                    PresentBits(word).map(move |bit| {
+                        let offset = wi * 64 + bit;
+                        (base + offset as u64, self.value_in(chunk, offset))
+                    })
+                })
+            })
+        })
     }
 }
 
@@ -809,5 +849,70 @@ mod tests {
         for i in 0..N as usize {
             assert_eq!(col.get(ss[i]), model[i], "mismatch at slot index {i}");
         }
+    }
+
+    // ---- iter_present vs iter_entries ----
+
+    fn fill(col: &mut Column, rng: &mut Lcg, n_slots: u64, density_pct: usize, kind: u8) {
+        let ss = slots(n_slots);
+        for s in &ss {
+            if rng.next_below(100) < density_pct {
+                let v = match kind {
+                    0 => Value::I64(rng.next() as i64 % 1000),
+                    1 => Value::String(format!("s{}", rng.next_below(7))),
+                    _ => Value::Bool(rng.next().is_multiple_of(2)),
+                };
+                col.set(*s, v);
+            } else if rng.next_below(10) == 0 {
+                col.set(*s, Value::Null);
+            }
+        }
+    }
+
+    #[test]
+    fn iter_present_equals_iter_entries_on_random_sparse_and_dense_columns() {
+        let mut rng = Lcg(0x5EED_0000_0000_0042);
+        for (n_slots, density) in [(0u64, 50usize), (1, 100), (64, 50), (65, 3), (3_000, 100), (3_000, 30), (140_000, 1), (140_000, 0)] {
+            for kind in 0..3u8 {
+                let mut col = Column::new();
+                fill(&mut col, &mut rng, n_slots, density, kind);
+                let old: Vec<_> = col.iter_entries().collect();
+                let new: Vec<_> = col.iter_present().collect();
+                assert_eq!(old, new, "n={n_slots} density={density} kind={kind}");
+            }
+        }
+        // a hole of several empty chunks between populated ones
+        let mut col = Column::new();
+        col.set_at_index(5, Value::I64(1));
+        col.set_at_index(5 * CHUNK_SIZE as u64 + 63, Value::I64(2));
+        col.set_at_index(5 * CHUNK_SIZE as u64 + 64, Value::I64(3));
+        assert_eq!(col.iter_entries().collect::<Vec<_>>(), col.iter_present().collect::<Vec<_>>());
+        assert_eq!(col.iter_present().count(), 3);
+    }
+
+    /// Speed check on a sparse column (one entry per 2^16 slots over 400 chunks, plus a
+    /// cleared one); run with `cargo test -p nodus-core --release -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_iter_present_vs_iter_entries_sparse() {
+        let mut col = Column::new();
+        for c in 0..400u64 {
+            col.set_at_index(c * CHUNK_SIZE as u64 + 17, Value::I64(c as i64));
+        }
+        let reps = 5;
+        let t = std::time::Instant::now();
+        let mut a = 0;
+        for _ in 0..reps {
+            a += col.iter_entries().count();
+        }
+        let old = t.elapsed() / reps;
+        let t = std::time::Instant::now();
+        let mut b = 0;
+        for _ in 0..reps {
+            b += col.iter_present().count();
+        }
+        let new = t.elapsed() / reps;
+        assert_eq!(a, b);
+        println!("sparse 400 chunks/400 entries: iter_entries {old:?}, iter_present {new:?}, speedup {:.0}x", old.as_secs_f64() / new.as_secs_f64());
     }
 }

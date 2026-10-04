@@ -389,6 +389,23 @@ impl QuerySpec {
     }
 }
 
+/// An owned join of two row-valued [`QuerySpec`]s: what a binding builds for
+/// [`RowQuery::join`]. Run by [`crate::Snapshot::execute_join`], which replays both operands
+/// through the typed builder and then makes the very same `RowQuery::join` call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinSpec {
+    /// The left operand (must end row-valued).
+    pub left: QuerySpec,
+    /// The right operand (must end row-valued).
+    pub right: QuerySpec,
+    /// The left key column.
+    pub left_key: String,
+    /// The right key column.
+    pub right_key: String,
+    /// Inner, left, right or full outer.
+    pub kind: JoinKind,
+}
+
 /// The result of executing a [`QuerySpec`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryResult {
@@ -478,6 +495,15 @@ pub(crate) fn execute(snapshot: &CoreSnapshot, spec: &QuerySpec) -> Result<Query
             QueryResult { vertices, rows: Some(q.rows().to_vec()), plan: q.plan().to_vec() }
         }
     })
+}
+
+pub(crate) fn execute_join(snapshot: &CoreSnapshot, spec: &JoinSpec) -> Result<JoinedRows> {
+    let operand = |s: &QuerySpec| match run(snapshot, s)? {
+        State::R(q) => Ok(q),
+        State::V(_) => Err(crate::Error::UngatheredColumn("a join operand must end row-valued (gather first)".into())),
+    };
+    let (l, r) = (operand(&spec.left)?, operand(&spec.right)?);
+    l.join(&r, &spec.left_key, &spec.right_key, spec.kind)
 }
 
 /// Render a plan in D-28's executor-phase view (`Plan::build` + `pretty_print`).

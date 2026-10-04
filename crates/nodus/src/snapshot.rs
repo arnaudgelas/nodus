@@ -313,6 +313,12 @@ impl Snapshot {
         crate::query::execute(&self.core, spec)
     }
 
+    /// Execute an owned [`JoinSpec`] (the form the Python builder produces): replays both
+    /// operands and makes the same [`RowQuery::join`] call a Rust caller would.
+    pub fn execute_join(&self, spec: &crate::JoinSpec) -> Result<crate::JoinedRows> {
+        crate::query::execute_join(&self.core, spec)
+    }
+
     /// `Reach(sources, relations, min, max)` (D-29''): every vertex reachable by a walk of
     /// length in `min..=max` over the structural union of `relations`, deduplicated.
     pub fn reach(
