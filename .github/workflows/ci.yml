@@ -173,6 +173,9 @@ jobs:
     name: ASan (${{ matrix.os }}, openmp ${{ matrix.omp }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    env:
+      CC: clang
+      CXX: clang++
     strategy:
       fail-fast: false
       matrix:
@@ -185,7 +188,7 @@ jobs:
         with:
           submodules: false
       - run: git submodule update --init --depth 1 vendor/GraphBLAS
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev libomp-dev
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev clang libomp-dev
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
         with:
           toolchain: nightly
