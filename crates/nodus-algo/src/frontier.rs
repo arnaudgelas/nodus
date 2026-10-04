@@ -27,9 +27,8 @@
 //!   earlier iterations (a cycle legitimately re-enters), endpoints accumulate for every
 //!   `ℓ >= min`, and the result is deduplicated per endpoint. Per-step dedup uses a `Visited`
 //!   set (sparse table, dense bitmap when large) rather than a `HashSet`.
-//! - **`reach` unbounded**: the visited-mask closure, including `traversal::reach`'s
-//!   documented `min > 0` under-count edge case — reproduced, not silently fixed, because
-//!   these two paths are each other's oracle.
+//! - **`reach` unbounded**: exactly `min` unmasked WALK steps followed by the
+//!   visited-mask closure of that frontier, preserving longer walks through cycles.
 //! - **`min == 0`** contributes the sources themselves to the result.
 //!
 //! ## Two behavioural differences, stated rather than hidden
@@ -563,94 +562,82 @@ pub fn reach_slots(
     match max {
         MaxHops::Bounded(max_len) => {
             for step in 1..=max_len {
-                scratch.step.begin(cap);
-                let mut frontier = std::mem::take(&mut scratch.frontier);
-                let mut next = std::mem::take(&mut scratch.next);
-                next.clear();
-                let mut row = std::mem::take(&mut scratch.row);
-                let r = (|| -> Result<()> {
-                    for &v in &frontier {
-                        check_live(verts, v)?;
-                        row.clear();
-                        for e in exps {
-                            e.expand_slot(verts, v, &mut row)?;
-                        }
-                        for &w in &row {
-                            if scratch.step.insert(w) {
-                                next.push(w);
-                            }
-                        }
-                    }
-                    Ok(())
-                })();
-                scratch.row = row;
-                r?;
+                reach_step(exps, verts, cap, false, scratch)?;
                 if step >= min {
-                    for &w in &next {
+                    for &w in &scratch.frontier {
                         if scratch.result_mask.insert(w) {
                             scratch.result.push(w);
                         }
                     }
                 }
-                let done = next.is_empty();
-                std::mem::swap(&mut frontier, &mut next);
-                scratch.frontier = frontier;
-                scratch.next = next;
-                if done {
+                if scratch.frontier.is_empty() {
                     break;
                 }
             }
         }
         MaxHops::Unbounded => {
-            // The closure keeps ONE visited set across every hop (promoted to a dense bitmap
-            // once, when the frontier gets large, and never cleared mid-call). A new vertex is
-            // admitted by `mask.insert` alone: that already dedups within a step and against
-            // earlier steps, so the per-step dedup set (and its O(cap/64) clear every hop
-            // once dense) and the result mask are not needed -- a vertex enters `next` at most
-            // once over the whole call, hence `result` at most once. Sources are in `mask`
-            // up front, so they never re-enter (the documented `min > 0` under-count).
-            for &s in &scratch.frontier.clone() {
+            // A qualifying walk consists of exactly `min` steps, followed by any
+            // suffix. Do not mask visits in the prefix: cycles can revisit a seed.
+            for _ in 0..min {
+                reach_step(exps, verts, cap, false, scratch)?;
+                if scratch.frontier.is_empty() {
+                    return Ok(std::mem::take(&mut scratch.result));
+                }
+            }
+            scratch.result.clear();
+            scratch.result.extend_from_slice(&scratch.frontier);
+            for &s in &scratch.frontier {
                 scratch.mask.insert(s);
             }
-            let mut step = 0usize;
             loop {
-                step += 1;
-                let mut frontier = std::mem::take(&mut scratch.frontier);
-                let mut next = std::mem::take(&mut scratch.next);
-                next.clear();
-                let mut row = std::mem::take(&mut scratch.row);
-                let r = (|| -> Result<()> {
-                    for &v in &frontier {
-                        check_live(verts, v)?;
-                        row.clear();
-                        for e in exps {
-                            e.expand_slot(verts, v, &mut row)?;
-                        }
-                        for &w in &row {
-                            if scratch.mask.insert(w) {
-                                next.push(w);
-                            }
-                        }
-                    }
-                    Ok(())
-                })();
-                scratch.row = row;
-                r?;
-                if next.is_empty() {
-                    scratch.frontier = frontier;
-                    scratch.next = next;
+                reach_step(exps, verts, cap, true, scratch)?;
+                if scratch.frontier.is_empty() {
                     break;
                 }
-                if step >= min {
-                    scratch.result.extend_from_slice(&next);
-                }
-                std::mem::swap(&mut frontier, &mut next);
-                scratch.frontier = frontier;
-                scratch.next = next;
+                scratch.result.extend_from_slice(&scratch.frontier);
             }
         }
     }
     Ok(std::mem::take(&mut scratch.result))
+}
+
+// Expand one WALK frontier with per-step dedup, or one closure frontier with
+// persistent visited dedup. Keep the row/frontier buffers reusable in both phases.
+fn reach_step(
+    exps: &[Expander<'_>],
+    verts: &VertexSlotAllocator,
+    cap: u64,
+    closure: bool,
+    scratch: &mut Scratch,
+) -> Result<()> {
+    if !closure {
+        scratch.step.begin(cap);
+    }
+    let mut frontier = std::mem::take(&mut scratch.frontier);
+    let mut next = std::mem::take(&mut scratch.next);
+    next.clear();
+    let mut row = std::mem::take(&mut scratch.row);
+    let r = (|| -> Result<()> {
+        for &v in &frontier {
+            check_live(verts, v)?;
+            row.clear();
+            for e in exps {
+                e.expand_slot(verts, v, &mut row)?;
+            }
+            for &w in &row {
+                let fresh = if closure { scratch.mask.insert(w) } else { scratch.step.insert(w) };
+                if fresh {
+                    next.push(w);
+                }
+            }
+        }
+        Ok(())
+    })();
+    scratch.row = row;
+    std::mem::swap(&mut frontier, &mut next);
+    scratch.frontier = frontier;
+    scratch.next = next;
+    r
 }
 
 /// **One hop, slot space** — the frontier-expansion operator `Query::expand` compiles to.
