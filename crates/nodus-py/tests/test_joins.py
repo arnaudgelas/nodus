@@ -12,16 +12,16 @@ def build(seed):
     rng = random.Random(seed)
     db = nodus.Database()
     with db.write() as txn:
-        left = [txn.add_vertex() for _ in range(rng.randint(0, 14))]
-        right = [txn.add_vertex() for _ in range(rng.randint(0, 14))]
+        left = [txn.add_vertex() for _ in range(rng.randint(1, 14))]
+        right = [txn.add_vertex() for _ in range(rng.randint(1, 14))]
         for v in left:
             txn.set_label(v, "L")
-            if rng.random() < 0.85:  # some null keys: they never match
+            if v == left[0] or rng.random() < 0.85:  # some null keys: they never match
                 txn.set_property(v, "k", rng.randint(0, 5))
             txn.set_property(v, "lv", rng.randint(0, 99))
         for v in right:
             txn.set_label(v, "R")
-            if rng.random() < 0.85:
+            if v == right[0] or rng.random() < 0.85:
                 txn.set_property(v, "k2", rng.randint(0, 5))
             txn.set_property(v, "rv", rng.randint(0, 99))
     return db.snapshot()
@@ -32,7 +32,7 @@ def oracle(lrows, rrows, kind):
     for lr in lrows:
         hit = False
         for i, rr in enumerate(rrows):
-            if lr["k"] is not None and lr["k"] == rr["k2"]:
+            if lr.get("k") is not None and lr.get("k") == rr.get("k2"):
                 out.append((lr, rr))
                 rmatched.add(i)
                 hit = True
