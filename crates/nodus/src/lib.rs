@@ -101,7 +101,7 @@ pub use io::matrix_market::{
 };
 pub use query::{
     explain, BridgeKind, ComembershipForm, Direction, Executor, HyperEdgeQuery, MaxHops, Plan, PlanOp, PlanStep,
-    JoinKind, JoinedRow, JoinedRows, Predicate, QueryResult, QuerySource, QuerySpec, QueryStep, RoleOp, Row, RowQuery,
+    JoinKind, JoinSpec, JoinedRow, JoinedRows, Predicate, QueryResult, QuerySource, QuerySpec, QueryStep, RoleOp, Row, RowQuery,
     StepKind, VertexQuery,
 };
 pub use snapshot::{CsrView, Snapshot};

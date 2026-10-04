@@ -37,7 +37,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use nodus::{
-    ComembershipForm, CompactionPolicy, Direction, EdgeId, Error, MaxHops, QuerySpec, QueryStep, RelationKind, Value,
+    ComembershipForm, CompactionPolicy, Direction, EdgeId, Error, JoinKind, JoinSpec, MaxHops, QuerySpec, QueryStep, RelationKind, Value,
     VertexId,
 };
 
@@ -895,15 +895,19 @@ impl PySnapshot {
     }
 }
 
+fn row_to_py<'py>(py: Python<'py>, r: &nodus::Row) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("vertex", r.vertex.to_raw())?;
+    for (name, v) in &r.values {
+        d.set_item(name, value_to_py(py, v.clone())?)?;
+    }
+    Ok(d)
+}
+
 fn rows_to_py<'py>(py: Python<'py>, rows: &[nodus::Row]) -> PyResult<Bound<'py, PyList>> {
     let list = PyList::empty(py);
     for r in rows {
-        let d = PyDict::new(py);
-        d.set_item("vertex", r.vertex.to_raw())?;
-        for (name, v) in &r.values {
-            d.set_item(name, value_to_py(py, v.clone())?)?;
-        }
-        list.append(d)?;
+        list.append(row_to_py(py, r)?)?;
     }
     Ok(list)
 }
@@ -991,6 +995,34 @@ impl PyQuery {
         self.with(QueryStep::Collect)
     }
 
+    /// Hash join with `right` on `self.left_key == right.right_key`; both sides must end in
+    /// a `gather`. `kind` is `"inner"` (default), `"left"`, `"right"` or `"full"`. Returns a
+    /// `Join` (a terminal): `rows()` is `[{"left": row | None, "right": row | None}]`, a
+    /// `None` side meaning that side was padded. Replays through the facade's
+    /// `RowQuery::join`.
+    #[pyo3(signature = (right, left_key, right_key, kind="inner"))]
+    fn join(&self, right: &PyQuery, left_key: &str, right_key: &str, kind: &str) -> PyResult<PyJoin> {
+        let kind = match kind {
+            "inner" => JoinKind::Inner,
+            "left" => JoinKind::Left,
+            "right" => JoinKind::Right,
+            "full" => JoinKind::Full,
+            other => {
+                return Err(PyValueError::new_err(format!("kind must be 'inner', 'left', 'right' or 'full', got {other:?}")))
+            }
+        };
+        Ok(PyJoin {
+            snapshot: self.snapshot.clone(),
+            spec: JoinSpec {
+                left: self.spec.clone(),
+                right: right.spec.clone(),
+                left_key: left_key.to_string(),
+                right_key: right_key.to_string(),
+                kind,
+            },
+        })
+    }
+
     /// Run and return the vertex set (sorted ids).
     fn vertices(&self) -> PyResult<Vec<u64>> {
         Ok(raws(&self.run()?.vertices))
@@ -1022,6 +1054,54 @@ impl PyQuery {
 
     fn __repr__(&self) -> String {
         format!("Query({:?})", self.spec)
+    }
+}
+
+/// An owned join of two row-valued queries (`Query.join`). Terminals run it.
+#[pyclass(name = "Join", skip_from_py_object)]
+#[derive(Clone)]
+struct PyJoin {
+    snapshot: nodus::Snapshot,
+    spec: JoinSpec,
+}
+
+impl PyJoin {
+    fn run(&self) -> PyResult<nodus::JoinedRows> {
+        fork_guard()?;
+        self.snapshot.execute_join(&self.spec).py()
+    }
+}
+
+#[pymethods]
+impl PyJoin {
+    /// `[{"left": row | None, "right": row | None}]` in the engine's canonical order.
+    fn rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let res = self.run()?;
+        let list = PyList::empty(py);
+        for jr in res.rows() {
+            let d = PyDict::new(py);
+            d.set_item("left", jr.left.as_ref().map(|r| row_to_py(py, r)).transpose()?)?;
+            d.set_item("right", jr.right.as_ref().map(|r| row_to_py(py, r)).transpose()?)?;
+            list.append(d)?;
+        }
+        Ok(list)
+    }
+
+    fn count(&self) -> PyResult<usize> {
+        Ok(self.run()?.count())
+    }
+
+    /// The left input's columns (what a padded left row is all-`None` over).
+    fn left_columns(&self) -> PyResult<Vec<String>> {
+        Ok(self.run()?.left_columns().to_vec())
+    }
+
+    fn right_columns(&self) -> PyResult<Vec<String>> {
+        Ok(self.run()?.right_columns().to_vec())
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Join({:?})", self.spec)
     }
 }
 
@@ -1614,6 +1694,7 @@ fn nodus_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyWriteTxn>()?;
     m.add_class::<PySnapshot>()?;
     m.add_class::<PyQuery>()?;
+    m.add_class::<PyJoin>()?;
     m.add_class::<PyHyperEdgeQuery>()?;
     m.add_class::<PyCsrMatrix>()?;
     m.add_class::<PyLiveView>()?;
