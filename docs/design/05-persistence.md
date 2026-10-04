@@ -25,9 +25,10 @@ Rules:
 
 - **Streamed from container views.** Because published matrices are Rust-owned arrays
   (D-33''), the writer streams `Ap/Ah/Ai/Ax` straight to zstd-framed files with no
-  intermediate copy. Peak memory during save is tested (T-051). **Measured, and not what
-  was built** -- the writer materialises each relation's entry set and a fresh dense CSR
-  before writing; see section 1a.
+  intermediate copy. Peak memory during save is tested (T-051). **Current v2 implementation:**
+  two passes over newest-wins immutable rows stream dense Ap/Ai and incremental CRC32C
+  with per-row scratch and a fixed output buffer. It does not implement zstd or the
+  per-array split; see section 1a and `lane-notes/checkpoint-streaming.md`.
 - **No GraphBLAS serialized blobs.** The on-disk format is index and value arrays with a
   documented layout; it does not depend on `GxB_Matrix_serialize`'s internal format and
   survives GraphBLAS upgrades.
