@@ -4,6 +4,13 @@
 edit to `docs/PLAN.md` or `docs/design/*.md`.** Those remain authoritative; this file is
 for whoever reconciles this branch with the plan afterward.
 
+## Current state — repository consolidation (2026-10-04)
+
+This document is an append-only implementation history; older “not done” bullets can be
+superseded by later sections or the consolidation. Read [`REPOSITORY-STATUS.md`](REPOSITORY-STATUS.md)
+for current remaining work and local checks. All engine and follow-up lanes have been
+integrated into main; their original commits and measurements remain in its history.
+
 ## 0. Owner override of the Phase P funding gate — record this plainly
 
 `docs/PLAN.md` Part 0 requires **all five** of Phase P's exit criteria to be met before v0
@@ -7988,3 +7995,15 @@ snapshot test is gated in `bindings` (macOS) not the matrix; the ASan job covers
 **UBSan is not covered** (needs `build.rs` and `sanitizers.sh` changes). Open: run the workflows, pin
 actions to SHAs, distinct names for ON/OFF wheels before publishing, Linux PyTorch/libgomp coexistence
 (unmeasured), clippy baseline cleanup then `-D warnings`.
+
+## 48. Swarm consolidation (2026-10-04)
+
+Current tracker: `docs/REPOSITORY-STATUS.md`. Integrated the five outstanding follow-up lanes,
+exact WALK minimum-length semantics, sparse scans, explicit join kinds, safety F2–F5 cleanup,
+transaction-zero recovery, stricter log integrity, corrected CI sanitizer dispatch, streaming
+checkpoint save, direct validated structural/hyper CSR load, and inherited-transaction fork
+refusal. The checkpoint safety follow-up adds store operation exclusion and schema/file
+validation. Detailed evidence and limits are in the individual lane notes and current tracker.
+
+Historical single-run benchmarks and gate records above retain their original scope. They must not
+be read as newly-run final gates.

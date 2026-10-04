@@ -44,7 +44,7 @@ See [`docs/REPOSITORY-STATUS.md`](docs/REPOSITORY-STATUS.md) for current verific
 ## Python quick start
 
 The `nodus` Python module is built from `crates/nodus-py` with maturin. There is no
-published wheel. For a development install:
+published wheel. For a development install (Rust 1.89 or newer):
 
 ```sh
 git submodule update --init --depth 1 vendor/GraphBLAS

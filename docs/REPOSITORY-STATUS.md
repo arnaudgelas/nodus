@@ -26,7 +26,21 @@ The explicit owner override of the Phase P engineering gate remains in `V0-SCAFF
   with `archive/reader-gates` and `archive/checkpoint-audit` tags. Integrated commits remain
   reachable in main history. The throwaway prototype remains on `phase-p-prototype`.
 
-Checkpoint save/load improvements and final validation are recorded below when integrated.
+Checkpoint save now streams structural/hyper CSR, identified triples, sparse columns, catalog,
+and generation vectors with incremental CRC32C; v2 bytes are unchanged. The independently
+measured production 1M-entry structural save added 8,812 bytes of Rust heap. Direct validated
+CSR restoration bypasses mutable matrices/write-map rebuilds for structural/hyper relations.
+Three isolated release runs reduced structural transient heap from 79.25 MB to 18.50 MB,
+and hypergraph heap from 80.08 MB to 19.30 MB. See `lane-notes/checkpoint-direct-load.md` and
+raw measurements. A parent rerun measured 18,497,711 bytes and 24.6 ms load at 1M structural
+entries; timing differs under machine load. These are measurements of the recorded revisions,
+not a claim of end-to-end streaming load or a fixed throughput guarantee.
+
+Independent review also fixed empty-state recovery dropping transaction zero; checkpoint
+watermark zero still correctly skips transaction zero. Inherited WriteTxn mutation/schema,
+commit, abort/drop now refuse use before accessing inherited locks; child-only refusal leaks
+the inherited working state/Inner rather than destroying GraphBLAS objects in the child.
+The opt-out is tested in isolation; real-fork and acquired Snapshot behavior remain unverified.
 
 ## Important remaining work
 
@@ -41,7 +55,7 @@ Checkpoint save/load improvements and final validation are recorded below when i
 | Persistence | Detect missing final log segments | The current segment format has no durable expected-tail manifest/header chain, so deletion of a suffix cannot always be detected. Earlier torn segments are rejected without a repair path. |
 | Validation | LDBC SNB and remaining real-data probes | Multi-role/multi-level hypergraphs, full LiveJournal identified relations on a larger-memory host, concurrent-read scaling, SSSP/join performance and repeat measurements on a quiet machine. |
 | Performance | Hypergraph slot dedup and direct sorted-COO imports | Benchmark-local slot dedup is not yet an engine path. Imports still pay per-entry write-map overhead. |
-| API | Forked inherited snapshots/transactions | Database entry guards exist, but already-acquired Rust handles are not independently guarded; add real-fork process tests and settle the contract. |
+| API | Forked inherited snapshots | Database and inherited transaction entry guards exist. Already-acquired snapshots remain explicitly unguarded; add real-fork process tests and settle that contract. |
 | API | Scoped planner/statistics and indexes | Filter-before-expand is not mechanically enforced. Indexes remain deliberately deferred unless users need them. |
 | Interchange | Parquet and richer edge-property interchange | The evaluated Arrow tree conflicts with the licence allowlist. Reevaluate dependencies or explicitly change policy; CSV/MatrixMarket remain structural and HIF skips edge attrs. |
 | Data | Dataset provenance | Some benchmark source terms/provenance are unverified; inputs are preserved locally, not redistributed. |
