@@ -1377,9 +1377,13 @@ mod tests {
             write_u64(&mut bytes, 1).unwrap();
             write_u64_vec(&mut bytes, &ap).unwrap();
             write_u64_vec(&mut bytes, &ai).unwrap();
+            if path.exists() {
+                fs::remove_file(&path).unwrap();
+            }
             write_checked_stream(&path, |w| w.write_all(&bytes)).unwrap();
             assert!(matches!(read_bool_matrix(&path, 1, 3, 1 << 20), Err(CheckpointError::Corrupt(_))));
         }
+        fs::remove_file(&path).unwrap();
         let mut bytes = Vec::new();
         write_header(&mut bytes, MAGIC_BOOL_MATRIX, FORMAT_VERSION).unwrap();
         write_u64(&mut bytes, 1).unwrap();
