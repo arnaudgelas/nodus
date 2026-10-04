@@ -454,6 +454,13 @@ hyper roles must be nonempty and unique per relation. Generated filenames must b
 including after ASCII case folding (for case-insensitive volumes). Ambiguous hyper pairs
 such as `(a__b, c)` and `(a, b__c)` are rejected. Load applies the same validation before
 joining object paths. Accepted names keep their existing v2 filenames, including `@label:L`.
+Unicode names remain supported. Filesystem-specific aliases (such as composed/decomposed
+Unicode spellings on macOS) are caught by creating each data file exclusively: an existing
+filename fails the save instead of overwriting another relation. That failed checkpoint
+remains unpublished and the previous MANIFEST/checkpoint stays valid. Exact and ASCII case
+collisions are rejected in preflight; Unicode aliases may fail during the unpublished write.
+Loads also reject object files that alias the same file identity on Unix, and reject symlink
+object files/directories, preventing a forged catalog from reading another relation's data.
 
 `save(snapshot, watermark_txn_id)`:
 
