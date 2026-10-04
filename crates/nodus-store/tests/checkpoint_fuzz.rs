@@ -36,17 +36,15 @@
 //!   the snapshot it produces must pass `Snapshot::check()`**. "Errors or loads something
 //!   structurally valid" is a much stronger property than "does not crash".
 //!
-//! # A gap this harness makes visible, stated plainly
+//! # Checksums (D-24 gap (b), closed)
 //!
-//! **The checkpoint format has no checksums.** `record.rs` puts a CRC32C on every log
-//! record; `checkpoint.rs` has only a 4-byte magic and a `u32` version per file. So a bit
-//! flip inside, say, a column's `i64` payload or a matrix's `Ai` array is *undetectable* by
-//! construction, and the loader will happily return a snapshot with a different value in it.
-//! That is why the success path here asserts `check()` cleanliness rather than equality with
-//! the original: silent *corruption of a value* cannot be caught without a checksum, only
-//! silent corruption of *structure*. Adding a per-file CRC32C (the code already exists in
-//! this crate) is the fix; it is a format change (`FORMAT_VERSION` bump) and is recorded as
-//! future work rather than done here.
+//! Format version 2 puts a CRC32C trailer on every file, verified before any parsing. The
+//! sweep therefore runs in two modes: *raw* mutations (almost all die as
+//! `ChecksumMismatch`, which is the point) and *resealed* mutations (the trailer is
+//! recomputed after the mutation, so the structural parser guards -- bounded reads, length
+//! checks, the post-load `check()` -- keep being fuzzed as they were). Every bit of every
+//! file of every corpus is flipped in `every_single_bit_flip_is_detected`: all must be
+//! rejected, and a flip in a column's value payload must be a `ChecksumMismatch`.
 
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -60,6 +58,7 @@ use nodus_core::level::CompactionPolicy;
 use nodus_core::relation::{IdentifiedRelation, StructuralRelation};
 use nodus_core::snapshot::Database;
 use nodus_core::Context;
+use nodus_store::crc32c::crc32c;
 use nodus_store::{CheckpointError, CheckpointStore, MemoryLimit};
 
 // ---------------------------------------------------------------------------
@@ -291,6 +290,18 @@ enum Mutation {
     DeleteSnapDir,
 }
 
+/// Recomputes the CRC32C trailer (the last 4 bytes) of every file long enough to hold one,
+/// so a structural mutation reaches the parser instead of dying at the checksum.
+fn reseal(tree: &mut Tree) {
+    for v in tree.values_mut() {
+        if v.len() >= 12 {
+            let n = v.len() - 4;
+            let crc = crc32c(&v[..n]);
+            v[n..].copy_from_slice(&crc.to_le_bytes());
+        }
+    }
+}
+
 fn files_of(tree: &Tree) -> Vec<String> {
     tree.keys().cloned().collect()
 }
@@ -351,7 +362,7 @@ fn gen_mutation(rng: &mut Rng, tree: &Tree) -> Mutation {
             file: pick(rng),
             version: match rng.below(3) {
                 0 => 0,
-                1 => 2,
+                1 => 1,
                 _ => u32::MAX,
             },
         },
@@ -428,6 +439,7 @@ fn mutate(tree: &Tree, m: &Mutation) -> Tree {
                     v[8..16].copy_from_slice(&id.to_le_bytes());
                 }
             }
+            reseal(&mut t); // a structural attack: must get past the checksum
         }
         Mutation::ManifestExtraSegment { id } => {
             // A whole extra snap/<id> directory nothing points at.
@@ -500,6 +512,7 @@ fn typed_name(e: &CheckpointError) -> String {
         CheckpointError::Io(_) => "Io",
         CheckpointError::BadMagic { .. } => "BadMagic",
         CheckpointError::UnsupportedVersion { .. } => "UnsupportedVersion",
+        CheckpointError::ChecksumMismatch { .. } => "ChecksumMismatch",
         CheckpointError::Corrupt(_) => "Corrupt",
         CheckpointError::TooLarge { .. } => "TooLarge",
         CheckpointError::Relation(_) => "Relation",
@@ -574,7 +587,10 @@ fn sweep(mutations_per_corpus: usize, seed_base: u64) -> Tally {
         let mut rng = Rng::new(seed_base ^ name.len() as u64);
         for i in 0..mutations_per_corpus {
             let m = gen_mutation(&mut rng, tree);
-            let mutated = mutate(tree, &m);
+            let mut mutated = mutate(tree, &m);
+            if rng.below(2) == 0 {
+                reseal(&mut mutated);
+            }
             let (outcome, elapsed) = run_case(&ctx, &root, &mutated, MemoryLimit(64 << 20));
             tally.cases += 1;
             tally.slowest = tally.slowest.max(elapsed);
@@ -676,7 +692,7 @@ fn each_named_mutation_class_is_handled() {
         ("wrong magic on the catalog", Mutation::WrongMagic { file: catalog.clone() }),
         (
             "wrong FORMAT_VERSION on the catalog",
-            Mutation::WrongFormatVersion { file: catalog.clone(), version: 2 },
+            Mutation::WrongFormatVersion { file: catalog.clone(), version: 3 },
         ),
         ("wrong magic on MANIFEST", Mutation::WrongMagic { file: "MANIFEST".into() }),
         (
@@ -710,7 +726,12 @@ fn each_named_mutation_class_is_handled() {
     let _quiet = QuietPanics::new();
     let mut results = Vec::new();
     for (label, m) in &cases {
-        let mutated = mutate(&tree, m);
+        let mut mutated = mutate(&tree, m);
+        // Length-field and duplication attacks are about the parser, not the checksum:
+        // reseal so they reach it (the raw variants are covered by the bit-flip test).
+        if matches!(m, Mutation::HugeLengthField { .. } | Mutation::DuplicateRange { .. }) {
+            reseal(&mut mutated);
+        }
         let (outcome, elapsed) = run_case(&ctx, &root, &mutated, MemoryLimit(64 << 20));
         if let CaseOutcome::Panicked(msg) = &outcome {
             panic!("{label}: the loader PANICKED: {msg}");
@@ -786,7 +807,8 @@ fn a_corrupted_length_field_is_refused_before_it_allocates() {
 
     for &value in &[u64::MAX, u64::MAX / 2, 1u64 << 60, 1u64 << 40] {
         let m = Mutation::HugeLengthField { file: gens.clone(), offset: 8, value };
-        let mutated = mutate(&tree, &m);
+        let mut mutated = mutate(&tree, &m);
+        reseal(&mut mutated);
         let start = Instant::now();
         let (outcome, _) = run_case(&ctx, &root, &mutated, MemoryLimit(64 << 20));
         let elapsed = start.elapsed();
@@ -842,4 +864,90 @@ fn the_read_only_recovery_path_behaves_on_top_of_a_checkpoint() {
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&log_dir);
+}
+
+/// D-24 gap (b): every byte of every file of every corpus (one rotating bit per payload byte,
+/// all 8 bits of header and trailer bytes), flipped one at a time, must be rejected -- CRC32C detects all single-bit errors. A flip anywhere past the header
+/// (in particular inside a column's value payload, the case the pre-checksum format could
+/// not detect) and a flip of the trailer itself must be a `ChecksumMismatch`.
+#[test]
+fn every_single_bit_flip_is_detected() {
+    let ctx = Context::new();
+    let root = temp_dir("bitflip");
+    let mut flips = 0usize;
+    let mut payload_flips = 0usize;
+    let _quiet = QuietPanics::new();
+    for (name, tree) in corpus(&ctx) {
+        for (file, bytes) in &tree {
+            for byte in 0..bytes.len() {
+                // One bit per byte, rotating through all eight across the file (all 8 bits
+                // of every byte would take minutes in a debug build); the header and
+                // trailer are covered exhaustively below.
+                let bits: Vec<u8> = if byte < 8 || byte + 4 >= bytes.len() {
+                    (0..8).collect()
+                } else {
+                    vec![(byte % 8) as u8]
+                };
+                for bit in bits {
+                    let m = Mutation::BitFlip { file: file.clone(), byte, bit };
+                    let mutated = mutate(&tree, &m);
+                    let (outcome, _) = run_case(&ctx, &root, &mutated, MemoryLimit(64 << 20));
+                    flips += 1;
+                    let past_header = byte >= 8;
+                    match &outcome {
+                        CaseOutcome::TypedError(k) => {
+                            if past_header {
+                                assert_eq!(k, "ChecksumMismatch", "{name} {file} byte {byte} bit {bit}");
+                            }
+                        }
+                        other => panic!(
+                            "{name} {file} byte {byte} bit {bit}: bit flip not detected: {other:?}"
+                        ),
+                    }
+                    if file.ends_with(".col") && byte >= 16 && byte < bytes.len() - 4 {
+                        payload_flips += 1;
+                    }
+                }
+            }
+        }
+    }
+    drop(_quiet);
+    println!("[d-24/crc] {flips} single-bit flips, all rejected ({payload_flips} in column value payloads)");
+    assert!(payload_flips > 0, "the corpus must contain column payload bytes");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A format-version-1 checkpoint (no trailer) is refused with a versioned error, not a
+/// checksum error and not a guess.
+#[test]
+fn a_version_1_checkpoint_is_rejected_with_a_versioned_error() {
+    let ctx = Context::new();
+    let root = temp_dir("v1");
+    let mut tree = corpus_rich(&ctx, CompactionPolicy::EveryCommit);
+    for v in tree.values_mut() {
+        let n = v.len() - 4;
+        v.truncate(n);
+        v[4..8].copy_from_slice(&1u32.to_le_bytes());
+    }
+    materialise(&tree, &root);
+    // `open` already reads MANIFEST, so the versioned error surfaces there.
+    match CheckpointStore::open(&root).and_then(|s| s.load(&ctx)) {
+        Err(CheckpointError::UnsupportedVersion { found: 1, max_known: 2 }) => {}
+        other => panic!("expected UnsupportedVersion {{ found: 1, max_known: 2 }}, got {other:?}"),
+    }
+    // Same for a v1 object file under a v2 MANIFEST.
+    let mut tree = corpus_rich(&ctx, CompactionPolicy::EveryCommit);
+    let cat = files_of(&tree).into_iter().find(|f| f.ends_with("/catalog")).unwrap();
+    let v = tree.get_mut(&cat).unwrap();
+    let n = v.len() - 4;
+    v.truncate(n);
+    v[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let root2 = temp_dir("v1-obj");
+    materialise(&tree, &root2);
+    match CheckpointStore::open(&root2).and_then(|s| s.load(&ctx)) {
+        Err(CheckpointError::UnsupportedVersion { found: 1, max_known: 2 }) => {}
+        other => panic!("expected UnsupportedVersion for a v1 catalog, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root2);
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -125,7 +125,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use graphblas::Context;
@@ -137,7 +137,15 @@ use nodus_core::relation::{IdentifiedRelation, RelationError, StructuralRelation
 use nodus_core::snapshot::{Snapshot, SnapshotError, WorkingSnapshot};
 
 /// The only checkpoint format version this module can read or write.
-pub const FORMAT_VERSION: u32 = 1;
+///
+/// Version 2 (D-24 gap (b)) appends a 4-byte little-endian CRC32C trailer to every file,
+/// `MANIFEST` included, covering all preceding bytes of that file. Version 1 files (no
+/// trailer) are rejected with [`CheckpointError::UnsupportedVersion`]: no v1 checkpoint was
+/// ever deployed, so there is no migration path (`docs/format.md` §13).
+pub const FORMAT_VERSION: u32 = 2;
+
+/// Size of the CRC32C trailer closing every checkpoint file.
+const CRC_LEN: usize = 4;
 
 const MAGIC_MANIFEST: [u8; 4] = *b"NDCM";
 const MAGIC_CATALOG: [u8; 4] = *b"NDCT";
@@ -165,6 +173,16 @@ pub enum CheckpointError {
         found: u32,
         /// The highest version this build knows how to read ([`FORMAT_VERSION`]).
         max_known: u32,
+    },
+    /// A file's CRC32C trailer does not match its contents: a bit flip, torn write or other
+    /// corruption anywhere in the file. Reported before any parsing of the payload.
+    ChecksumMismatch {
+        /// Which file (path or `MANIFEST`).
+        what: String,
+        /// The checksum stored in the file's trailer.
+        stored: u32,
+        /// The checksum computed over the file's bytes.
+        computed: u32,
     },
     /// A file was structurally too short/inconsistent to decode (e.g. truncated mid-array).
     Corrupt(String),
@@ -198,6 +216,11 @@ impl fmt::Display for CheckpointError {
                 f,
                 "checkpoint file format version {found} is not supported (this build only \
                  knows versions up to {max_known})"
+            ),
+            CheckpointError::ChecksumMismatch { what, stored, computed } => write!(
+                f,
+                "checkpoint checksum mismatch in {what}: stored crc32c {stored:#010x}, \
+                 computed {computed:#010x}"
             ),
             CheckpointError::Corrupt(msg) => write!(f, "corrupt checkpoint file: {msg}"),
             CheckpointError::TooLarge { bytes, limit } => write!(
@@ -490,12 +513,12 @@ fn decode_csr(what: &str, ap: &[u64], ai: &[u64], ncols: u64) -> Result<Vec<(u64
 /// `PublishedStructuralRelation::entries` / `PublishedHyperRelation::role_entries` yield).
 fn write_bool_matrix(path: &Path, nrows: u64, pairs: Vec<(u64, u64)>) -> Result<()> {
     let (ap, ai) = build_csr(nrows, pairs);
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w: Vec<u8> = Vec::new();
     write_header(&mut w, MAGIC_BOOL_MATRIX, FORMAT_VERSION)?;
     write_u64(&mut w, nrows)?;
     write_u64_vec(&mut w, &ap)?;
     write_u64_vec(&mut w, &ai)?;
-    w.flush()?;
+    write_checked(path, w)?;
     Ok(())
 }
 
@@ -503,7 +526,7 @@ fn write_bool_matrix(path: &Path, nrows: u64, pairs: Vec<(u64, u64)>) -> Result<
 /// (already validated) catalog: a matrix image whose own `nrows` disagrees with the catalog
 /// is corrupt, not a `debug_assert!`.
 fn read_bool_matrix(path: &Path, expect_nrows: u64, ncols: u64, limit: u64) -> Result<Vec<(u64, u64)>> {
-    let bytes = read_file_bounded(path, limit)?;
+    let bytes = read_file_bounded(path, limit, MAGIC_BOOL_MATRIX)?;
     let mut r = Rd::new(&bytes, format!("matrix image {path:?}"));
     read_header(&mut r, MAGIC_BOOL_MATRIX)?;
     let nrows = read_u64(&mut r)?;
@@ -526,7 +549,7 @@ fn read_bool_matrix(path: &Path, expect_nrows: u64, ncols: u64, limit: u64) -> R
 
 fn write_identified_matrix(path: &Path, edges: impl Iterator<Item = (u64, u64, EdgeId)>) -> Result<()> {
     let triples: Vec<(u64, u64, u64)> = edges.map(|(s, t, e)| (s, t, e.to_raw())).collect();
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w: Vec<u8> = Vec::new();
     write_header(&mut w, MAGIC_IDENTIFIED, FORMAT_VERSION)?;
     write_u64(&mut w, triples.len() as u64)?;
     for (s, t, raw) in triples {
@@ -534,12 +557,12 @@ fn write_identified_matrix(path: &Path, edges: impl Iterator<Item = (u64, u64, E
         write_u64(&mut w, t)?;
         write_u64(&mut w, raw)?;
     }
-    w.flush()?;
+    write_checked(path, w)?;
     Ok(())
 }
 
 fn read_identified_matrix(path: &Path, capacity: u64, limit: u64) -> Result<Vec<(u64, u64, EdgeId)>> {
-    let bytes = read_file_bounded(path, limit)?;
+    let bytes = read_file_bounded(path, limit, MAGIC_IDENTIFIED)?;
     let mut r = Rd::new(&bytes, format!("identified image {path:?}"));
     read_header(&mut r, MAGIC_IDENTIFIED)?;
     let raw_n = read_u64(&mut r)?;
@@ -611,14 +634,14 @@ fn read_value(r: &mut Rd<'_>) -> Result<Value> {
 
 fn write_column(path: &Path, column: &Column) -> Result<()> {
     let entries: Vec<(u64, Value)> = column.iter_entries().collect();
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w: Vec<u8> = Vec::new();
     write_header(&mut w, MAGIC_COLUMN, FORMAT_VERSION)?;
     write_u64(&mut w, entries.len() as u64)?;
     for (idx, value) in &entries {
         write_u64(&mut w, *idx)?;
         write_value(&mut w, value)?;
     }
-    w.flush()?;
+    write_checked(path, w)?;
     Ok(())
 }
 
@@ -626,7 +649,7 @@ fn write_column(path: &Path, column: &Column) -> Result<()> {
 /// a slot the allocator never handed out is corrupt, and -- T-083 -- would otherwise make
 /// `Column::set_at_index` allocate chunks all the way out to that index.
 fn read_column(path: &Path, max_slot: u64, limit: u64) -> Result<Column> {
-    let bytes = read_file_bounded(path, limit)?;
+    let bytes = read_file_bounded(path, limit, MAGIC_COLUMN)?;
     let mut r = Rd::new(&bytes, format!("column {path:?}"));
     read_header(&mut r, MAGIC_COLUMN)?;
     let raw_n = read_u64(&mut r)?;
@@ -677,7 +700,7 @@ struct Catalog {
 }
 
 fn write_catalog(path: &Path, catalog: &Catalog) -> Result<()> {
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w: Vec<u8> = Vec::new();
     write_header(&mut w, MAGIC_CATALOG, FORMAT_VERSION)?;
 
     write_u64(&mut w, catalog.structural.len() as u64)?;
@@ -708,12 +731,12 @@ fn write_catalog(path: &Path, catalog: &Catalog) -> Result<()> {
         write_str(&mut w, name)?;
     }
 
-    w.flush()?;
+    write_checked(path, w)?;
     Ok(())
 }
 
 fn read_catalog(path: &Path, limit: u64) -> Result<Catalog> {
-    let bytes = read_file_bounded(path, limit)?;
+    let bytes = read_file_bounded(path, limit, MAGIC_CATALOG)?;
     let mut r = Rd::new(&bytes, format!("catalog {path:?}"));
     read_header(&mut r, MAGIC_CATALOG)?;
 
@@ -778,18 +801,18 @@ fn write_generations(
     vertices: &VertexSlotAllocator,
     edges: &EdgeSlotAllocator,
 ) -> Result<()> {
-    let mut w = BufWriter::new(File::create(path)?);
+    let mut w: Vec<u8> = Vec::new();
     write_header(&mut w, MAGIC_GENERATIONS, FORMAT_VERSION)?;
     write_u32_vec(&mut w, vertices.gens())?;
     write_u64_vec(&mut w, vertices.free_list())?;
     write_u32_vec(&mut w, edges.gens())?;
     write_u64_vec(&mut w, edges.free_list())?;
-    w.flush()?;
+    write_checked(path, w)?;
     Ok(())
 }
 
 fn read_generations(path: &Path, limit: u64) -> Result<(VertexSlotAllocator, EdgeSlotAllocator)> {
-    let bytes = read_file_bounded(path, limit)?;
+    let bytes = read_file_bounded(path, limit, MAGIC_GENERATIONS)?;
     let mut r = Rd::new(&bytes, format!("generations {path:?}"));
     read_header(&mut r, MAGIC_GENERATIONS)?;
     let v_gens = read_u32_vec(&mut r)?;
@@ -849,12 +872,36 @@ fn read_generations(path: &Path, limit: u64) -> Result<(VertexSlotAllocator, Edg
 /// Read a whole checkpoint file into memory, refusing anything over `limit`. T-083: this is
 /// the only place a checkpoint file's bytes enter the process, so it is the only place a
 /// memory bound has to be enforced.
-fn read_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+fn read_file_bounded(path: &Path, limit: u64, magic: [u8; 4]) -> Result<Vec<u8>> {
     let meta = fs::metadata(path)?;
     if meta.len() > limit {
         return Err(CheckpointError::TooLarge { bytes: meta.len(), limit });
     }
-    Ok(fs::read(path)?)
+    let mut bytes = fs::read(path)?;
+    // Verify before any parsing: the 8-byte header first (so an old or foreign file gets a
+    // versioned/magic error rather than a checksum one), then the CRC32C trailer over every
+    // preceding byte. Only after both pass does a caller see the payload.
+    let what = format!("{path:?}");
+    let mut r = Rd::new(&bytes, what.clone());
+    read_header(&mut r, magic)?;
+    if bytes.len() < 8 + CRC_LEN {
+        return Err(CheckpointError::Corrupt(format!("{what}: too short to hold a checksum trailer")));
+    }
+    let body_len = bytes.len() - CRC_LEN;
+    let stored = u32::from_le_bytes(bytes[body_len..].try_into().expect("4 bytes"));
+    let computed = crate::crc32c::crc32c(&bytes[..body_len]);
+    if stored != computed {
+        return Err(CheckpointError::ChecksumMismatch { what, stored, computed });
+    }
+    bytes.truncate(body_len);
+    Ok(bytes)
+}
+
+/// Appends the CRC32C trailer to `body` and writes the whole file.
+fn write_checked(path: &Path, mut body: Vec<u8>) -> io::Result<()> {
+    let crc = crate::crc32c::crc32c(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    fs::write(path, body)
 }
 
 /// Writes `content` to a temporary file in `dir` and atomically renames it to `final_name`
@@ -888,9 +935,13 @@ fn encode_manifest(data: ManifestData) -> Vec<u8> {
     write_header(&mut buf, MAGIC_MANIFEST, FORMAT_VERSION).expect("writing to a Vec cannot fail");
     write_u64(&mut buf, data.snapshot_id).expect("writing to a Vec cannot fail");
     write_u64(&mut buf, data.watermark_txn_id).expect("writing to a Vec cannot fail");
+    let crc = crate::crc32c::crc32c(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
     buf
 }
 
+/// Decodes an already CRC-verified, trailer-stripped `MANIFEST` body (see
+/// [`read_file_bounded`]).
 fn decode_manifest(bytes: &[u8]) -> Result<ManifestData> {
     let mut r = Rd::new(bytes, "MANIFEST");
     read_header(&mut r, MAGIC_MANIFEST)?;
@@ -972,8 +1023,8 @@ impl CheckpointStore {
         if !path.exists() {
             return Ok(None);
         }
-        // A 24-byte file; anything bigger is not a MANIFEST this build wrote.
-        let bytes = read_file_bounded(&path, 4096)?;
+        // A 28-byte file (24 + CRC32C trailer); anything bigger is not a MANIFEST this build wrote.
+        let bytes = read_file_bounded(&path, 4096, MAGIC_MANIFEST)?;
         Ok(Some(decode_manifest(&bytes)?))
     }
 
