@@ -24,6 +24,7 @@ fn create_matrix_set_elements_wait_and_check_nnz_via_raw_ffi() {
     // prove this is really the GraphBLAS library talking, not just the
     // safe wrapper's own accounting.
     let mut raw_nvals: u64 = 0;
+    // SAFETY: `m.as_raw()` is a live matrix handle and `raw_nvals` a valid out-pointer.
     let info = unsafe { ffi::GrB_Matrix_nvals(&mut raw_nvals, m.as_raw()) };
     assert_eq!(info, ffi::GrB_Info::GrB_SUCCESS);
     assert_eq!(raw_nvals, 4);

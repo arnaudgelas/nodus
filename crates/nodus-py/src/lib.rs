@@ -27,6 +27,10 @@
 //!   `FormatError` (or `HifError`) with the offending line number; nothing is written to the
 //!   database unless validation passed.
 
+// pyo3's `#[pyclass(from_py_object)]` expansion calls `.clone()` on `PyTimestamp`, which is `Copy`;
+// the lint fires at the attribute and cannot be allowed on the item.
+#![allow(clippy::clone_on_copy)]
+
 use std::collections::BTreeMap;
 
 use numpy::ndarray::ArrayView1;
