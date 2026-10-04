@@ -614,19 +614,31 @@ mod tests {
     /// its wall-clock total -- with a stated noise floor, because below it this ratio is not a
     /// measurement.
     ///
-    /// These are wall-clock assertions on a single sample. When the whole commit takes tens of
-    /// microseconds, one scheduler preemption inside the container-load section decides the ratio: the
-    /// same test then reports 5 % on an idle machine and 85 % on a loaded one, and it did fail
-    /// that way (1 run in 3 with other builds running; `V0-SCAFFOLD-STATUS.md` §36.5 saw the
-    /// same flake). A flaky assertion in the workspace suite keeps the §29.5 gate (b) CI job
-    /// red for reasons that have nothing to do with what it checks, so the floor is explicit:
-    /// **below `NOISE_FLOOR` the sample is reported and not asserted on**; at and above it the
-    /// assertion is real and unchanged. The scale tests, which is where the claim matters, run
-    /// far above the floor.
+    /// These are wall-clock assertions. When the whole commit takes tens of microseconds to a
+    /// few milliseconds, one scheduler preemption inside the container-load section decides the
+    /// ratio: the same test reports 5 % on an idle machine and 85 % on a loaded one, and it did
+    /// fail that way (1 run in 3 with other builds running; `V0-SCAFFOLD-STATUS.md` §36.5 saw
+    /// the same flake, and it recurred under parallel suites in the guard-removal lane).
+    ///
+    /// Two defences, neither of which weakens what is checked:
+    ///
+    /// 1. **Noise floor.** Below `NOISE_FLOOR` the sample is reported and not asserted on; at
+    ///    and above it the assertion is real. The scale tests, which is where the claim
+    ///    matters, run far above the floor.
+    /// 2. **Median of repeated measurements, not one sample.** `first` is the commit the test
+    ///    already made. If it satisfies `container_load < total / 2` that is accepted (a
+    ///    single sample can only be a false failure here, never a false pass of a real
+    ///    regression: a commit whose container load really is a majority fails every sample).
+    ///    If it does not, `resample` runs two more commits of the same kind (the caller
+    ///    supplies them, restoring comparable state) and the assertion requires the **median**
+    ///    ratio of the three to satisfy the same `< 1/2` threshold, i.e. a majority (2 of 3) of
+    ///    samples pass. The threshold (1/2) and the floor (5 ms) are unchanged from the
+    ///    single-sample version.
     fn assert_container_load_is_a_minority(
         container_load: std::time::Duration,
         total: std::time::Duration,
         what: &str,
+        mut resample: impl FnMut() -> (std::time::Duration, std::time::Duration),
     ) {
         /// Totals below this are dominated by scheduling noise on a loaded machine.
         ///
@@ -644,9 +656,20 @@ mod tests {
             );
             return;
         }
+        let passes = |cl: std::time::Duration, t: std::time::Duration| cl < t / 2;
+        if passes(container_load, total) {
+            return;
+        }
+        let mut samples = vec![(container_load, total)];
+        for _ in 0..2 {
+            samples.push(resample());
+        }
+        let ok = samples.iter().filter(|&&(cl, t)| passes(cl, t)).count();
+        println!("[timing] {what}: first sample failed the ratio; resampled: {samples:?} ({ok}/3 pass)");
         assert!(
-            container_load < total / 2,
-            "{what}: container_load {container_load:?} should be a minority of the {total:?} commit"
+            ok >= 2,
+            "{what}: container_load should be a minority of the commit in the median of 3 samples \
+             (container_load, total): {samples:?}"
         );
     }
     use super::*;
@@ -2608,7 +2631,7 @@ mod tests {
         // Single-edge add commit against the 10^5/10^6-edge relation.
         let a = ids[0];
         let b = ids[1];
-        let (add_total, add_stats) = {
+        let commit_add = || {
             let t = std::time::Instant::now();
             let st = db
                 .commit_with_stats(|w| {
@@ -2627,12 +2650,13 @@ mod tests {
                 .unwrap();
             (t.elapsed(), st)
         };
+        let (add_total, add_stats) = commit_add();
         let after_add = db.read();
         assert_eq!(after_add.structural("big").unwrap().levels().len(), 1);
         assert_eq!(after_add.structural("big").unwrap().levels()[0].adds_nnz(), edges + 1);
 
         // Single-edge delete commit.
-        let (del_total, del_stats) = {
+        let commit_del = || {
             let t = std::time::Instant::now();
             let st = db
                 .commit_with_stats(|w| {
@@ -2649,6 +2673,7 @@ mod tests {
                 .unwrap();
             (t.elapsed(), st)
         };
+        let (del_total, del_stats) = commit_del();
         let after_del = db.read();
         assert_eq!(after_del.structural("big").unwrap().levels()[0].adds_nnz(), edges);
         // The reader that pinned `after_add` still sees its own level.
@@ -2670,8 +2695,17 @@ mod tests {
         );
         // Structural sanity only: the O(1) container load must be a small
         // fraction of a commit that merges 10^5+ entries. Generous bound, not a benchmark.
-        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit");
-        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit");
+        // Resamplers (only run when the first sample fails the ratio): the same kind of commit
+        // again; a delete resample first adds an edge so there is one to delete.
+        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit", || {
+            let (t, st) = commit_add();
+            (st.container_load, t)
+        });
+        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit", || {
+            let _ = commit_add();
+            let (t, st) = commit_del();
+            (st.container_load, t)
+        });
     }
 
     /// **Informational, not a hard assertion (§25):** the same measurement for an
@@ -2715,7 +2749,7 @@ mod tests {
         let pairs = snap0.identified("big").unwrap().levels()[0].adds_nnz();
         assert_eq!(snap0.identified("big").unwrap().edges().count() as u64, n);
         let (a, b) = (ids[0], ids[1]);
-        let (add_total, add_stats, added) = {
+        let commit_add = |b: crate::id::VertexId| {
             let t = std::time::Instant::now();
             let mut added = None;
             let st = db
@@ -2729,10 +2763,7 @@ mod tests {
                 .unwrap();
             (t.elapsed(), st, added.unwrap())
         };
-        let after_add = db.read();
-        assert_eq!(after_add.identified("big").unwrap().edges().count() as u64, n + 1);
-        assert_eq!(after_add.identified("big").unwrap().matrix_representative(after_add.vertex_allocator(), a, b).unwrap(), Some(added));
-        let (del_total, del_stats) = {
+        let commit_del = |b: VertexId, added| {
             let t = std::time::Instant::now();
             let st = db
                 .commit_with_stats(|w| {
@@ -2743,6 +2774,11 @@ mod tests {
                 .unwrap();
             (t.elapsed(), st)
         };
+        let (add_total, add_stats, added) = commit_add(b);
+        let after_add = db.read();
+        assert_eq!(after_add.identified("big").unwrap().edges().count() as u64, n + 1);
+        assert_eq!(after_add.identified("big").unwrap().matrix_representative(after_add.vertex_allocator(), a, b).unwrap(), Some(added));
+        let (del_total, del_stats) = commit_del(b, added);
         let after_del = db.read();
         assert_eq!(after_del.identified("big").unwrap().edges().count() as u64, n);
         assert_eq!(after_add.identified("big").unwrap().edges().count() as u64, n + 1, "pinned snapshot unchanged");
@@ -2759,8 +2795,23 @@ mod tests {
             "[timing/identified] single-edge REMOVE commit @ edges={}: total={del_total:?} merge+copy+tables(rust_build)={:?} container_load={:?} ({:.3}% of total)",
             n + 1, del_stats.rust_build, del_stats.container_load, pct(del_stats.container_load, del_total)
         );
-        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit");
-        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit");
+        // Resamples (only if the first sample fails the ratio): the same kind of commit on a
+        // fresh vertex pair; a delete resample first adds the edge it then deletes.
+        let next = std::cell::Cell::new(2usize);
+        let fresh = || {
+            next.set(next.get() + 1);
+            ids[next.get()]
+        };
+        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit", || {
+            let (t, st, _) = commit_add(fresh());
+            (st.container_load, t)
+        });
+        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit", || {
+            let b2 = fresh();
+            let (_, _, id) = commit_add(b2);
+            let (t, st) = commit_del(b2, id);
+            (st.container_load, t)
+        });
         drop((snap0, after_add, after_del));
 
         // ---- Hyper: two roles, n memberships over n/10 hyperedges ----
@@ -2800,7 +2851,7 @@ mod tests {
         let nnz: u64 = HROLES.iter().map(|r| snap0.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz()).sum();
         assert_eq!(nnz, n);
         let (e0, v0) = (hes[0], ids[0]);
-        let (add_total, add_stats) = {
+        let commit_add = || {
             let t = std::time::Instant::now();
             let st = db
                 .commit_with_stats(|w| {
@@ -2819,6 +2870,7 @@ mod tests {
                 .unwrap();
             (t.elapsed(), st)
         };
+        let (add_total, add_stats) = commit_add();
         let after_add = db.read();
         let nnz_after: u64 = HROLES.iter().map(|r| after_add.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz()).sum();
         assert_eq!(nnz_after, n + 1);
@@ -2826,17 +2878,18 @@ mod tests {
             .iter()
             .map(|r| after_add.hyper("big").unwrap().members(after_add.vertex_allocator(), after_add.edge_allocator(), e0, r).unwrap().len() as u64)
             .sum();
-        let (del_total, del_stats) = {
+        let commit_del = |e: crate::id::EdgeId| {
             let t = std::time::Instant::now();
             let st = db
                 .commit_with_stats(|w| {
                     let edges = w.edge_allocator().clone();
-                    w.hyper_mut("big").unwrap().delete_hyperedge(&edges, e0).unwrap();
+                    w.hyper_mut("big").unwrap().delete_hyperedge(&edges, e).unwrap();
                     Ok(())
                 })
                 .unwrap();
             (t.elapsed(), st)
         };
+        let (del_total, del_stats) = commit_del(e0);
         let after_del = db.read();
         let nnz_del: u64 = HROLES.iter().map(|r| after_del.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz()).sum();
         assert_eq!(nnz_del, n + 1 - e0_members);
@@ -2854,8 +2907,36 @@ mod tests {
             "[timing/hyper] DELETE-HYPEREDGE commit ({e0_members} members, both roles merged) @ nnz={}: total={del_total:?} merge+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
             n + 1, del_stats.rust_build, del_stats.container_load, pct(del_stats.container_load, del_total)
         );
-        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit");
-        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit");
+        // Resamples (only if the first sample fails the ratio): another member add; for the
+        // delete, a fresh hyperedge with as many members as e0 had, built unmeasured, then
+        // deleted in the measured commit.
+        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit", || {
+            let (t, st) = commit_add();
+            (st.container_load, t)
+        });
+        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit", || {
+            let mut fresh_he = None;
+            db.commit(|w| {
+                let verts = w.vertex_allocator().clone();
+                let mut edges = w.edge_allocator().clone();
+                let rel = w.hyper_mut("big").unwrap();
+                let e = rel.create_hyperedge(&mut edges).unwrap();
+                let mut m = 0u64;
+                let mut k = 0usize;
+                while m < e0_members {
+                    if rel.add_member(&verts, &edges, e, HROLES[k % 2], ids[k / 2]).unwrap() {
+                        m += 1;
+                    }
+                    k += 1;
+                }
+                *w.edge_allocator_mut() = edges;
+                fresh_he = Some(e);
+                Ok(())
+            })
+            .unwrap();
+            let (t, st) = commit_del(fresh_he.unwrap());
+            (st.container_load, t)
+        });
     }
 
     // ---------------------------------------------------------------------------------
@@ -3312,11 +3393,38 @@ mod tests {
             "[timing/tiered] read latency (avg over {SAMPLE}): neighbours_out 1 level={out1:?} 5 levels={out5:?} (x{:.2}); neighbours_in 1 level={in1:?} 5 levels={in5:?} (x{:.2}); has_edge 1 level={pt1:?} 5 levels={pt5:?} (x{:.2})",
             amp(out1, out5), amp(in1, in5), amp(pt1, pt5)
         );
+        // Resamples (only if a first sample fails the ratio). A no-merge tiered commit is
+        // resampled under a policy that cannot merge (`min_levels: 1000`, the test's own 8 is
+        // never reached either) so it has the same shape; the full-merge commit under
+        // `EveryCommit`, as measured. Each adds an edge not yet present.
+        let mut resample_edge = |policy: CompactionPolicy| {
+            db.set_policy(policy);
+            let t = std::time::Instant::now();
+            let st = db
+                .commit_with_stats(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    let rel = w.structural_mut("big").unwrap();
+                    let mut j = 300;
+                    loop {
+                        if rel.add_edge(&verts, a, ids[j]).unwrap() {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            (st.container_load, t.elapsed())
+        };
         for (total, st) in &tiered_commits {
-            assert_container_load_is_a_minority(st.container_load, *total, "commit");
+            assert_container_load_is_a_minority(st.container_load, *total, "commit", || {
+                resample_edge(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 1000 })
+            });
             assert!(*total < full_total, "a no-merge tiered commit must be cheaper than the full merge");
         }
-        assert_container_load_is_a_minority(full_stats.container_load, full_total, "full commit");
+        assert_container_load_is_a_minority(full_stats.container_load, full_total, "full commit", || {
+            resample_edge(CompactionPolicy::EveryCommit)
+        });
     }
 
     /// The same measurement for an identified relation, and the §27 side-table measurement:
@@ -3332,7 +3440,12 @@ mod tests {
         let vertices: u64 = (n / 10).max(1024);
         let pct = |g: std::time::Duration, t: std::time::Duration| 100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12);
         let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-        let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 });
+        // `min_levels: 1000` rather than 8: this test asserts the level counts 2 and 3 (no merge),
+        // and the resampled commits below (only run if a first sample fails the ratio) add up to
+        // six more levels; with 8 they could trigger a merge and change what is being timed.
+        // Neither value is ever reached by the original two commits, so the first samples are
+        // identical.
+        let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 1000 });
         let ctx = Context::new();
         let mut ids = Vec::with_capacity(vertices as usize);
         db.commit(|w| {
@@ -3380,33 +3493,38 @@ mod tests {
         assert_eq!(derived_back.by_st.get(a_idx).map(|l| l.len()), tables_before.by_st.get(a_idx).map(|l| l.len()));
         drop((derived, derived_back));
 
-        let t = std::time::Instant::now();
-        let mut added = None;
-        let add_stats = db
-            .commit_with_stats(|w| {
-                let verts = w.vertex_allocator().clone();
-                let mut edges = w.edge_allocator().clone();
-                added = Some(w.identified_mut("big").unwrap().add_edge(&verts, &mut edges, a, b).unwrap());
-                *w.edge_allocator_mut() = edges;
-                Ok(())
-            })
-            .unwrap();
-        let add_total = t.elapsed();
-        let added = added.unwrap();
+        let commit_add = |b: crate::id::VertexId| {
+            let t = std::time::Instant::now();
+            let mut added = None;
+            let st = db
+                .commit_with_stats(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    let mut edges = w.edge_allocator().clone();
+                    added = Some(w.identified_mut("big").unwrap().add_edge(&verts, &mut edges, a, b).unwrap());
+                    *w.edge_allocator_mut() = edges;
+                    Ok(())
+                })
+                .unwrap();
+            (t.elapsed(), st, added.unwrap())
+        };
+        let commit_del = |b: crate::id::VertexId, added| {
+            let t = std::time::Instant::now();
+            let st = db
+                .commit_with_stats(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    assert!(w.identified_mut("big").unwrap().remove_edge(&verts, a, b, added).unwrap());
+                    Ok(())
+                })
+                .unwrap();
+            (t.elapsed(), st)
+        };
+        let (add_total, add_stats, added) = commit_add(b);
         let after_add = db.read();
         assert_eq!(after_add.identified("big").unwrap().levels().len(), 2);
         assert_eq!(add_stats.compactions, 0);
         assert_eq!(after_add.identified("big").unwrap().matrix_representative(after_add.vertex_allocator(), a, b).unwrap(), Some(added));
 
-        let t = std::time::Instant::now();
-        let del_stats = db
-            .commit_with_stats(|w| {
-                let verts = w.vertex_allocator().clone();
-                assert!(w.identified_mut("big").unwrap().remove_edge(&verts, a, b, added).unwrap());
-                Ok(())
-            })
-            .unwrap();
-        let del_total = t.elapsed();
+        let (del_total, del_stats) = commit_del(b, added);
         let after_del = db.read();
         assert_eq!(after_del.identified("big").unwrap().levels().len(), 3);
         assert_eq!(del_stats.compactions, 0);
@@ -3426,8 +3544,23 @@ mod tests {
             "[timing/tiered/identified] single-edge REMOVE commit (no merge; 3 levels after): total={del_total:?} level-build+copy+side-tables(rust_build)={:?} container_load={:?} ({:.3}% of total)",
             del_stats.rust_build, del_stats.container_load, pct(del_stats.container_load, del_total)
         );
-        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit");
-        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit");
+        // Resamples (only if the first sample fails the ratio): same kind of commit on a fresh
+        // vertex pair; a delete resample first adds the edge it then deletes.
+        let next = std::cell::Cell::new(2usize);
+        let fresh = || {
+            next.set(next.get() + 1);
+            ids[next.get()]
+        };
+        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit", || {
+            let (t, st, _) = commit_add(fresh());
+            (st.container_load, t)
+        });
+        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit", || {
+            let b2 = fresh();
+            let (_, _, id) = commit_add(b2);
+            let (t, st) = commit_del(b2, id);
+            (st.container_load, t)
+        });
     }
 
     // ---------------------------------------------------------------------------------

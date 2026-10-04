@@ -74,6 +74,9 @@ fn the_metering_record_is_coherent_for_every_kind() {
     // (3) the allocator itself tracks a known allocation and its free
     the_allocator_tracks_a_known_allocation_and_its_free();
 
+    // (3b) the allocation count and peak are monotone (moved here from `meter::tests`)
+    alloc_count_and_peak_are_monotone();
+
     // (4) the harness's own input list is excluded from the engine figures
     let r = run(small(Kind::Structural, false));
     // The generator's own Vec<(u64,u64)> is ~16 B/edge plus the rejection HashSet.
@@ -103,4 +106,17 @@ fn the_allocator_tracks_a_known_allocation_and_its_free() {
         (after - before).abs() < 4096,
         "dropping the Vec should return the counter to ~its start ({before} -> {after})"
     );
+}
+
+/// Moved from `meter::tests` in the library's unit-test binary: it reads the process-global
+/// `ALLOCS` / peak counters, so a concurrent test's allocations or frees could break it. Same
+/// assertions as before. Called from the single `#[test]` above for the same reason as the
+/// function before it.
+fn alloc_count_and_peak_are_monotone() {
+    use nodus_bench::meter::{live_bytes, peak_live_bytes, Meters};
+    let a = Meters::now();
+    let _v: Vec<u8> = vec![0; 1 << 20];
+    let b = Meters::now();
+    assert!(b.allocs > a.allocs);
+    assert!(peak_live_bytes() >= live_bytes());
 }

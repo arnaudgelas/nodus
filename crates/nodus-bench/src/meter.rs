@@ -183,14 +183,7 @@ mod tests {
     // other tests in this binary allocate concurrently with it (it failed roughly one run in
     // three under a parallel `cargo test`). See that file's header.
 
-    #[test]
-    fn alloc_count_and_peak_are_monotone() {
-        let a = Meters::now();
-        let _v: Vec<u8> = vec![0; 1 << 20];
-        let b = Meters::now();
-        assert!(b.allocs > a.allocs);
-        assert!(peak_live_bytes() >= live_bytes());
-    }
+    // `alloc_count_and_peak_are_monotone` also lives in `tests/metering.rs` (same reason).
 
     #[test]
     fn peak_rss_is_plausible() {
