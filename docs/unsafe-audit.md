@@ -210,16 +210,16 @@ std::mem::transmute::<usize, unsafe extern "C" fn(usize) -> *mut c_void>(*addr)
   a `OnceLock` so the getter runs once.
 - **What would break it.** GraphBLAS changing the option's payload type (it would still
   compile — `transmute` between `usize` and a fn-pointer is size-compatible — and would then
-  call an arbitrary address). A `debug_assert!(*addr != 0)` would at least catch the "option
-  not supported, out-param untouched" case; there is none today. **Finding F2.**
+  call an arbitrary address). The getter now rejects a null out-parameter before the
+  transmute, covering the "option unsupported, out-param untouched" case. **Finding F2 resolved.**
 
-### 3.2 `container.rs:1161` — `transmute::<i32, GrB_Info>`
+### 3.2 Former `transmute::<i32, GrB_Info>` — removed
 
-- **Invariant.** The `i32` was stored from a real `GrB_Info` discriminant a few lines earlier
-  (it round-trips through an `AtomicI32` only because `GrB_Info` is not `Atomic`-able).
-- **What would break it.** Storing anything into that atomic that did not come from a
-  `GrB_Info`. Contained to one function. A `match` over the known discriminants would remove
-  the `unsafe` entirely, at the cost of a long arm list. Minor. **Finding F3.**
+The global hyper-hash option setter previously round-tripped its status through an
+`AtomicI32`, then transmuted the integer back into `GrB_Info`. A typed
+`OnceLock<GrB_Info>` now stores the original FFI status directly. It preserves the
+once-per-process initialization and cached success/error result without unsafe conversion.
+**Finding F3 resolved.**
 
 ### 3.3 `container.rs:1024` — `ptr::read(&this.arena)` out of a `ManuallyDrop`
 
@@ -230,7 +230,7 @@ std::mem::transmute::<usize, unsafe extern "C" fn(usize) -> *mut c_void>(*addr)
 - **What would break it.** An early `return`/`?` between the `ManuallyDrop` and the
   `ptr::read` — the matrix handle would leak. An early `?` *after* the read is fine (the arena
   is a live local). Worth a comment at the point of the `ManuallyDrop` saying "no `?` until
-  after the read"; there is one nearby but it does not say that. **Finding F4.**
+  after the read"; that comment is now present. **Finding F4 resolved.**
 
 ### 3.4 `container.rs:69` — `slice::from_raw_parts(self.ptr as *const E, self.n)`
 
@@ -272,8 +272,8 @@ unsafe fn dup_op() -> ffi::GrB_BinaryOp { std::ptr::null_mut() }
   guarantee.
 - **Recommendation.** Make `dup_op` `unreachable!()` like its two siblings. That converts a
   silent null-pointer hand-off into a loud panic and costs nothing, since the function is by
-  construction never called. **Finding F5** — `relation.rs` belongs to another lane, so this
-  is listed, not changed.
+  construction never called. This change is now implemented: `dup_op` uses
+  `unreachable!()` and cannot pass a null operator to FFI. **Finding F5 resolved.**
 
 ### 3.7 `nodus-core/src/check.rs` — 5 blocks, added by this lane (T-082)
 
@@ -339,10 +339,10 @@ finding F1.
 | id | site | severity | finding |
 |---|---|---|---|
 | **F1** | `graphblas/src/container.rs:692–780` | **was the one real soundness issue — RESOLVED at integration (2026-09-27)** | The `unsafe impl Sync for PublishedMatrix<T>` safety comment argued from T-015-P's "no race observed", while §32.2 had found a real TSan-reported reader-vs-reader race (`GB_nvec_nonempty_update` writing the shared matrix header, non-atomic on an OpenMP-OFF build) reachable from `GrB_mxv` and `GrB_Matrix_dup` on a published matrix. This audit offered two remedies: document the impl as conditional on an OpenMP-enabled build, or materialise the field at publication. **§36 (the `graphblas` lane, landed immediately before this one) took the second**: `from_arena` now supplies `nvec_nonempty` through the container's `nrows_nonempty`, so the lazy update finds a non-negative value and never stores, and TSan is clean on both builds with a matched pre-fix control still reporting the race. The `Sync` impl is therefore sound on OpenMP-OFF as well — the conditional wording is *not* needed — and its safety comment should cite §36 rather than "no race observed". |
-| **F2** | `container.rs:505–524` | low | The `GxB_ARENA_MALLOC` out-parameter is transmuted to a fn-pointer without checking it is non-zero. A `debug_assert!`/`if addr == 0 { return Err(..) }` would cover the "option unsupported, out-param untouched" case. |
-| **F3** | `container.rs:1161` | cosmetic | `transmute::<i32, GrB_Info>` could be a `match`; the `unsafe` would disappear. |
-| **F4** | `container.rs:1017–1024` | low | `unpublish`'s `ManuallyDrop` → `ptr::read` window must contain no `?`. True today; not stated. |
-| **F5** | `nodus-core/src/relation.rs:701` | low | `EdgeIdRaw::dup_op` returns a null `GrB_BinaryOp`, sound only because nothing calls it, while both sibling methods are `unreachable!()`. Make it `unreachable!()` too. Owner: the `relation.rs` lane. |
+| **F2 (resolved)** | `container.rs` | low | The getter rejects null before transmuting the `GxB_ARENA_MALLOC` out-parameter. |
+| **F3 (resolved)** | `container.rs` | cosmetic | Typed `OnceLock<GrB_Info>` caches the FFI status without transmute. |
+| **F4 (resolved)** | `container.rs` | low | `unpublish` explicitly documents that its `ManuallyDrop` → `ptr::read` window must contain no early return. |
+| **F5 (resolved)** | `nodus-core/src/relation.rs` | low | `EdgeIdRaw::dup_op` now fails with `unreachable!()` before an invalid operator can reach FFI. |
 | **F6** | `07-build-packaging.md` §4 | doc | "FFI and the read-only container boundary are the only `unsafe` regions" omits `nodus-bench`'s global allocator and `nodus-store`'s libc `fcntl`. Corrected by this lane. |
 
 Nothing in `nodus-algo`, `nodus` or `nodus-oracle` to report: they contain no `unsafe` at all,

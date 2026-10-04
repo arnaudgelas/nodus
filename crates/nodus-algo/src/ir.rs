@@ -171,11 +171,10 @@ pub enum PlanOp {
     /// [`crate::query::Query::collect`]. See `docs/design/04-query-and-operators.md` §10.
     Collect,
     /// D-28, genuinely new relative to D-27: a hash join between two row-valued query
-    /// results (each a [`crate::query::Query<RowSet>`]) on a shared key column. The IR
-    /// step records no join kind: the plan form is the inner join. Left/right/full outer
-    /// joins exist ([`crate::join::JoinKind`], [`crate::join::hash_join_with`]) but are
-    /// called directly, not through this op; see [`crate::join`]'s module doc comment.
+    /// results (each a [`crate::query::Query<RowSet>`]) on a shared key column.
     Join {
+        /// Whether unmatched rows from either side are preserved.
+        kind: crate::join::JoinKind,
         /// The key column read from the left (`self`) row set.
         left_key: String,
         /// The key column read from the right row set.

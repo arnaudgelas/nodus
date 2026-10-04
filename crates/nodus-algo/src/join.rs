@@ -157,8 +157,8 @@ impl JoinResult {
         &self.rows
     }
 
-    /// The merged plan: `left`'s plan, then a [`PlanOp::Join`] step. The step does not record
-    /// the join kind (the IR is unchanged by outer forms).
+    /// The merged plan: `left`'s plan, then a [`PlanOp::Join`] step recording the
+    /// join kind and the right operand's own plan.
     pub fn plan(&self) -> &[PlanOp] {
         &self.plan
     }
@@ -228,6 +228,7 @@ fn match_pairs(
     right: &Query<'_, RowSet>,
     left_key: &str,
     right_key: &str,
+    kind: JoinKind,
     build: BuildSide,
 ) -> Result<MatchPairs> {
     if !left.columns().iter().any(|c| c == left_key) {
@@ -279,6 +280,7 @@ fn match_pairs(
 
     let mut plan = left.plan().to_vec();
     plan.push(PlanOp::Join {
+        kind,
         left_key: left_key.to_string(),
         right_key: right_key.to_string(),
         right_plan: right.plan().to_vec(),
@@ -312,7 +314,7 @@ pub fn hash_join_inner<'s>(
     right_key: &str,
     build: BuildSide,
 ) -> Result<JoinResult> {
-    let (pairs, build_side, plan) = match_pairs(left, right, left_key, right_key, build)?;
+    let (pairs, build_side, plan) = match_pairs(left, right, left_key, right_key, JoinKind::Inner, build)?;
     let (l, r) = (left.rows(), right.rows());
     let rows = pairs.into_iter().map(|(li, ri)| JoinedRow { left: l[li].clone(), right: r[ri].clone() }).collect();
     Ok(JoinResult { rows, plan, build_side })
@@ -329,7 +331,7 @@ pub fn hash_join_with<'s>(
     kind: JoinKind,
     build: BuildSide,
 ) -> Result<OuterJoinResult> {
-    let (pairs, build_side, plan) = match_pairs(left, right, left_key, right_key, build)?;
+    let (pairs, build_side, plan) = match_pairs(left, right, left_key, right_key, kind, build)?;
     let (l, r) = (left.rows(), right.rows());
     let mut left_hit = vec![false; l.len()];
     let mut right_hit = vec![false; r.len()];
@@ -545,7 +547,8 @@ mod tests {
 
         let last = joined.plan().last().unwrap();
         match last {
-            PlanOp::Join { left_key, right_key, right_plan } => {
+            PlanOp::Join { kind, left_key, right_key, right_plan } => {
+                assert_eq!(*kind, JoinKind::Inner);
                 assert_eq!(left_key, "person_id");
                 assert_eq!(right_key, "customer_id");
                 assert_eq!(right_plan, right.plan());
@@ -656,6 +659,13 @@ mod tests {
                     let want = nested_loop(kind, &lkeys, &rkeys);
                     for build in [BuildSide::Auto, BuildSide::Left, BuildSide::Right] {
                         let got = hash_join_with(&left, &right, "lk", "rk", kind, build).unwrap();
+                        let plan = crate::plan::Plan::build(got.plan());
+                        let step = plan.steps().last().unwrap();
+                        assert!(matches!(&step.op, PlanOp::Join { kind: actual, right_plan, .. }
+                            if *actual == kind && right_plan == right.plan()));
+                        let nested = step.nested.as_ref().expect("right operand plan");
+                        assert_eq!(nested.steps().len(), right.plan().len());
+                        assert!(plan.pretty_print().contains(&format!("kind: {kind:?}")));
                         let pos = |row: &Option<Row>, side: &[Row]| row.as_ref().map(|x| side.iter().position(|y| y == x).unwrap());
                         let got_idx: Pairs = got.rows().iter().map(|o| (pos(&o.left, left.rows()), pos(&o.right, right.rows()))).collect();
                         assert_eq!(got_idx, want, "nl={nl} nr={nr} rep={rep} {kind:?} {build:?}");
