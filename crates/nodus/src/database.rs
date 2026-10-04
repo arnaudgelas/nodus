@@ -11,18 +11,21 @@
 //! time (the core documents that overlapping commits are a lost update and leaves exclusion
 //! to the caller).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use nodus_core::snapshot::{Snapshot as CoreSnapshot, WorkingSnapshot};
 use nodus_core::{
     Column, CommitStats, CompactionPolicy, Context, EdgeId, EdgeSlotAllocator, HyperRelation, IdentifiedRelation,
     StructuralRelation, Value, VertexId, VertexSlotAllocator,
 };
-use nodus_store::CheckpointStore;
+use nodus_store::{CheckpointStore, Log, LogConfig, MemoryLimit, Recovery, RecoveryMode, RecoveryOutcome, RecoveryPlan};
 
 use crate::error::{Error, Result};
 use crate::snapshot::Snapshot;
+use crate::wal::{decode_ops, encode_ops, WalOp};
 
 /// Prefix of the property column that backs a label. `nodus-core` has no label vector
 /// distinct from a property column (D-09 is realised as a `Bool` column per label), so the
@@ -58,9 +61,65 @@ struct Inner {
     writer_cv: Condvar,
     policy: Mutex<CompactionPolicy>,
     ctx: Context,
+    /// Write-ahead log state; `None` for an in-memory database, and while a durable
+    /// database is still replaying its log on open.
+    wal: Mutex<Option<Wal>>,
+    /// Cheap mirror of `wal.is_some()` so a transaction can decide whether to record ops
+    /// without taking the `wal` lock (the commit path holds it).
+    durable: AtomicBool,
+    /// Set (with a reason) once the database can no longer guarantee that memory matches the
+    /// log; see [`Error::NeedsReopen`].
+    failed: Mutex<Option<String>>,
 }
 
 impl Inner {
+    fn refuse_if_failed(&self) -> Result<()> {
+        match &*self.failed.lock().expect("failed lock poisoned") {
+            Some(reason) => Err(Error::NeedsReopen(reason.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn mark_failed(&self, reason: String) {
+        let mut f = self.failed.lock().expect("failed lock poisoned");
+        if f.is_none() {
+            *f = Some(reason);
+        }
+    }
+
+    fn acquire_writer(&self) {
+        let mut busy = self.writer_busy.lock().expect("writer lock poisoned");
+        while *busy {
+            busy = self.writer_cv.wait(busy).expect("writer lock poisoned");
+        }
+        *busy = true;
+    }
+
+    fn release_writer(&self) {
+        *self.writer_busy.lock().expect("writer lock poisoned") = false;
+        self.writer_cv.notify_one();
+    }
+
+    fn begin_txn(self: &Arc<Self>, recording: bool) -> WriteTxn {
+        let base = Snapshot::from_arc(Arc::clone(&self.current.lock().expect("snapshot lock poisoned")));
+        let core = base.core();
+        let structural: Vec<String> = core.structural_iter().map(|(n, _)| n.to_string()).collect();
+        let identified: Vec<String> = core.identified_iter().map(|(n, _)| n.to_string()).collect();
+        let hyper: Vec<String> = core.hyper_iter().map(|(n, _)| n.to_string()).collect();
+        let columns: Vec<String> = core.column_iter().map(|(n, _)| n.to_string()).collect();
+        WriteTxn {
+            db: Arc::clone(self),
+            working: Some(core.to_working()),
+            structural,
+            identified,
+            hyper,
+            columns,
+            ops: Vec::new(),
+            recording,
+            tainted: false,
+        }
+    }
+
     fn check_fork(&self) -> Result<()> {
         let current = (self.pid_source)();
         if current == self.owner_pid {
@@ -101,6 +160,9 @@ impl Database {
                 writer_cv: Condvar::new(),
                 policy: Mutex::new(policy),
                 ctx,
+                wal: Mutex::new(None),
+                durable: AtomicBool::new(false),
+                failed: Mutex::new(None),
             }),
         }
     }
@@ -120,6 +182,13 @@ impl Database {
     /// with no checkpoint yet (or that does not exist) yields an empty database, so
     /// `load` followed by `save` is the ordinary open-or-create sequence.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        if wal_has_segments(path.as_ref()) {
+            return Err(Error::Recovery(
+                "this directory holds a write-ahead log; `load` would silently ignore committed \
+                 transactions. Use `Database::open`"
+                    .into(),
+            ));
+        }
         let ctx = Context::new();
         let store = CheckpointStore::open(path)?;
         let snapshot = match store.load(&ctx)? {
@@ -135,9 +204,155 @@ impl Database {
     /// current when this is called.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<u64> {
         self.check_fork()?;
+        let path = path.as_ref();
+        if self.is_durable() {
+            let same = matches!((std::fs::canonicalize(path), self.durable_root()), (Ok(a), Some(b)) if a == b);
+            if same {
+                return self.checkpoint();
+            }
+        }
+        if wal_has_segments(path) {
+            return Err(Error::Recovery(
+                "the target directory holds a write-ahead log; saving a standalone checkpoint over \
+                 it would make the next `open` replay stale transactions"
+                    .into(),
+            ));
+        }
         let store = CheckpointStore::open(path)?;
         let snap = self.snapshot_unchecked();
         Ok(store.save(snap.core(), 0)?)
+    }
+
+    /// Opens (creating if needed) a **durable** database in the directory `path` with default
+    /// [`DurableOptions`]. See [`Database::open_with`].
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path, DurableOptions::default())
+    }
+
+    /// Opens a durable database: loads the latest checkpoint, replays every committed log
+    /// transaction above the checkpoint's watermark into the loaded state, then installs the
+    /// write-ahead log so later commits are durable before they are published.
+    ///
+    /// One opener per directory (an exclusive lock file); a second `open` of the same
+    /// directory fails with [`Error::Io`]. Opening repairs a torn log tail (an interrupted
+    /// final commit is dropped).
+    ///
+    /// Durability scope: a commit that returned `Ok` had its log record written and
+    /// flushed (`F_FULLFSYNC` on macOS, `fsync` elsewhere) before it was published. This is
+    /// verified by simulated crashes and torn-tail sweeps in this repository's tests, not by
+    /// killing real processes or cutting power, and it trusts the disk's flush. A directory
+    /// that is not a log directory this build wrote, or a log whose final segment was
+    /// deleted, cannot always be told apart from a shorter valid log.
+    pub fn open_with(path: impl AsRef<Path>, opts: DurableOptions) -> Result<Self> {
+        let root = path.as_ref();
+        std::fs::create_dir_all(root)?;
+        let root = std::fs::canonicalize(root)?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(".nodus.lock"))?;
+        lock.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => Error::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "database directory is already open",
+            )),
+            std::fs::TryLockError::Error(e) => Error::Io(e),
+        })?;
+        let ctx = Context::new();
+        let store = CheckpointStore::open(&root)?;
+        let (snapshot, watermark) = match store.load(&ctx)? {
+            Some(loaded) => {
+                let w = loaded.watermark_txn_id();
+                (loaded.into_snapshot(), w)
+            }
+            None => (CoreSnapshot::empty(), 0),
+        };
+        let log = Log::open(root.join(WAL_DIR), LogConfig { segment_size_threshold: opts.segment_size_bytes })?;
+        let plan = RecoveryPlan::from_checkpoint(watermark, &log, MemoryLimit(opts.recovery_memory_limit))
+            .map_err(|e| Error::Recovery(e.to_string()))?;
+        let last_txn = plan.last_txn_id().unwrap_or(0).max(watermark);
+        let db = Self::from_core(snapshot, CompactionPolicy::EveryCommit, ctx);
+        // Replay: each log transaction is one `Data` record. It is applied to a fresh working
+        // copy and published only if the whole transaction applied, so a failed attempt
+        // leaves the loaded state untouched and the retry starts clean.
+        let outcome = Recovery::new(plan, RecoveryMode::ReadWrite).run(|record| db.replay_record(&record.body));
+        match outcome {
+            RecoveryOutcome::Complete { .. } | RecoveryOutcome::ReadOnlyReport { .. } => {}
+            RecoveryOutcome::NeedsReopen { applied, failed_at, error } => {
+                return Err(Error::Recovery(format!(
+                    "replay stopped at log transaction {failed_at} after {applied} applied: {error}"
+                )));
+            }
+        }
+        let checkpoint_bytes = dir_size(&root.join("snap"));
+        let wal = Wal { log, store, root, opts, next_txn: last_txn + 1, checkpoint_bytes, _lock: lock };
+        // A log already past its bound (a crash before the checkpoint that would have
+        // truncated it) is checkpointed right away.
+        let over_bound = wal.log.total_bytes() > wal.bound();
+        *db.inner.wal.lock().expect("wal lock poisoned") = Some(wal);
+        db.inner.durable.store(true, Ordering::Release);
+        if over_bound {
+            db.checkpoint()?;
+        }
+        Ok(db)
+    }
+
+    fn replay_record(&self, body: &[u8]) -> Result<()> {
+        let ops = decode_ops(body)?;
+        self.inner.acquire_writer();
+        let result = (|| -> Result<()> {
+            let working = rebuild_from_ops(&self.inner, &ops)?;
+            let policy = *self.inner.policy.lock().expect("policy lock poisoned");
+            let published = working.publish_with_policy(&self.inner.ctx, &mut CommitStats::default(), policy)?;
+            *self.inner.current.lock().expect("snapshot lock poisoned") = Arc::new(published);
+            Ok(())
+        })();
+        self.inner.release_writer();
+        result
+    }
+
+    /// `true` for a database opened with [`Database::open`] / [`Database::open_with`].
+    pub fn is_durable(&self) -> bool {
+        self.inner.durable.load(Ordering::Acquire)
+    }
+
+    fn durable_root(&self) -> Option<PathBuf> {
+        self.inner.wal.lock().ok()?.as_ref().map(|w| w.root.clone())
+    }
+
+    /// `Some(reason)` once the database is in the [`Error::NeedsReopen`] state: reads keep
+    /// working on the last published snapshot, every write is refused.
+    pub fn needs_reopen(&self) -> Option<String> {
+        self.inner.failed.lock().expect("failed lock poisoned").clone()
+    }
+
+    /// Bytes of write-ahead log currently on disk (`None` for an in-memory database).
+    pub fn wal_bytes(&self) -> Option<u64> {
+        self.inner.wal.lock().ok()?.as_ref().map(|w| w.log.total_bytes())
+    }
+
+    /// Checkpoints a durable database now: saves the current snapshot with the last
+    /// committed transaction as its watermark, then discards the log. Takes the writer slot,
+    /// so it waits for an open write transaction and blocks new ones until it finishes;
+    /// readers are unaffected. Returns the checkpoint's sequence number.
+    pub fn checkpoint(&self) -> Result<u64> {
+        self.check_fork()?;
+        if !self.is_durable() {
+            return Err(Error::Recovery("not a durable database; use `save(path)` or open with `Database::open`".into()));
+        }
+        self.inner.refuse_if_failed()?;
+        self.inner.acquire_writer();
+        let result = {
+            let mut guard = self.inner.wal.lock().expect("wal lock poisoned");
+            match guard.as_mut() {
+                Some(wal) => self.inner.checkpoint_locked(wal),
+                None => Err(Error::Recovery("write-ahead log is not installed".into())),
+            }
+        };
+        self.inner.release_writer();
+        result
     }
 
     /// The compaction policy every commit applies. Panics on inherited child use
@@ -211,18 +426,14 @@ impl Database {
         if let Err(e) = self.check_fork() {
             panic!("{e}");
         }
-        let mut busy = self.inner.writer_busy.lock().expect("writer lock poisoned");
-        while *busy {
-            busy = self.inner.writer_cv.wait(busy).expect("writer lock poisoned");
-        }
-        *busy = true;
-        drop(busy);
+        self.inner.acquire_writer();
         self.begin()
     }
 
     /// Begins a write transaction, or returns [`Error::WriterBusy`] if one is already open.
     pub fn try_write(&self) -> Result<WriteTxn> {
         self.check_fork()?;
+        self.inner.refuse_if_failed()?;
         let mut busy = self.inner.writer_busy.lock().expect("writer lock poisoned");
         if *busy {
             return Err(Error::WriterBusy);
@@ -235,24 +446,13 @@ impl Database {
     /// [`Database::write`] that returns the fork error instead of panicking.
     fn try_write_blocking(&self) -> Result<WriteTxn> {
         self.check_fork()?;
+        self.inner.refuse_if_failed()?;
         Ok(self.write())
     }
 
     fn begin(&self) -> WriteTxn {
-        let base = self.snapshot_unchecked();
-        let core = base.core();
-        let structural: Vec<String> = core.structural_iter().map(|(n, _)| n.to_string()).collect();
-        let identified: Vec<String> = core.identified_iter().map(|(n, _)| n.to_string()).collect();
-        let hyper: Vec<String> = core.hyper_iter().map(|(n, _)| n.to_string()).collect();
-        let columns: Vec<String> = core.column_iter().map(|(n, _)| n.to_string()).collect();
-        WriteTxn {
-            db: Arc::clone(&self.inner),
-            working: Some(core.to_working()),
-            structural,
-            identified,
-            hyper,
-            columns,
-        }
+        let recording = self.inner.durable.load(Ordering::Acquire);
+        self.inner.begin_txn(recording)
     }
 
     /// Runs `f` inside a write transaction and commits it if `f` returns `Ok`; a failing `f`
@@ -264,6 +464,214 @@ impl Database {
         let mut txn = self.try_write_blocking()?;
         f(&mut txn)?;
         txn.commit()
+    }
+}
+
+/// Subdirectory of a durable database's root that holds the log segments.
+pub(crate) const WAL_DIR: &str = "wal";
+
+/// Tuning for a durable database ([`Database::open_with`]).
+#[derive(Debug, Clone)]
+pub struct DurableOptions {
+    /// Log segment rollover threshold in bytes (default 16 MiB).
+    pub segment_size_bytes: u64,
+    /// The log may grow to this percentage of the current checkpoint's size (default 10,
+    /// D-23 "Bound") before a commit forces a checkpoint and waits for it.
+    pub log_bound_percent: u64,
+    /// Floor for the bound, so a tiny or absent checkpoint does not checkpoint on every
+    /// commit (default 4 MiB).
+    pub min_log_bound_bytes: u64,
+    /// Refuse to replay a log larger than this many bytes (default: the store's
+    /// [`MemoryLimit`] default).
+    pub recovery_memory_limit: u64,
+    /// After a failed apply of an already-durable commit, how long to wait for outstanding
+    /// readers of the current snapshot to drain before the single retry (default 100 ms).
+    pub drain_wait: Duration,
+}
+
+impl Default for DurableOptions {
+    fn default() -> Self {
+        DurableOptions {
+            segment_size_bytes: 16 * 1024 * 1024,
+            log_bound_percent: 10,
+            min_log_bound_bytes: 4 * 1024 * 1024,
+            recovery_memory_limit: MemoryLimit::default().0,
+            drain_wait: Duration::from_millis(100),
+        }
+    }
+}
+
+/// Write-ahead-log state of a durable database. Always accessed under `Inner::wal`, and only
+/// by the holder of the writer slot.
+pub(crate) struct Wal {
+    log: Log,
+    store: CheckpointStore,
+    root: PathBuf,
+    opts: DurableOptions,
+    /// ID the next committed transaction gets; always above the checkpoint watermark and
+    /// every ID already in the log.
+    next_txn: u64,
+    /// Size on disk of the current checkpoint (0 if none), the base of the log bound.
+    checkpoint_bytes: u64,
+    /// Held for the lifetime of the database: one opener per directory.
+    _lock: std::fs::File,
+}
+
+impl Wal {
+    fn bound(&self) -> u64 {
+        let pct = self.checkpoint_bytes.saturating_mul(self.opts.log_bound_percent) / 100;
+        pct.max(self.opts.min_log_bound_bytes)
+    }
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            match entry.metadata() {
+                Ok(m) if m.is_dir() => total += dir_size(&entry.path()),
+                Ok(m) => total += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+fn wal_has_segments(root: &Path) -> bool {
+    nodus_store::segment::list_segments(&root.join(WAL_DIR)).map(|s| !s.is_empty()).unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test failpoint: how many upcoming snapshot-publish attempts on this thread fail.
+    pub(crate) static FAIL_PUBLISHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn publish_attempt(
+    db: &Inner,
+    working: WorkingSnapshot,
+    policy: CompactionPolicy,
+    stats: &mut CommitStats,
+) -> Result<CoreSnapshot> {
+    #[cfg(test)]
+    if FAIL_PUBLISHES.with(|c| {
+        let n = c.get();
+        c.set(n.saturating_sub(1));
+        n > 0
+    }) {
+        return Err(Error::Internal("injected publish failure".into()));
+    }
+    Ok(working.publish_with_policy(&db.ctx, stats, policy)?)
+}
+
+fn drift(what: &str) -> Error {
+    Error::Recovery(format!("replay drifted from the logged execution: {what}"))
+}
+
+/// Re-executes logged operations through the ordinary [`WriteTxn`] methods.
+fn apply_ops(t: &mut WriteTxn, ops: &[WalOp]) -> Result<()> {
+    for op in ops {
+        match op {
+            WalOp::DeclareRelation(n) => t.declare_relation(n)?,
+            WalOp::DeclareIdentified(n) => t.declare_identified_relation(n)?,
+            WalOp::DeclareHyper { name, roles } => {
+                let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+                t.declare_hyper_relation(name, &roles)?
+            }
+            WalOp::DeclareColumn(n) => t.declare_column(n)?,
+            WalOp::AddVertex { expected } => {
+                if t.add_vertex()?.to_raw() != *expected {
+                    return Err(drift("add_vertex minted a different id"));
+                }
+            }
+            WalOp::RemoveVertex(v) => t.remove_vertex(VertexId::from_raw(*v))?,
+            WalOp::SetProperty { v, column, value } => t.set_property(VertexId::from_raw(*v), column, value.clone())?,
+            WalOp::AddEdge { relation, s, t: d } => {
+                t.add_edge(relation, VertexId::from_raw(*s), VertexId::from_raw(*d))?;
+            }
+            WalOp::AddEdgesBatch { relation, edges } => {
+                let edges: Vec<(VertexId, VertexId)> =
+                    edges.iter().map(|&(s, d)| (VertexId::from_raw(s), VertexId::from_raw(d))).collect();
+                t.add_edges_batch(relation, &edges)?;
+            }
+            WalOp::RemoveEdge { relation, s, t: d } => {
+                t.remove_edge(relation, VertexId::from_raw(*s), VertexId::from_raw(*d))?;
+            }
+            WalOp::AddIdentifiedEdge { relation, s, t: d, expected } => {
+                let e = t.add_identified_edge(relation, VertexId::from_raw(*s), VertexId::from_raw(*d))?;
+                if e.to_raw() != *expected {
+                    return Err(drift("add_identified_edge minted a different id"));
+                }
+            }
+            WalOp::RemoveIdentifiedEdge { relation, s, t: d, edge } => {
+                t.remove_identified_edge(relation, VertexId::from_raw(*s), VertexId::from_raw(*d), EdgeId::from_raw(*edge))?;
+            }
+            WalOp::CreateHyperedge { hyper, expected } => {
+                let e = t.add_hyperedge(hyper, &[])?;
+                if e.to_raw() != *expected {
+                    return Err(drift("add_hyperedge minted a different id"));
+                }
+            }
+            WalOp::AddMember { hyper, e, role, v } => {
+                t.add_member(hyper, EdgeId::from_raw(*e), role, VertexId::from_raw(*v))?;
+            }
+            WalOp::RemoveMember { hyper, e, role, v } => {
+                t.remove_member(hyper, EdgeId::from_raw(*e), role, VertexId::from_raw(*v))?;
+            }
+            WalOp::RemoveHyperedge { hyper, e } => t.remove_hyperedge(hyper, EdgeId::from_raw(*e))?,
+        }
+    }
+    Ok(())
+}
+
+/// A fresh working copy of the current snapshot with `ops` applied. Does not touch the
+/// writer slot, the log, or the published snapshot.
+fn rebuild_from_ops(db: &Arc<Inner>, ops: &[WalOp]) -> Result<WorkingSnapshot> {
+    let mut t = db.begin_txn(false);
+    apply_ops(&mut t, ops)?;
+    t.working.take().ok_or(Error::TransactionFinished)
+}
+
+impl Inner {
+    /// Waits (bounded) until nobody but the database itself holds the current snapshot.
+    fn wait_for_readers(&self, max: Duration) {
+        let start = Instant::now();
+        loop {
+            let held = Arc::strong_count(&self.current.lock().expect("snapshot lock poisoned")) > 1;
+            if !held || start.elapsed() >= max {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Backpressure (D-23 "Bound"): if appending `incoming` bytes would push the log past
+    /// its bound, checkpoint first. The caller (the writer) blocks until it completes.
+    fn enforce_log_bound(&self, wal: &mut Wal, incoming: u64) -> Result<()> {
+        let used = wal.log.total_bytes();
+        if used > 0 && used + incoming + 64 > wal.bound() {
+            self.checkpoint_locked(wal)?;
+        }
+        Ok(())
+    }
+
+    /// Saves the current snapshot as a checkpoint whose watermark is the last committed
+    /// transaction, then discards the log. Caller holds the writer slot (so the current
+    /// snapshot is exactly the state after the last logged transaction) and the wal lock.
+    fn checkpoint_locked(&self, wal: &mut Wal) -> Result<u64> {
+        self.refuse_if_failed()?;
+        let snap = Snapshot::from_arc(Arc::clone(&self.current.lock().expect("snapshot lock poisoned")));
+        let watermark = wal.next_txn - 1;
+        // A failed save changes nothing: the old checkpoint and the log are both intact.
+        let id = wal.store.save(snap.core(), watermark)?;
+        wal.checkpoint_bytes = dir_size(&wal.root.join("snap"));
+        if let Err(e) = wal.log.reset() {
+            let reason = format!("log reset failed after checkpoint {id}: {e}");
+            self.mark_failed(reason.clone());
+            return Err(Error::NeedsReopen(reason));
+        }
+        Ok(id)
     }
 }
 
@@ -297,6 +705,12 @@ pub struct WriteTxn {
     identified: Vec<String>,
     hyper: Vec<String>,
     columns: Vec<String>,
+    /// Successful mutations in execution order, recorded only for a durable database.
+    ops: Vec<WalOp>,
+    recording: bool,
+    /// An engine fault (`Error::Internal`) hit a mutating call that may have partially
+    /// changed the working state without a matching op: a durable commit is refused.
+    tainted: bool,
 }
 
 impl Drop for WriteTxn {
@@ -356,19 +770,94 @@ impl WriteTxn {
     pub fn commit(mut self) -> Result<CommitStats> {
         self.db.check_fork()?;
         let working = self.working.take().ok_or(Error::TransactionFinished)?;
-        let policy = *self.db.policy.lock().expect("policy lock poisoned");
-        let mut stats = CommitStats::default();
-        let result = working.publish_with_policy(&self.db.ctx, &mut stats, policy);
-        let published = match result {
-            Ok(p) => p,
-            Err(e) => {
-                self.release_writer();
-                return Err(e.into());
-            }
-        };
-        *self.db.current.lock().expect("snapshot lock poisoned") = Arc::new(published);
+        let result = self.commit_working(working);
         self.release_writer();
-        Ok(stats)
+        result
+    }
+
+    /// The commit lifecycle. In-memory: build the new snapshot, swap it in. Durable
+    /// (write-ahead): the transaction's operations are appended to the log and made durable
+    /// **before** the new snapshot is published, so a published state is never newer than
+    /// the log. If building the snapshot fails after the commit is durable, the apply is
+    /// retried once from the base snapshot (after current readers drain, bounded by
+    /// [`DurableOptions::drain_wait`]); a second failure puts the database in the
+    /// [`Error::NeedsReopen`] state.
+    fn commit_working(&mut self, working: WorkingSnapshot) -> Result<CommitStats> {
+        let db = Arc::clone(&self.db);
+        let policy = *db.policy.lock().expect("policy lock poisoned");
+        let mut stats = CommitStats::default();
+        let mut guard = db.wal.lock().expect("wal lock poisoned");
+        let Some(wal) = guard.as_mut() else {
+            drop(guard);
+            let published = working.publish_with_policy(&db.ctx, &mut stats, policy)?;
+            *db.current.lock().expect("snapshot lock poisoned") = Arc::new(published);
+            return Ok(stats);
+        };
+        db.refuse_if_failed()?;
+        if self.tainted {
+            return Err(Error::Internal(
+                "a mutation failed with an engine fault part-way through this transaction; \
+                 it cannot be made durable and was not committed"
+                    .into(),
+            ));
+        }
+        if self.ops.is_empty() {
+            let published = working.publish_with_policy(&db.ctx, &mut stats, policy)?;
+            *db.current.lock().expect("snapshot lock poisoned") = Arc::new(published);
+            return Ok(stats);
+        }
+        let body = encode_ops(&self.ops);
+        // Backpressure: a log that would exceed its bound forces a checkpoint first, and this
+        // writer waits for it (D-23 "Bound").
+        db.enforce_log_bound(wal, body.len() as u64)?;
+        let id = wal.next_txn;
+        if let Err(e) = wal.log.append_transaction(id, &[body]) {
+            // Whether the record reached the disk is unknown, and the handle is poisoned.
+            db.mark_failed(format!("log append failed: {e}"));
+            return Err(Error::Io(e));
+        }
+        wal.next_txn += 1;
+        // Durable from here on. Publishing may fail; the log is already the truth.
+        match publish_attempt(&db, working, policy, &mut stats) {
+            Ok(published) => {
+                *db.current.lock().expect("snapshot lock poisoned") = Arc::new(published);
+                Ok(stats)
+            }
+            Err(first) => {
+                db.wait_for_readers(wal.opts.drain_wait);
+                let mut retry_stats = CommitStats::default();
+                let retried = rebuild_from_ops(&db, &self.ops)
+                    .and_then(|w| publish_attempt(&db, w, policy, &mut retry_stats));
+                match retried {
+                    Ok(published) => {
+                        *db.current.lock().expect("snapshot lock poisoned") = Arc::new(published);
+                        Ok(retry_stats)
+                    }
+                    Err(second) => {
+                        let reason = format!(
+                            "commit {id} is durable but applying it failed twice ({first}; then {second})"
+                        );
+                        db.mark_failed(reason.clone());
+                        Err(Error::NeedsReopen(reason))
+                    }
+                }
+            }
+        }
+    }
+
+    fn log(&mut self, op: WalOp) {
+        if self.recording {
+            self.ops.push(op);
+        }
+    }
+
+    /// Flags the transaction as unsafe to make durable when an engine fault (as opposed to
+    /// a caller error, which is always detected before any mutation) hit a mutating call.
+    fn note<T>(&mut self, r: Result<T>) -> Result<T> {
+        if matches!(r, Err(Error::Internal(_))) {
+            self.tainted = true;
+        }
+        r
     }
 
     /// Discards every change made in this transaction. Dropping the transaction does the
@@ -399,6 +888,7 @@ impl WriteTxn {
         let rel = StructuralRelation::new(ctx)?;
         self.w()?.insert_structural(name, rel)?;
         self.structural.push(name.to_string());
+        self.log(WalOp::DeclareRelation(name.to_string()));
         Ok(())
     }
 
@@ -409,6 +899,7 @@ impl WriteTxn {
         let rel = IdentifiedRelation::new(ctx)?;
         self.w()?.insert_identified(name, rel)?;
         self.identified.push(name.to_string());
+        self.log(WalOp::DeclareIdentified(name.to_string()));
         Ok(())
     }
 
@@ -419,6 +910,7 @@ impl WriteTxn {
         let rel = HyperRelation::new(ctx, roles)?;
         self.w()?.insert_hyper(name, rel)?;
         self.hyper.push(name.to_string());
+        self.log(WalOp::DeclareHyper { name: name.to_string(), roles: roles.iter().map(|r| r.to_string()).collect() });
         Ok(())
     }
 
@@ -429,6 +921,7 @@ impl WriteTxn {
     pub fn declare_column(&mut self, name: &str) -> Result<()> {
         self.w()?.insert_column(name, Column::new())?;
         self.columns.push(name.to_string());
+        self.log(WalOp::DeclareColumn(name.to_string()));
         Ok(())
     }
 
@@ -443,7 +936,9 @@ impl WriteTxn {
 
     /// Mints a new vertex.
     pub fn add_vertex(&mut self) -> Result<VertexId> {
-        Ok(self.w()?.vertex_allocator_mut().allocate_id())
+        let id = self.w()?.vertex_allocator_mut().allocate_id();
+        self.log(WalOp::AddVertex { expected: id.to_raw() });
+        Ok(id)
     }
 
     /// Removes a vertex: every edge and hyperedge membership it takes part in (in every
@@ -451,19 +946,28 @@ impl WriteTxn {
     pub fn remove_vertex(&mut self, v: VertexId) -> Result<()> {
         let slot = self.w()?.vertex_allocator().resolve(v)?;
         let w = self.working.as_mut().ok_or(Error::TransactionFinished)?;
-        for name in &self.structural {
-            w.structural_mut(name).expect("declared").on_vertex_deleted(slot)?;
+        let cascade = (|| -> Result<()> {
+            for name in &self.structural {
+                w.structural_mut(name).expect("declared").on_vertex_deleted(slot)?;
+            }
+            for name in &self.identified {
+                w.identified_mut(name).expect("declared").on_vertex_deleted(slot)?;
+            }
+            for name in &self.hyper {
+                w.hyper_mut(name).expect("declared").on_vertex_deleted(slot)?;
+            }
+            for name in &self.columns {
+                w.column_mut(name).expect("declared").set(slot, Value::Null);
+            }
+            w.vertex_allocator_mut().free(slot);
+            Ok(())
+        })();
+        // An engine fault mid-cascade leaves a partial removal that no op can describe.
+        if cascade.is_err() {
+            self.tainted = true;
         }
-        for name in &self.identified {
-            w.identified_mut(name).expect("declared").on_vertex_deleted(slot)?;
-        }
-        for name in &self.hyper {
-            w.hyper_mut(name).expect("declared").on_vertex_deleted(slot)?;
-        }
-        for name in &self.columns {
-            w.column_mut(name).expect("declared").set(slot, Value::Null);
-        }
-        w.vertex_allocator_mut().free(slot);
+        cascade?;
+        self.log(WalOp::RemoveVertex(v.to_raw()));
         Ok(())
     }
 
@@ -498,9 +1002,13 @@ impl WriteTxn {
     /// first use.
     pub fn set_property(&mut self, v: VertexId, column: &str, value: Value) -> Result<()> {
         self.ensure_column(column)?;
+        let op = self.recording.then(|| WalOp::SetProperty { v: v.to_raw(), column: column.to_string(), value: value.clone() });
         let w = self.w()?;
         let slot = w.vertex_allocator().resolve(v)?;
         w.column_mut(column).expect("declared").set(slot, value);
+        if let Some(op) = op {
+            self.ops.push(op);
+        }
         Ok(())
     }
 
@@ -519,9 +1027,12 @@ impl WriteTxn {
     pub fn add_edge(&mut self, relation: &str, s: VertexId, t: VertexId) -> Result<bool> {
         self.expect_kind(relation, RelationKind::Structural)?;
         let w = self.w()?;
-        with_allocators(w, |w, verts, _| {
+        let r = with_allocators(w, |w, verts, _| {
             Ok(w.structural_mut(relation).expect("declared").add_edge(verts, s, t)?)
-        })
+        });
+        let r = self.note(r)?;
+        self.log(WalOp::AddEdge { relation: relation.to_string(), s: s.to_raw(), t: t.to_raw() });
+        Ok(r)
     }
 
     /// **T-025 bulk load.** Adds every `(src, dst)` pair to structural relation `relation` in
@@ -550,7 +1061,12 @@ impl WriteTxn {
         }
         pairs.sort_unstable();
         pairs.dedup();
-        Ok(w.structural_mut(relation).expect("declared").add_edges_sorted_slots(&pairs))
+        let added = w.structural_mut(relation).expect("declared").add_edges_sorted_slots(&pairs);
+        if self.recording {
+            let edges = edges.iter().map(|&(s, t)| (s.to_raw(), t.to_raw())).collect();
+            self.ops.push(WalOp::AddEdgesBatch { relation: relation.to_string(), edges });
+        }
+        Ok(added)
     }
 
     /// **T-025 bulk load, hyperedges.** Creates one hyperedge per entry of `hyperedges`, each
@@ -559,30 +1075,50 @@ impl WriteTxn {
     /// Same guardrails as [`WriteTxn::add_edges_batch`].
     pub fn add_hyperedges_batch(&mut self, hyper: &str, hyperedges: &[&[(&str, &[VertexId])]]) -> Result<Vec<EdgeId>> {
         self.expect_kind(hyper, RelationKind::Hyper)?;
+        let recording = self.recording;
+        let mut steps: Vec<WalOp> = Vec::new();
         let w = self.w()?;
-        with_allocators(w, |w, verts, edges| {
+        let r = with_allocators(w, |w, verts, edges| {
             let rel = w.hyper_mut(hyper).expect("declared");
             let mut out = Vec::with_capacity(hyperedges.len());
             for members in hyperedges {
                 let e = rel.create_hyperedge(edges).map_err(|e| Error::from(e).with_hyper(hyper))?;
+                if recording {
+                    steps.push(WalOp::CreateHyperedge { hyper: hyper.to_string(), expected: e.to_raw() });
+                }
                 for (role, vs) in members.iter() {
                     for &v in vs.iter() {
                         rel.add_member(verts, edges, e, role, v).map_err(|e| Error::from(e).with_hyper(hyper))?;
+                        if recording {
+                            steps.push(WalOp::AddMember {
+                                hyper: hyper.to_string(),
+                                e: e.to_raw(),
+                                role: role.to_string(),
+                                v: v.to_raw(),
+                            });
+                        }
                     }
                 }
                 out.push(e);
             }
             Ok(out)
-        })
+        });
+        // Steps that succeeded are logged even when a later one failed: the working state
+        // keeps them, so the log must too.
+        self.ops.extend(steps);
+        self.note(r)
     }
 
     /// Removes the structural edge `s -> t` from `relation`. Returns `false` if absent.
     pub fn remove_edge(&mut self, relation: &str, s: VertexId, t: VertexId) -> Result<bool> {
         self.expect_kind(relation, RelationKind::Structural)?;
         let w = self.w()?;
-        with_allocators(w, |w, verts, _| {
+        let r = with_allocators(w, |w, verts, _| {
             Ok(w.structural_mut(relation).expect("declared").remove_edge(verts, s, t)?)
-        })
+        });
+        let r = self.note(r)?;
+        self.log(WalOp::RemoveEdge { relation: relation.to_string(), s: s.to_raw(), t: t.to_raw() });
+        Ok(r)
     }
 
     /// Adds an identified edge `s -> t` to `relation`, minting its `EdgeId`. A second call
@@ -590,18 +1126,24 @@ impl WriteTxn {
     pub fn add_identified_edge(&mut self, relation: &str, s: VertexId, t: VertexId) -> Result<EdgeId> {
         self.expect_kind(relation, RelationKind::Identified)?;
         let w = self.w()?;
-        with_allocators(w, |w, verts, edges| {
+        let r = with_allocators(w, |w, verts, edges| {
             Ok(w.identified_mut(relation).expect("declared").add_edge(verts, edges, s, t)?)
-        })
+        });
+        let e = self.note(r)?;
+        self.log(WalOp::AddIdentifiedEdge { relation: relation.to_string(), s: s.to_raw(), t: t.to_raw(), expected: e.to_raw() });
+        Ok(e)
     }
 
     /// Removes one identified edge (`edge`, between `s` and `t`). Returns `false` if absent.
     pub fn remove_identified_edge(&mut self, relation: &str, s: VertexId, t: VertexId, edge: EdgeId) -> Result<bool> {
         self.expect_kind(relation, RelationKind::Identified)?;
         let w = self.w()?;
-        with_allocators(w, |w, verts, _| {
+        let r = with_allocators(w, |w, verts, _| {
             Ok(w.identified_mut(relation).expect("declared").remove_edge(verts, s, t, edge)?)
-        })
+        });
+        let r = self.note(r)?;
+        self.log(WalOp::RemoveIdentifiedEdge { relation: relation.to_string(), s: s.to_raw(), t: t.to_raw(), edge: edge.to_raw() });
+        Ok(r)
     }
 
     /// Whether `s -> t` exists in `relation` (structural or identified), as of now.
@@ -622,48 +1164,71 @@ impl WriteTxn {
     /// may appear more than once; a vertex may play several roles. Returns the hyperedge id.
     pub fn add_hyperedge(&mut self, hyper: &str, members: &[(&str, &[VertexId])]) -> Result<EdgeId> {
         self.expect_kind(hyper, RelationKind::Hyper)?;
+        let recording = self.recording;
+        let mut steps: Vec<WalOp> = Vec::new();
         let w = self.w()?;
-        with_allocators(w, |w, verts, edges| {
+        let r = with_allocators(w, |w, verts, edges| {
             let rel = w.hyper_mut(hyper).expect("declared");
             let e = rel.create_hyperedge(edges).map_err(|e| Error::from(e).with_hyper(hyper))?;
+            if recording {
+                steps.push(WalOp::CreateHyperedge { hyper: hyper.to_string(), expected: e.to_raw() });
+            }
             for (role, vs) in members {
                 for &v in vs.iter() {
                     rel.add_member(verts, edges, e, role, v).map_err(|e| Error::from(e).with_hyper(hyper))?;
+                    if recording {
+                        steps.push(WalOp::AddMember {
+                            hyper: hyper.to_string(),
+                            e: e.to_raw(),
+                            role: role.to_string(),
+                            v: v.to_raw(),
+                        });
+                    }
                 }
             }
             Ok(e)
-        })
+        });
+        // A failure part-way (a stale member) keeps the hyperedge and the members added so
+        // far in the working state, so those steps are logged too.
+        self.ops.extend(steps);
+        self.note(r)
     }
 
     /// Adds `v` as a `role` member of hyperedge `e`. Returns `false` if already a member.
     pub fn add_member(&mut self, hyper: &str, e: EdgeId, role: &str, v: VertexId) -> Result<bool> {
         self.expect_kind(hyper, RelationKind::Hyper)?;
         let w = self.w()?;
-        with_allocators(w, |w, verts, edges| {
+        let r = with_allocators(w, |w, verts, edges| {
             w.hyper_mut(hyper)
                 .expect("declared")
                 .add_member(verts, edges, e, role, v)
                 .map_err(|e| Error::from(e).with_hyper(hyper))
-        })
+        });
+        let r = self.note(r)?;
+        self.log(WalOp::AddMember { hyper: hyper.to_string(), e: e.to_raw(), role: role.to_string(), v: v.to_raw() });
+        Ok(r)
     }
 
     /// Removes `v`'s `role` membership in hyperedge `e`. Returns `false` if absent.
     pub fn remove_member(&mut self, hyper: &str, e: EdgeId, role: &str, v: VertexId) -> Result<bool> {
         self.expect_kind(hyper, RelationKind::Hyper)?;
         let w = self.w()?;
-        with_allocators(w, |w, verts, edges| {
+        let r = with_allocators(w, |w, verts, edges| {
             w.hyper_mut(hyper)
                 .expect("declared")
                 .remove_member(verts, edges, e, role, v)
                 .map_err(|e| Error::from(e).with_hyper(hyper))
-        })
+        });
+        let r = self.note(r)?;
+        self.log(WalOp::RemoveMember { hyper: hyper.to_string(), e: e.to_raw(), role: role.to_string(), v: v.to_raw() });
+        Ok(r)
     }
 
     /// Deletes hyperedge `e` (every membership in every role) and frees its id.
     pub fn remove_hyperedge(&mut self, hyper: &str, e: EdgeId) -> Result<()> {
         self.expect_kind(hyper, RelationKind::Hyper)?;
         let w = self.w()?;
-        with_allocators(w, |w, _, edges| {
+        let r = with_allocators(w, |w, _, edges| {
             w.hyper_mut(hyper)
                 .expect("declared")
                 .delete_hyperedge(edges, e)
@@ -671,7 +1236,10 @@ impl WriteTxn {
             let slot = edges.resolve(e)?;
             edges.free(slot);
             Ok(())
-        })
+        });
+        self.note(r)?;
+        self.log(WalOp::RemoveHyperedge { hyper: hyper.to_string(), e: e.to_raw() });
+        Ok(())
     }
 
     /// The `role` members of hyperedge `e`, as of now.

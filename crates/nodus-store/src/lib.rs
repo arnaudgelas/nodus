@@ -40,6 +40,8 @@ pub mod segment;
 
 #[cfg(test)]
 mod log_crash_tests;
+#[cfg(test)]
+mod log_reset_tests;
 
 pub use checkpoint::{CheckpointError, CheckpointStore, LoadedCheckpoint, FORMAT_VERSION};
 pub use log::{Log, LogConfig, ReplayResult, TornSegment};

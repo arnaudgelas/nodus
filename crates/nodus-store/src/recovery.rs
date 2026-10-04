@@ -125,6 +125,7 @@ fn total_log_bytes(dir: &Path) -> std::io::Result<u64> {
 pub struct RecoveryPlan {
     records: Vec<Record>,
     torn_segment: Option<TornSegment>,
+    last_txn_id: Option<u64>,
 }
 
 impl RecoveryPlan {
@@ -186,6 +187,7 @@ impl RecoveryPlan {
         // Framing is not applied as an operation. An empty starting state has no
         // watermark: transaction zero is a valid committed transaction too. Only
         // checkpoint recovery excludes IDs at or below its actual watermark.
+        let last_txn_id = records.iter().map(|r| r.txn_id).max();
         let records: Vec<Record> = records
             .into_iter()
             .filter(|r| r.kind == RecordKind::Data && watermark_txn_id.is_none_or(|id| r.txn_id > id))
@@ -194,7 +196,15 @@ impl RecoveryPlan {
         Ok(RecoveryPlan {
             records,
             torn_segment,
+            last_txn_id,
         })
+    }
+
+    /// The highest committed transaction ID found in the log (including transactions at or
+    /// below a checkpoint watermark), or `None` for an empty log. A writer resuming after
+    /// recovery must allocate IDs above `max(watermark, last_txn_id)`.
+    pub fn last_txn_id(&self) -> Option<u64> {
+        self.last_txn_id
     }
 
     /// The ordered `Data` records of every committed transaction, in on-disk (commit)

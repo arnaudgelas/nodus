@@ -230,6 +230,7 @@ dependencies = [
  "libc",
  "nodus-algo",
  "nodus-core",
+ "nodus-oracle",
  "nodus-store",
  "serde_json",
  "toml",
