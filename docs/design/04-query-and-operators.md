@@ -316,7 +316,7 @@ measured at V = 10⁴-10⁵ on Erdős–Rényi). On real graphs and on ER at the
 fast path is **slower** than the old path at large V: after/before = **0.36x** web-Google
 (651 -> 1 815 ns, V = 875 713), **0.17x** roadNet-CA (460 -> 2 717 ns, V = 1.97 M), **0.11x**
 soc-LiveJournal1 (1.07 -> 9.8 us, V = 4.85 M); ER at the same V gives 0.31x. It scales with V
-(per-call O(V) work), not with skew. **Regression open**, not fixed on this branch. The 3-hop
+(per-call O(V) work), not with skew. **Regression open at the time of this measurement; FIXED in lane `one-hop-regression`, integrated in lane `final` (`V0-SCAFFOLD-STATUS.md` §47): root cause was an O(V) bitmap zero-fill per call; the new `Visited` set makes the call O(slots touched), and the slot path is now 4.0x-6.8x faster than the old path at every V measured (0.09-0.16 us at V = 10^5..5x10^6). The 3-hop
 and unbounded rows still win on real graphs (unbounded reach 8.4-9x on Google/road/LJ; 3-hop
 BFS 6.2-183x except road-like bounded-degree graphs, 1.0x). The `ExpandRows` and
 small-frontier crossover sweeps (§6) were run on real graphs but not analysed

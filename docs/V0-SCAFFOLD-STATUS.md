@@ -7093,7 +7093,7 @@ No new third-party dependency was added. `graphblas-sys` was added to `nodus-alg
   from generated Erdős–Rényi graphs, and the read-path split is fan-out sensitive.
   **Superseded-by §42:** the real-dataset run found the §37 1-hop fast path **slower** than the
   old path at V ≥ 8·10⁵ (0.11x-0.36x; §37 measured only V ≤ 10⁵, where it was a 1.8x-4.6x win).
-  The original §37 figures are unchanged and correct for their V; the regression is open.
+  The original §37 figures are unchanged and correct for their V; the regression was open here and is **FIXED in §47**.
 - **Reverse-direction and co-membership traversal were not swept** across scales; only the
   forward `Structural` path has a full before/after table (the reverse path is implemented,
   goes through the same `CsrView` over the D-08 transposes, and is covered by the oracle
@@ -7759,7 +7759,7 @@ Findings that change earlier claims (originals are kept and marked superseded-by
    The ~200 B constant (`memory-model.md`, 203.6/206.2) holds for ER at V = E/10 only; it varies
    210-370 B with V/E on ER alone. Identified on LJ would be ~18-25 GB (not run); infeasible beyond
    ~50 M edges on 24 GiB. `memory-model.md` annotated.
-2. **The §37 1-hop fast path is slower at large V, regression open.** after/before 0.36x web-Google
+2. **The §37 1-hop fast path is slower at large V, regression open (FIXED later, §47).** after/before 0.36x web-Google
    (651 -> 1 815 ns), 0.17x roadNet-CA, 0.11x LiveJournal (1.07 -> 9.8 us); ER at the same V 0.31x. It
    scales with V (per-call O(V) work), not skew; §37 only measured V <= 10^5, where it won 1.8x-4.6x.
    Needs the fast-path owner. Annotated in §37.10 and `design/04` §8b.
@@ -7789,7 +7789,7 @@ Verified by listing the files and running `ci/check-notice.sh` and `scripts/chec
 - **`docs/api-guide.md`** (T-093): Rust facade and `nodus-py` guide whose samples are excerpts of
   compiled/run examples (`crates/nodus/examples/api_guide.rs`, `crates/nodus-py/examples/api_guide.py`);
   `scripts/check-api-guide.py` fails if a fenced block drifts (22 Rust + 22 Python blocks match at
-  merge). It predates §41, so SSSP and `RowQuery::join` are not in the guide.
+  merge). It predated §41, so SSSP and `RowQuery::join` were not in the guide; the integration lane (§46) added SSSP, joins (Rust and Python), the Rust fork guard and `iter_present` to it and to both example files (26 Rust + 24 Python blocks checked).
 - **Section 39 reconstruction.** The original §39 text was lost; the lane rebuilt it from
   `format.md` §15, `05` §1a, D-24 and `nodus-bench` `checkpoint.rs`, and states unrecorded items as
   such (§39.6). Dangling §39 citations in `docs/golden-queries.md` and `test_golden_queries.py` were

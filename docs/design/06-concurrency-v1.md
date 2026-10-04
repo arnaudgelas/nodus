@@ -22,16 +22,16 @@ before v0 ships and Phase P's workload answer (Q-02) is known.
   `GB_ATOMIC_READ/WRITE` compile to nothing (`V0-SCAFFOLD-STATUS.md` §32) — which is why this
   row was re-worded to *exclusive*: a shared read lock does not exclude it. That hazard is now
   removed at its source (§5 below), so the row reverts to a dormant fallback.
-- **The database-wide guard T-034 added is still in place, and now for no engine reason.**
-  §29 withdrew its original justification (the crash was a double free in
-  `container::publish`, since fixed); §29.5 planned removal behind two gates; §32 ran them
-  and gate (a) failed on the reader-vs-reader race above, so the guard was kept — while
-  never addressing that failure, since both racing threads were readers holding `read()`.
-  §36 (2026-09-27) closed the race at its source and **gate (a) now passes in all four
-  configurations, including the exact command that failed**, verified against a control run of
-  the pre-fix code that still reports it. Removal is
-  blocked only on gate (b), which is currently red for an unrelated reason in
-  `nodus-bench`'s allocator-metering tests (§36.5).
+- **The database-wide guard T-034 added is REMOVED (lane `guard-removal`, integrated in lane
+  `final`; `V0-SCAFFOLD-STATUS.md` §44).** §29 withdrew its original justification (the crash was a
+  double free in `container::publish`, since fixed); §29.5 gated removal on (a) sanitizers over the
+  unguarded probes and (b) a process-per-test CI job. §36 closed the one real reader-vs-reader hazard
+  at its source and gate (a) passed; the remaining blocker on gate (b) was a flaky *parallel*
+  `cargo test --workspace` (global-allocator metering assertions and wall-clock ratio assertions),
+  not concurrency, and was fixed in lane `final` without weakening what the tests check (§44.4).
+  `Snapshot`, the relation types and the `Level`/`CsrView`/`Expander` constructors no longer carry or
+  take a lock; readers do not exclude one another or the committer. `LiveView::with_guard` remains as
+  a plain call for source compatibility.
 
 ## 2. Immutable levels per relation (D-15', D-16') — v1 design, ****
 
@@ -80,11 +80,8 @@ applied to a privileged base, because there is no privileged base: levels are pe
 1. Append the transaction to the log (D-23) — the durability boundary.
 2. Build **one new small level** from just this commit's adds and deletes: a CSR assembled
    in Rust from the batch (O(changes)), loaded read-only via the container path (O(1),
-   under the T-034 database-wide guard). That guard's original justification was withdrawn
-   in §29 (the crash was a double free in `publish`, since fixed) and §29.5 planned its
-   removal behind two gates; §32 ran them and gate (a) failed on a reader-vs-reader race the
-   guard never addressed. §36 removed that race at its source and gate (a) now passes, so the
-   guard survives on gate (b) alone — see §1 and §5.
+   with no lock). The T-034 database-wide guard that once wrapped this step was removed
+   (`V0-SCAFFOLD-STATUS.md` §44); see §1 and §5.
 3. Publish a new `Snapshot` whose level list is `[new] ++ old` — old levels are `Arc`-shared,
    so this is O(#levels) pointer copies, never O(state).
 4. Pointer swap. Readers holding the previous `Arc<Snapshot>` keep exactly their levels.
@@ -127,7 +124,7 @@ unreferenced" idea of D-16, obtained for free). The compactor:
    not-yet-compacted level might still hold the edge it shadows (the standard LSM rule),
    otherwise dropped. Deletions are therefore resolved *here*, at merge — this is where the
    v5 design's Δ⁻ "column recheck" went.
-3. Produces a **new** `PublishedMatrix` level (container load, O(1) under the guard).
+3. Produces a **new** `PublishedMatrix` level (container load, O(1)).
 4. Publishes a snapshot with the merged level replacing its inputs. Inputs stay alive
    exactly as long as some reader's `Arc<Snapshot>` references them, then are freed.
 
@@ -156,8 +153,8 @@ An implementation that needs to break one must stop and raise it, not work aroun
 
 - **Stage 1 (v1 now):** level-list snapshot with policy = *compact after every commit*. This
   degenerates to a single-level relation — semantically today's D-14 — but with the O(nnz)
-  copy done as a Rust merge *outside* the guard, so readers' GraphBLAS calls are blocked only
-  for the O(1) container load. Measure commit latency at 10⁷–10⁸ edges.
+  copy done as a Rust merge, so a commit costs the O(1) container load
+  plus the O(nnz) copy (readers are never blocked: the guard that once excluded them is gone). Measure commit latency at 10⁷–10⁸ edges.
 - **Stage 2 (if P-005 shows OLTP-like writes):** enable size-tiered compaction and the
   tombstone read path. No redesign; a policy change plus the newest-wins read loop.
 
@@ -165,11 +162,9 @@ An implementation that needs to break one must stop and raise it, not work aroun
 
 Bounded but real read amplification for point lookups; tombstone semantics subtle enough
 that oracle-differential testing of the merge (T-080 style, 50+ seeds) is mandatory;
-transient memory duplication during a compaction; and every container load still takes the
-T-034 database-wide guard (single-digit µs per commit). The §29.5 removal gates have now
-run (`V0-SCAFFOLD-STATUS.md` §32): the process-per-test CI job exists and passes, ASan is
-clean, TSan is clean on OpenMP-on — and TSan on the OpenMP-**off** build reports a
-reader-vs-reader race inside GraphBLAS on a shared published matrix, so the guard stays.
+transient memory duplication during a compaction; and every container load costs
+single-digit µs per commit (it used to take the T-034 database-wide guard as well; the guard was
+removed, `V0-SCAFFOLD-STATUS.md` §44, with no measurable change in commit latency).
 
 ## 3. Slot retirement (D-05 v1) — v1 design
 
@@ -190,7 +185,7 @@ WriteTxn (writer thread)
   validate constraints                 ← logical failures stop here, never reach the log
   append Begin…Commit to the log, fsync / group commit (F_FULLFSYNC on macOS)
   build this commit's level in Rust (adds + tombstones, O(changes)) · COW column chunks · generation bumps
-  publish: container-load the new level read-only (O(1), under the guard) → new Arc<Snapshot> = [new] ++ old levels
+  publish: container-load the new level read-only (O(1)) → new Arc<Snapshot> = [new] ++ old levels
   pointer swap
   retire slots with this epoch; compaction (§2) runs when the tiering policy fires, never on the commit path
 ```
@@ -238,11 +233,10 @@ Consequences for this document:
 - The D-08 per-level cached transpose (§2, `docs/V0-SCAFFOLD-STATUS.md` §28) is covered by the
   same change without a second mechanism: it is a `Level` published through the same
   `PublishedMatrix::from_arena` chokepoint.
-- **The T-034 database-wide guard is now retained for no engine reason at all.** It is not a
-  GraphBLAS necessity and never was (§29 found the original evidence was a double free in
-  `container::publish`); the one genuine hazard that outlived that finding is gone. Removal is
-  blocked only on gate (b) going green again — which it currently does not, for a reason in
-  `nodus-bench`'s allocator-metering tests and nothing to do with concurrency (§36.5).
+- **The T-034 database-wide guard has since been removed** (`V0-SCAFFOLD-STATUS.md` §44). It was
+  not a GraphBLAS necessity and never was (§29 found the original evidence was a double free in
+  `container::publish`); the one genuine hazard that outlived that finding was closed here, so
+  nothing was left for it to protect.
 
 ## 6. Recorded options
 
