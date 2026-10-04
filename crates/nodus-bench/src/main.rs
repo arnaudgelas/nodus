@@ -514,6 +514,10 @@ fn main() -> ExitCode {
     if cfg!(debug_assertions) {
         eprintln!("warning: this is a debug build; every number below is meaningless for the record. Use --release.");
     }
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = nodus_bench::followups::dispatch(&raw) {
+        return code;
+    }
     let a = match parse_args() {
         Ok(a) => a,
         Err(e) => {

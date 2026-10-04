@@ -158,6 +158,9 @@ pub fn load_matrix_market(path: &Path) -> Result<EdgeList, LoadError> {
 /// sorted and deduplicated; empty hyperedges are dropped. The `NaN`/`Infinity` tokens that
 /// some exporters emit inside `attrs` are tolerated.
 pub fn load_hif(path: &Path) -> Result<HyperList, LoadError> {
+    if crate::hyperfmt::is_benson(path) {
+        return crate::hyperfmt::load_benson(path);
+    }
     let text = std::fs::read_to_string(path)?;
     let mut p = Json { b: text.as_bytes(), i: 0 };
     let root = p.value().map_err(LoadError::Format)?;
