@@ -116,6 +116,12 @@
 //! or after it leaves the new, fully durable checkpoint. The precise guarantee, and what is
 //! not guaranteed, is `docs/format.md` section 12.
 //!
+//! ## Store exclusion
+//!
+//! A persistent `.checkpoint.lock` file coordinates cooperating processes. Open-time
+//! GC and saves hold an exclusive OS file lock; loads hold a shared lock until all
+//! checkpoint files have been read. The lock file is never removed by GC.
+//!
 //! ## Orphan GC on open
 //!
 //! [`CheckpointStore::open`] (and every subsequent [`CheckpointStore::save`]) deletes any
@@ -732,6 +738,120 @@ struct Catalog {
     columns: Vec<String>,
 }
 
+// V2 stores names literally in filenames. Validate the entire catalog before
+// joining any paths or touching checkpoint files; changing the encoding needs v3.
+fn validate_catalog(catalog: &Catalog) -> Result<()> {
+    use std::collections::HashSet;
+    fn name(value: &str) -> Result<()> {
+        if value.is_empty() || matches!(value, "." | "..")
+            || value.chars().any(|c| c.is_control() || matches!(c, '/' | '\\')) {
+            return Err(CheckpointError::Corrupt(format!("unsafe checkpoint name {value:?}")));
+        }
+        Ok(())
+    }
+    let mut names = HashSet::new();
+    let mut files = HashSet::new();
+    let mut declare = |value: &str| -> Result<()> {
+        name(value)?;
+        if !names.insert(value.to_owned()) {
+            return Err(CheckpointError::Corrupt(format!("duplicate catalog name {value:?}")));
+        }
+        Ok(())
+    };
+    // ASCII case folding also catches aliases on the usual case-insensitive macOS
+    // volume. Literal v2 names are retained for accepted catalogs.
+    let mut file = |path: String| -> Result<()> {
+        if !files.insert(path.to_ascii_lowercase()) {
+            return Err(CheckpointError::Corrupt(format!("ambiguous checkpoint filename {path:?}")));
+        }
+        Ok(())
+    };
+    for e in &catalog.structural {
+        declare(&e.name)?;
+        file(format!("rel/{}.grbmat", e.name))?;
+    }
+    for e in &catalog.identified {
+        declare(&e.name)?;
+        file(format!("rel/{}.idmat", e.name))?;
+    }
+    for e in &catalog.hyper {
+        declare(&e.name)?;
+        if e.roles.is_empty() {
+            return Err(CheckpointError::Corrupt("hyper-relation has no roles".into()));
+        }
+        let mut roles = HashSet::new();
+        for role in &e.roles {
+            name(role)?;
+            if !roles.insert(role) {
+                return Err(CheckpointError::Corrupt(format!("duplicate hyper role {role:?}")));
+            }
+            file(format!("inc/{}__{role}.grbmat", e.name))?;
+        }
+    }
+    for column in &catalog.columns {
+        declare(column)?;
+        file(format!("col/{column}.col"))?;
+    }
+    Ok(())
+}
+
+// A CRC-valid catalog can still name two spellings of one filesystem object.
+// Detect aliases before reconstruction, so one relation cannot impersonate another.
+fn validate_catalog_files(dir: &Path, catalog: &Catalog) -> Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    let mut identities = std::collections::HashSet::new();
+    if !fs::symlink_metadata(dir)?.file_type().is_dir() {
+        return Err(CheckpointError::Corrupt("snapshot path is not a plain directory".into()));
+    }
+    for sub in ["rel", "inc", "col"] {
+        match fs::symlink_metadata(dir.join(sub)) {
+            Ok(metadata) if !metadata.file_type().is_dir() =>
+                return Err(CheckpointError::Corrupt(format!("checkpoint directory {sub:?} is not a plain directory"))),
+            Ok(_) => {},
+            // Empty directories need not survive a checkpoint directory copy.
+            // If the catalog uses this directory, the object metadata checks fail.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut check = |path: PathBuf| -> Result<()> {
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.file_type().is_file() {
+            return Err(CheckpointError::Corrupt(format!("checkpoint object {path:?} is not a plain file")));
+        }
+        #[cfg(unix)]
+        if !identities.insert((metadata.dev(), metadata.ino())) {
+            return Err(CheckpointError::Corrupt(format!("checkpoint object {path:?} aliases another catalog entry")));
+        }
+        Ok(())
+    };
+    for e in &catalog.structural { check(dir.join("rel").join(format!("{}.grbmat", e.name)))?; }
+    for e in &catalog.identified { check(dir.join("rel").join(format!("{}.idmat", e.name)))?; }
+    for e in &catalog.hyper {
+        for role in &e.roles { check(dir.join("inc").join(format!("{}__{role}.grbmat", e.name)))?; }
+    }
+    for name in &catalog.columns { check(dir.join("col").join(format!("{name}.col")))?; }
+    Ok(())
+}
+
+fn snapshot_catalog(snapshot: &Snapshot) -> Catalog {
+    Catalog {
+        structural: snapshot.structural_iter().map(|(name, rel)| StructuralEntry {
+            name: name.to_owned(), capacity: rel.capacity(),
+        }).collect(),
+        identified: snapshot.identified_iter().map(|(name, rel)| IdentifiedEntry {
+            name: name.to_owned(), capacity: rel.capacity(),
+        }).collect(),
+        hyper: snapshot.hyper_iter().map(|(name, rel)| HyperEntry {
+            name: name.to_owned(), roles: rel.roles().map(str::to_owned).collect(),
+            vertex_capacity: rel.vertex_capacity(), edge_capacity: rel.edge_capacity(),
+        }).collect(),
+        columns: snapshot.column_iter().map(|(name, _)| name.to_owned()).collect(),
+    }
+}
+
 fn write_catalog(path: &Path, catalog: &Catalog) -> Result<()> {
     write_checked_stream(path, |mut w| {
         write_header(&mut w, MAGIC_CATALOG, FORMAT_VERSION)?;
@@ -822,12 +942,9 @@ fn read_catalog(path: &Path, limit: u64) -> Result<Catalog> {
         columns.push(read_str(&mut r)?);
     }
 
-    Ok(Catalog {
-        structural,
-        identified,
-        hyper,
-        columns,
-    })
+    let catalog = Catalog { structural, identified, hyper, columns };
+    validate_catalog(&catalog)?;
+    Ok(catalog)
 }
 
 fn write_generations(
@@ -1068,8 +1185,19 @@ impl CheckpointStore {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
         let store = CheckpointStore { root };
+        let _lock = store.lock(false)?;
         store.gc_orphans()?;
         Ok(store)
+    }
+
+    // Each operation opens a separate handle: a shared File handle would make
+    // locks from threads of the same process alias on some platforms. Closing the
+    // handle releases its lock, including on error or process termination.
+    fn lock(&self, shared: bool) -> Result<fs::File> {
+        let file = fs::OpenOptions::new().read(true).write(true).create(true)
+            .truncate(false).open(self.root.join(".checkpoint.lock"))?;
+        if shared { file.lock_shared()?; } else { file.lock()?; }
+        Ok(file)
     }
 
     fn manifest_path(&self) -> PathBuf {
@@ -1084,6 +1212,16 @@ impl CheckpointStore {
         self.snap_root().join(id.to_string())
     }
 
+    fn validate_snap_root(&self) -> Result<()> {
+        match fs::symlink_metadata(self.snap_root()) {
+            Ok(metadata) if !metadata.file_type().is_dir() =>
+                Err(CheckpointError::Corrupt("snap path is not a plain directory".into())),
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn read_manifest(&self) -> Result<Option<ManifestData>> {
         let path = self.manifest_path();
         if !path.exists() {
@@ -1096,6 +1234,7 @@ impl CheckpointStore {
 
     /// Deletes every `snap/<N>` directory not referenced by the current `MANIFEST`.
     fn gc_orphans(&self) -> Result<()> {
+        self.validate_snap_root()?;
         let current = self.read_manifest()?.map(|m| m.snapshot_id);
         // Leftover staged MANIFESTs from a crashed save.
         for entry in fs::read_dir(&self.root)? {
@@ -1134,6 +1273,9 @@ impl CheckpointStore {
     ///
     /// Returns the new checkpoint's sequence number.
     pub fn save(&self, snapshot: &Snapshot, watermark_txn_id: u64) -> Result<u64> {
+        validate_catalog(&snapshot_catalog(snapshot))?;
+        let _lock = self.lock(false)?;
+        self.validate_snap_root()?;
         let next_id = self.read_manifest()?.map(|m| m.snapshot_id + 1).unwrap_or(0);
         let dir = self.snap_dir(next_id);
         // A leftover directory with this id (a crashed earlier save whose open-time GC did
@@ -1244,12 +1386,15 @@ impl CheckpointStore {
         ctx: &Context,
         limit: crate::recovery::MemoryLimit,
     ) -> Result<Option<LoadedCheckpoint>> {
+        let _lock = self.lock(true)?;
+        self.validate_snap_root()?;
         let limit = limit.0;
         let Some(manifest) = self.read_manifest()? else {
             return Ok(None);
         };
         let dir = self.snap_dir(manifest.snapshot_id);
         let catalog = read_catalog(&dir.join("catalog"), limit)?;
+        validate_catalog_files(&dir, &catalog)?;
         let (vertex_allocator, edge_allocator) = read_generations(&dir.join("generations"), limit)?;
         let v_slots = vertex_allocator.slot_count() as u64;
         let e_slots = edge_allocator.slot_count() as u64;
@@ -1815,6 +1960,213 @@ mod tests {
         for role in ["organizer", "attendee"] {
             assert_eq!(meeting.role_entries(role), lmeeting.role_entries(role), "{role} entries");
         }
+    }
+
+    #[test]
+    fn unsafe_names_and_filename_collisions_fail_before_save_changes_any_files() {
+        let dir = temp_dir("unsafe-names");
+        let store = CheckpointStore::open(&dir).unwrap();
+        store.save(&Snapshot::empty(), 0).unwrap();
+        let before = fs::read(dir.join("MANIFEST")).unwrap();
+        let outside = dir.with_file_name(format!("{}-outside.grbmat", dir.file_name().unwrap().to_str().unwrap()));
+        fs::write(&outside, b"outside sentinel").unwrap();
+        let absolute = outside.with_extension("").to_string_lossy().into_owned();
+        let traversal = format!("../../../../{}", outside.file_stem().unwrap().to_str().unwrap());
+        let ctx = Context::new();
+        for scenario in 0..7 {
+            let db = Database::new();
+            db.commit(|w| {
+                match scenario {
+                    0 => w.insert_structural(&absolute, StructuralRelation::new(&ctx).unwrap())?,
+                    1 => w.insert_structural(&traversal, StructuralRelation::new(&ctx).unwrap())?,
+                    2 => w.insert_column("../bad", Column::new())?,
+                    3 => w.insert_identified("..\\bad", IdentifiedRelation::new(&ctx).unwrap())?,
+                    4 => w.insert_hyper("hyper", HyperRelation::new(&ctx, &["../role"]).unwrap())?,
+                    5 => {
+                        w.insert_hyper("a__b", HyperRelation::new(&ctx, &["c"]).unwrap())?;
+                        w.insert_hyper("a", HyperRelation::new(&ctx, &["b__c"]).unwrap())?;
+                    }
+                    _ => {
+                        w.insert_structural("Case", StructuralRelation::new(&ctx).unwrap())?;
+                        w.insert_structural("case", StructuralRelation::new(&ctx).unwrap())?;
+                    }
+                }
+                Ok(())
+            }).unwrap();
+            assert!(matches!(store.save(&db.read(), 1), Err(CheckpointError::Corrupt(_))), "scenario {scenario}");
+            assert_eq!(fs::read(dir.join("MANIFEST")).unwrap(), before);
+            assert!(!dir.join("snap/1").exists(), "preflight must precede checkpoint creation");
+            assert_eq!(fs::read(&outside).unwrap(), b"outside sentinel");
+        }
+        fs::remove_file(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_snap_root_cannot_escape_store_gc_or_save() {
+        let outside = temp_dir("outside-snap");
+        fs::create_dir(outside.join("0")).unwrap();
+        fs::write(outside.join("0/sentinel"), b"keep").unwrap();
+        let dir = temp_dir("symlink-snap");
+        let store = CheckpointStore::open(&dir).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("snap")).unwrap();
+        assert!(matches!(CheckpointStore::open(&dir), Err(CheckpointError::Corrupt(_))));
+        assert!(matches!(store.save(&Snapshot::empty(), 0), Err(CheckpointError::Corrupt(_))));
+        assert!(matches!(store.load(&Context::new()), Err(CheckpointError::Corrupt(_))));
+        assert_eq!(fs::read(outside.join("0/sentinel")).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_objects_cannot_alias_or_follow_symlinks() {
+        let ctx = Context::new();
+        let db = Database::new();
+        db.commit(|w| {
+            w.insert_structural("first", StructuralRelation::new(&ctx).unwrap())?;
+            w.insert_structural("second", StructuralRelation::new(&ctx).unwrap())?;
+            Ok(())
+        }).unwrap();
+        for symlink in [false, true] {
+            let dir = temp_dir("object-alias");
+            let store = CheckpointStore::open(&dir).unwrap();
+            store.save(&db.read(), 0).unwrap();
+            let first = dir.join("snap/0/rel/first.grbmat");
+            let second = dir.join("snap/0/rel/second.grbmat");
+            fs::remove_file(&second).unwrap();
+            if symlink { std::os::unix::fs::symlink(&first, &second).unwrap(); }
+            else { fs::hard_link(&first, &second).unwrap(); }
+            assert!(matches!(store.load(&ctx), Err(CheckpointError::Corrupt(_))));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unicode_filename_alias_cannot_overwrite_data_or_publish_a_checkpoint() {
+        let dir = temp_dir("unicode-alias");
+        let store = CheckpointStore::open(&dir).unwrap();
+        store.save(&Snapshot::empty(), 0).unwrap();
+        let before = fs::read(dir.join("MANIFEST")).unwrap();
+        let composed = "\u{00e9}";
+        let decomposed = "e\u{301}";
+        let probe = dir.join(composed);
+        fs::write(&probe, b"probe").unwrap();
+        let aliases = dir.join(decomposed).exists();
+        fs::remove_file(probe).unwrap();
+        let ctx = Context::new();
+        let db = Database::new();
+        db.commit(|w| {
+            w.insert_structural(composed, StructuralRelation::new(&ctx).unwrap())?;
+            w.insert_structural(decomposed, StructuralRelation::new(&ctx).unwrap())?;
+            Ok(())
+        }).unwrap();
+        let result = store.save(&db.read(), 1);
+        if aliases {
+            assert!(matches!(result, Err(CheckpointError::Io(ref e)) if e.kind() == io::ErrorKind::AlreadyExists));
+            assert_eq!(fs::read(dir.join("MANIFEST")).unwrap(), before);
+            assert_eq!(store.load(&ctx).unwrap().unwrap().snapshot_id(), 0);
+            // The failed checkpoint is unpublished; reopen removes it safely.
+            CheckpointStore::open(&dir).unwrap();
+            assert!(!dir.join("snap/1").exists());
+            // A forged, CRC-valid catalog must not load one physical matrix twice.
+            let base = dir.join("snap/0");
+            fs::remove_file(base.join("catalog")).unwrap();
+            let catalog = Catalog { structural: vec![
+                StructuralEntry { name: composed.into(), capacity: 1 },
+                StructuralEntry { name: decomposed.into(), capacity: 1 },
+            ], ..Catalog::default() };
+            write_catalog(&base.join("catalog"), &catalog).unwrap();
+            write_bool_matrix(&base.join("rel").join(format!("{composed}.grbmat")), 1, &[]).unwrap();
+            assert!(matches!(store.load(&ctx), Err(CheckpointError::Corrupt(_))));
+        } else {
+            // Filesystems with distinct spellings preserve both Unicode names.
+            assert_eq!(result.unwrap(), 1);
+            let loaded = store.load(&ctx).unwrap().unwrap();
+            assert!(loaded.snapshot().structural(composed).is_some());
+            assert!(loaded.snapshot().structural(decomposed).is_some());
+        }
+    }
+
+    #[test]
+    fn malicious_catalog_is_rejected_before_object_paths_are_read() {
+        let dir = temp_dir("unsafe-catalog");
+        let store = CheckpointStore::open(&dir).unwrap();
+        store.save(&Snapshot::empty(), 0).unwrap();
+        let ctx = Context::new();
+        for catalog in [
+            Catalog { columns: vec!["../../outside".into()], ..Catalog::default() },
+            Catalog { structural: vec![StructuralEntry { name: "/outside".into(), capacity: 1 }], ..Catalog::default() },
+            Catalog { hyper: vec![
+                HyperEntry { name: "a__b".into(), roles: vec!["c".into()], vertex_capacity: 1, edge_capacity: 1 },
+                HyperEntry { name: "a".into(), roles: vec!["b__c".into()], vertex_capacity: 1, edge_capacity: 1 },
+            ], ..Catalog::default() },
+        ] {
+            // CRC-valid hostile catalog, without any corresponding object files.
+            let path = dir.join("snap/0/catalog");
+            fs::remove_file(&path).unwrap();
+            write_catalog(&path, &catalog).unwrap();
+            assert!(matches!(store.load(&ctx), Err(CheckpointError::Corrupt(_))));
+        }
+    }
+
+    #[test]
+    fn simultaneous_thread_saves_open_gc_and_loads_are_serialized() {
+        let dir = temp_dir("concurrent-threads");
+        CheckpointStore::open(&dir).unwrap().save(&Snapshot::empty(), 0).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let dir = &dir;
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    let (db, _) = build_sample_database();
+                    let ctx = Context::new();
+                    barrier.wait();
+                    for _ in 0..3 {
+                        let store = CheckpointStore::open(dir).unwrap();
+                        store.save(&db.read(), 7).unwrap();
+                        let loaded = store.load(&ctx).unwrap().unwrap();
+                        assert_eq!(loaded.watermark_txn_id(), 7);
+                        assert_eq!(loaded.snapshot().structural_iter().count(), 1);
+                    }
+                });
+            }
+        });
+        let store = CheckpointStore::open(&dir).unwrap();
+        assert_eq!(store.load(&Context::new()).unwrap().unwrap().snapshot_id(), 12);
+    }
+
+    #[test]
+    #[ignore = "helper launched by concurrent_checkpoint_processes"]
+    fn concurrent_checkpoint_process_helper() {
+        let Some(dir) = std::env::var_os("NODUS_CHECKPOINT_PROCESS_TEST") else { return };
+        let (db, _) = build_sample_database();
+        let ctx = Context::new();
+        for _ in 0..3 {
+            let store = CheckpointStore::open(&dir).unwrap();
+            store.save(&db.read(), 7).unwrap();
+            assert_eq!(store.load(&ctx).unwrap().unwrap().watermark_txn_id(), 7);
+        }
+    }
+
+    #[test]
+    fn concurrent_checkpoint_processes() {
+        let dir = temp_dir("concurrent-processes");
+        CheckpointStore::open(&dir).unwrap().save(&Snapshot::empty(), 7).unwrap();
+        let mut children = Vec::new();
+        for _ in 0..3 {
+            children.push(std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "checkpoint::tests::concurrent_checkpoint_process_helper", "--ignored"])
+                .env("NODUS_CHECKPOINT_PROCESS_TEST", &dir)
+                .stdout(std::process::Stdio::null()).spawn().unwrap());
+        }
+        let ctx = Context::new();
+        for _ in 0..20 {
+            let store = CheckpointStore::open(&dir).unwrap();
+            assert_eq!(store.load(&ctx).unwrap().unwrap().watermark_txn_id(), 7);
+        }
+        for mut child in children { assert!(child.wait().unwrap().success()); }
+        let store = CheckpointStore::open(&dir).unwrap();
+        assert_eq!(store.load(&ctx).unwrap().unwrap().snapshot_id(), 9);
     }
 
     #[test]

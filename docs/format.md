@@ -441,6 +441,27 @@ from colliding with a freed one.
 
 ## 12. Write protocol, atomicity, and orphan GC
 
+Store operations coordinate through OS file locks on a persistent `.checkpoint.lock`.
+Opening (including orphan GC) and saving hold exclusive locks; loading holds a shared
+lock until all checkpoint files have been read. Cooperating threads and processes cannot
+remove a checkpoint still being saved or loaded. The lock file is store metadata and is
+not a versioned checkpoint file.
+
+V2 uses literal schema names in filenames. Before any checkpoint write, save validates the
+whole catalog: names must be nonempty and cannot be `.` or `..`, contain path separators
+(`/` or `\`), or contain control characters. Names must be unique in the catalog namespace;
+hyper roles must be nonempty and unique per relation. Generated filenames must be distinct,
+including after ASCII case folding (for case-insensitive volumes). Ambiguous hyper pairs
+such as `(a__b, c)` and `(a, b__c)` are rejected. Load applies the same validation before
+joining object paths. Accepted names keep their existing v2 filenames, including `@label:L`.
+Unicode names remain supported. Filesystem-specific aliases (such as composed/decomposed
+Unicode spellings on macOS) are caught by creating each data file exclusively: an existing
+filename fails the save instead of overwriting another relation. That failed checkpoint
+remains unpublished and the previous MANIFEST/checkpoint stays valid. Exact and ASCII case
+collisions are rejected in preflight; Unicode aliases may fail during the unpublished write.
+Loads also reject object files that alias the same file identity on Unix, and reject symlink
+object files/directories, preventing a forged catalog from reading another relation's data.
+
 `save(snapshot, watermark_txn_id)`:
 
 1. `N := (MANIFEST's snapshot_id) + 1`, or `0` when there is no `MANIFEST`. A leftover

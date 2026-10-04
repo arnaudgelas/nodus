@@ -118,6 +118,8 @@ fn capture(root: &Path) -> Tree {
             if path.is_dir() {
                 walk(base, &path, out);
             } else {
+                // Store coordination metadata is not part of the checkpoint format.
+                if entry.file_name() == ".checkpoint.lock" { continue; }
                 let rel = path.strip_prefix(base).expect("under base");
                 out.insert(
                     rel.to_string_lossy().replace('\\', "/"),
