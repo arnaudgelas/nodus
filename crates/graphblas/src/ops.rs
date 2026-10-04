@@ -64,6 +64,7 @@ builtin_const!(Semiring, land_lor_bool, GrB_LAND_LOR_SEMIRING_BOOL);
 builtin_const!(Semiring, plus_times_fp64, GrB_PLUS_TIMES_SEMIRING_FP64);
 builtin_const!(Semiring, plus_times_int64, GrB_PLUS_TIMES_SEMIRING_INT64);
 builtin_const!(Semiring, min_plus_int64, GrB_MIN_PLUS_SEMIRING_INT64);
+builtin_const!(Semiring, min_plus_fp64, GrB_MIN_PLUS_SEMIRING_FP64);
 builtin_const!(Semiring, any_pair_bool, GxB_ANY_PAIR_BOOL);
 builtin_const!(Semiring, min_firsti_int32, GxB_MIN_FIRSTI_INT32);
 builtin_const!(Semiring, min_firsti_int64, GxB_MIN_FIRSTI_INT64);

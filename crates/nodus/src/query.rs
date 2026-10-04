@@ -18,6 +18,7 @@ use crate::error::Result;
 
 pub use nodus_algo::ir::{ComembershipForm, PlanOp, Predicate, RoleOp};
 pub use nodus_algo::plan::{BridgeKind, Executor, Plan, PlanStep, StepKind};
+pub use nodus_algo::join::JoinKind;
 pub use nodus_algo::query::Row;
 pub use nodus_core::traversal::{Direction, MaxHops};
 
@@ -145,9 +146,70 @@ impl<'s> RowQuery<'s> {
         self.inner.count()
     }
 
+    /// Hash join with `right` on `self.left_key == right.right_key` (D-28). `kind` picks inner,
+    /// left, right or full outer; an unmatched row of a preserved side is returned with a
+    /// padded (`None`) other side. Builds the hash table from the smaller input. A null key
+    /// never matches. [`crate::Error::UngatheredColumn`] if a key column was not gathered.
+    pub fn join(&self, right: &RowQuery<'_>, left_key: &str, right_key: &str, kind: JoinKind) -> Result<JoinedRows> {
+        let r = nodus_algo::join::hash_join_with(
+            &self.inner,
+            &right.inner,
+            left_key,
+            right_key,
+            kind,
+            nodus_algo::join::BuildSide::Auto,
+        )?;
+        Ok(JoinedRows {
+            left_columns: r.left_columns().to_vec(),
+            right_columns: r.right_columns().to_vec(),
+            rows: r.rows().iter().map(|o| JoinedRow { left: o.left.clone(), right: o.right.clone() }).collect(),
+        })
+    }
+
     /// D-28 `Collect` bridge: the rows' vertices become a vertex set again.
     pub fn collect(self) -> VertexQuery<'s> {
         VertexQuery { inner: self.inner.collect() }
+    }
+}
+
+/// One output row of [`RowQuery::join`]: `None` on a side means that side was padded (it is
+/// an all-`None` row over that side's columns).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinedRow {
+    /// The left row, or `None` for an unmatched right row.
+    pub left: Option<Row>,
+    /// The right row, or `None` for an unmatched left row.
+    pub right: Option<Row>,
+}
+
+/// The result of [`RowQuery::join`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinedRows {
+    rows: Vec<JoinedRow>,
+    left_columns: Vec<String>,
+    right_columns: Vec<String>,
+}
+
+impl JoinedRows {
+    /// The joined rows (order: left-driven for inner/left/full, with full's unmatched right
+    /// rows appended; right-driven for right).
+    pub fn rows(&self) -> &[JoinedRow] {
+        &self.rows
+    }
+
+    /// The number of rows.
+    pub fn count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// The left input's columns (what a padded left row is all-`None` over).
+    pub fn left_columns(&self) -> &[String] {
+        &self.left_columns
+    }
+
+    /// The right input's columns.
+    pub fn right_columns(&self) -> &[String] {
+        &self.right_columns
     }
 }
 

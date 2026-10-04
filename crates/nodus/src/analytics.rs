@@ -50,7 +50,7 @@ use crate::error::{Error, Result};
 use crate::snapshot::Snapshot;
 use nodus_core::{EdgeId, VertexId};
 
-pub use nodus_algo::analytics::{DegreeSummary, PageRankOptions};
+pub use nodus_algo::analytics::{DegreeSummary, PageRankOptions, WeightSide};
 
 /// Which side of a hyper-relation's incidence an s-component computation runs over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +227,17 @@ impl LiveView {
         })
     }
 
+    /// Weighted single-source shortest paths from `source` over `weights` (built by
+    /// [`Snapshot::edge_weights`] on this view). Bellman-Ford over a min-plus relaxation,
+    /// bounded at one round per vertex: [`Error::NegativeCycle`] if a negative cycle is
+    /// reachable from `source`. Unreachable vertices are absent from the result. Distances are
+    /// exact for integer-valued weights.
+    pub fn sssp(&self, weights: &EdgeWeights, source: VertexId) -> Result<Sssp> {
+        let slot = self.slot_of(source)?;
+        let r = algo::sssp(&self.inner, &weights.inner, slot)?;
+        Ok(Sssp { distance: self.map_vertices(r.distance), rounds: r.rounds })
+    }
+
     // --- hypergraph kernels -------------------------------------------------------------
 
     /// Hyperdegree per vertex (how many hyperedges it is in) and size per hyperedge, with
@@ -283,6 +294,43 @@ impl Bfs {
     /// Vertices reached, ascending by slot.
     pub fn reached(&self) -> Vec<VertexId> {
         self.level.iter().map(|&(v, _)| v).collect()
+    }
+}
+
+/// Per-edge weights for a [`LiveView`], materialised from a numeric vertex property column
+/// (see [`Snapshot::edge_weights`]). Owned; pins nothing.
+pub struct EdgeWeights {
+    inner: algo::EdgeWeights,
+}
+
+impl std::fmt::Debug for EdgeWeights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl EdgeWeights {
+    /// Edges left out because the column had no value at their weight endpoint; such edges
+    /// cannot be traversed by [`LiveView::sssp`].
+    pub fn dropped_edges(&self) -> u64 {
+        self.inner.dropped_edges()
+    }
+}
+
+/// What [`LiveView::sssp`] produced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sssp {
+    /// `(vertex, distance from the source)` for every reachable vertex, ascending by slot; the
+    /// source is at 0.0 and unreachable vertices are absent.
+    pub distance: Vec<(VertexId, f64)>,
+    /// Relaxation rounds run (the last one observed no change).
+    pub rounds: u32,
+}
+
+impl Sssp {
+    /// The distance to `v`, or `None` if it is unreachable.
+    pub fn distance_to(&self, v: VertexId) -> Option<f64> {
+        self.distance.iter().find(|&&(id, _)| id == v).map(|&(_, d)| d)
     }
 }
 
@@ -394,6 +442,25 @@ impl Snapshot {
     pub fn hyper_live_view(&self, hyper: &str, roles: &[&str]) -> Result<LiveView> {
         let inner = AlgoView::hyper(self.core(), hyper, roles)?;
         Ok(LiveView::wrap(self, inner))
+    }
+
+    /// Materialise edge weights for `view` from the numeric property column `column`
+    /// (`I64`/`F64`, negatives allowed). Property columns are per-vertex, so an edge
+    /// `u -> v` takes the column value at `v` ([`WeightSide::Target`], the cost of entering
+    /// `v`) or at `u` ([`WeightSide::Source`]); an edge whose endpoint has no value is
+    /// dropped ([`EdgeWeights::dropped_edges`]). [`Error::UnknownName`] for a missing column,
+    /// [`Error::InvalidWeight`] for a non-numeric or non-finite value. Use the snapshot the
+    /// view was built from.
+    pub fn edge_weights(&self, view: &LiveView, column: &str, side: WeightSide) -> Result<EdgeWeights> {
+        Ok(EdgeWeights { inner: algo::edge_weights(&view.inner, self.core(), column, side)? })
+    }
+
+    /// One-shot weighted shortest paths over `relation` (builds a view and the weights, runs,
+    /// drops both). See [`LiveView::sssp`].
+    pub fn sssp(&self, relation: &str, column: &str, side: WeightSide, source: VertexId) -> Result<Sssp> {
+        let view = self.live_view(relation)?;
+        let weights = self.edge_weights(&view, column, side)?;
+        view.sssp(&weights, source)
     }
 
     /// One-shot BFS over `relation` (builds a view, runs, drops it).

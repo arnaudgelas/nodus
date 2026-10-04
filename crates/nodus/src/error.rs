@@ -111,6 +111,12 @@ pub enum Error {
     /// A vertex-graph kernel (BFS/components/PageRank/triangles/degrees) was run on a
     /// hyper-relation incidence view, or a hypergraph kernel on a binary-relation view.
     ViewNotSquare,
+    /// A weighted kernel was given a weight column holding something other than a finite
+    /// number (a string/bool/bytes/timestamp value, NaN or infinity). Carries the column name.
+    InvalidWeight(String),
+    /// Weighted shortest paths found a negative-weight cycle reachable from the source, so
+    /// distances are undefined.
+    NegativeCycle,
     /// An engine-level failure underneath the API (a GraphBLAS status other than success).
     /// Not caller-actionable; see the module doc comment for why this is a string.
     Internal(String),
@@ -151,6 +157,8 @@ impl fmt::Display for Error {
             Error::ViewNotSquare => {
                 write!(f, "this kernel needs a square (vertex x vertex) view; use the hypergraph kernels for an incidence view")
             }
+            Error::InvalidWeight(c) => write!(f, "weight column {c:?} holds a non-numeric or non-finite value"),
+            Error::NegativeCycle => write!(f, "a negative-weight cycle is reachable from the source"),
             Error::Internal(m) => write!(f, "internal engine error: {m}"),
         }
     }
@@ -244,6 +252,8 @@ impl From<QueryError> for Error {
             // `crate::analytics`, so these are caller-actionable and get real variants.
             QueryError::SlotNotInView(slot) => Error::NotInView { slot: Some(slot) },
             QueryError::ViewNotSquare => Error::ViewNotSquare,
+            QueryError::NonNumericWeight(c) => Error::InvalidWeight(c),
+            QueryError::NegativeCycle => Error::NegativeCycle,
         }
     }
 }
