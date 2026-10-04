@@ -300,10 +300,15 @@ fn link_vendored(manifest_dir: &Path, _out_dir: &Path) -> PathBuf {
         // *during dyld load*, before any executable-provided runtime is usable, so the
         // C keeps Apple's own ASan runtime and the Rust side is left uninstrumented
         // instead (see `ci/sanitizers.sh`).
-        let (cflags, ldflags) = if san == "thread" {
+        let linux_asan =
+            san == "address" && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+        // ELF ASan shared libraries need the runtime in the final Rust executable,
+        // just like TSan. Darwin ASan retains its Apple-runtime C-only strategy.
+        let uses_rust_runtime = san == "thread" || linux_asan;
+        let (cflags, ldflags) = if uses_rust_runtime {
             let c = format!("-fsanitize={san} -fno-omit-frame-pointer -g");
             // Mach-O needs explicit dynamic lookup; ELF permits unresolved shared
-            // library symbols, supplied by rustc's TSan runtime in the executable.
+            // library symbols, supplied by rustc's sanitizer runtime in the executable.
             let l = if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
                 format!("{c} -fno-sanitize-link-runtime -Wl,-undefined,dynamic_lookup")
             } else {
@@ -311,21 +316,22 @@ fn link_vendored(manifest_dir: &Path, _out_dir: &Path) -> PathBuf {
             };
             (c, l)
         } else {
-            // `address` and `undefined`: the C keeps Apple's own runtime (UBSan has no
+            // Darwin `address` and `undefined`: C uses its compiler runtime (UBSan has no
             // rustc runtime to share, and the Rust side is left uninstrumented).
             let c = format!("-fsanitize={san} -fno-omit-frame-pointer -g");
             (c.clone(), c)
         };
+        let runtime = if uses_rust_runtime { "Rust executable" } else { "C compiler" };
         println!(
             "cargo:warning=graphblas-sys: vendored GraphBLAS built with -fsanitize={san} \
-             (runtime supplied by the Rust executable)"
+             (runtime supplied by the {runtime})"
         );
         // SuiteSparse probes for a Fortran compiler, and CMake's Fortran compiler test
         // inherits these linker flags -- gfortran rejects `-fno-sanitize-link-runtime`
         // and the whole configure fails. GraphBLAS itself needs no Fortran.
         cfg.define("SUITESPARSE_USE_FORTRAN", "OFF");
         // CMake compiler/OpenMP probes are executables and need their own runtime.
-        // Only the shared GraphBLAS library leaves TSan symbols for rustc to resolve.
+        // Only the shared GraphBLAS library leaves TSan/Linux ASan symbols for rustc.
         cfg.define("CMAKE_C_FLAGS", &cflags)
             .define("CMAKE_CXX_FLAGS", &cflags)
             .define("CMAKE_EXE_LINKER_FLAGS", &cflags)
