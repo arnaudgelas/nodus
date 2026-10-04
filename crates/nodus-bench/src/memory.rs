@@ -230,6 +230,10 @@ fn input(config: &Config) -> (Option<EdgeList>, Option<HyperList>) {
             let n_edges = gen::hyperedges_for_memberships(config.n_edges, *d);
             (None, Some(gen::hypergraph(config.n_vertices, n_edges, *d, config.seed)))
         }
+        Source::File(path) if config.kind == Kind::Hyper => {
+            let h = crate::load::load_hif(std::path::Path::new(path)).expect("HIF load failed");
+            (None, Some(h))
+        }
         Source::File(path) => {
             let g = crate::load::load(std::path::Path::new(path), None).expect("dataset load failed");
             (Some(g), None)

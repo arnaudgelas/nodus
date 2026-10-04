@@ -85,6 +85,9 @@ pub struct Config {
     pub n_edges: u64,
     /// Generator seed.
     pub seed: u64,
+    /// Load the input from this dataset file (HIF JSON for [`Kind::Hyper`], MatrixMarket/SNAP
+    /// otherwise) instead of generating it.
+    pub path: Option<String>,
     /// Where the checkpoint store lives.
     pub dir: PathBuf,
     /// Also write one `I64` property column per vertex, so the column path is exercised.
@@ -222,15 +225,23 @@ fn build_database(config: &Config) -> (Database, u64, u64) {
     let db = Database::with_policy(CompactionPolicy::EveryCommit);
     let (n_vertices, binary_edges) = match config.kind {
         Kind::Hyper => {
-            let n_edges = gen::hyperedges_for_memberships(config.n_edges, config.sizes);
-            let h = gen::hypergraph(config.n_vertices, n_edges, config.sizes, config.seed);
+            let h = match &config.path {
+                Some(p) => crate::load::load_hif(Path::new(p)).expect("HIF load failed"),
+                None => {
+                    let n_edges = gen::hyperedges_for_memberships(config.n_edges, config.sizes);
+                    gen::hypergraph(config.n_vertices, n_edges, config.sizes, config.seed)
+                }
+            };
             let n = h.edges.len() as u64;
             let ids = build::hyper(&db, &h, 1).expect("hyper build failed");
             drop(ids);
             (h.n_vertices, n)
         }
         kind => {
-            let g = gen::generate(config.family, config.n_vertices, config.n_edges, config.seed);
+            let g = match &config.path {
+                Some(p) => crate::load::load(Path::new(p), None).expect("dataset load failed"),
+                None => gen::generate(config.family, config.n_vertices, config.n_edges, config.seed),
+            };
             let n = g.edges.len() as u64;
             let ids = match kind {
                 Kind::Structural => build::structural(&db, &g, 1),
@@ -473,6 +484,7 @@ mod tests {
 
     fn cfg(kind: Kind, dir: PathBuf) -> Config {
         Config {
+            path: None,
             kind,
             family: Family::ErdosRenyi,
             sizes: SizeDist::Fixed(4),
