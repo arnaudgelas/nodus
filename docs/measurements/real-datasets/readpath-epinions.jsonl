@@ -1,0 +1,57 @@
+# machine=14-core arm64 (Darwin) build=release kind=structural family=file:data/real/soc-Epinions1.txt vertices=75879 edges=508837 policy_levels=1 seed=1
+measurement                         calls           before            after   speedup       result
+--------------------------------------------------------------------------------------------------
+traversal_1_hop                        64            786ns            513ns     1.53x          8.0
+traversal_3_hop                         8      15.821833ms         86.588µs   182.73x       6064.9
+traversal_unbounded_reach               8      42.351015ms      30.774848ms     1.38x      41715.9
+predicate_i64_eq                        3        237.388µs        177.472µs     1.34x          1.0
+predicate_bool_eq                       3        4.76868ms        435.777µs    10.94x      25293.0
+predicate_string_interned_eq            3        2.08193ms       1.405986ms     1.48x       4743.0
+predicate_null_heavy_is_not_null        3        264.042µs        131.653µs     2.01x       2372.0
+class                     calls          total       topology         gather   gather%  gather-bound      result
+----------------------------------------------------------------------------------------------------------------
+bfs_3_hop                     8     1.034275ms      110.801µs      923.474µs     89.3%           yes      6064.9
+bfs_3_hop_fast                8       80.005µs      121.494µs            0ns      0.0%            no      6064.9
+bfs_3_hop_fast_newfloor       8       76.354µs       52.349µs       24.005µs     31.4%            no      6064.9
+gather                  rows  cols         before          after  rows/s before   rows/s after matrix (1-hop)
+--------------------------------------------------------------------------------------------------------------
+gather_1col            75879     1     3.167249ms      335.374µs       23957384      226251886        1.916µs
+gather_3col            75879     3    21.085152ms     2.120333ms        3598694       35786360        1.833µs
+expand_rows (T-029): rust vs GrB_extract A(I,:)
+       |I|  out pairs             rust        graphblas  grb wins?
+------------------------------------------------------------------
+         1        139             91ns          4.616µs         no
+         2        139             41ns          3.041µs         no
+         4        143             41ns          3.016µs         no
+         8        155             66ns            3.2µs         no
+        16        177            100ns          3.916µs         no
+        64        510            333ns          8.858µs         no
+       256       1828          1.258µs           13.8µs         no
+       512       3197          2.566µs         21.558µs         no
+      1024       7298          5.758µs         42.683µs         no
+      1536      10040          8.925µs         59.766µs         no
+      2048      14731         12.091µs        303.058µs         no
+      3072      20160           49.1µs        150.175µs         no
+      4096      26658           24.8µs        172.225µs         no
+      8192      53543         45.142µs         304.65µs         no
+     16384     123773        120.899µs      20.322125ms         no
+     65536     497109        698.233µs      19.782566ms         no
+small frontier (T-027): rust arrays vs vxm
+       |I|  out pairs             rust        graphblas  grb wins?
+------------------------------------------------------------------
+         1        139          1.175µs          4.274µs         no
+         2        139            849ns          4.433µs         no
+         4        143          1.225µs          3.983µs         no
+         8        155          1.366µs           3.65µs         no
+        16        176            1.5µs          4.341µs         no
+        64        471          3.533µs          9.758µs         no
+       256       1427         12.024µs         35.266µs         no
+       512       2309         21.833µs         59.191µs         no
+      1024       4234         46.092µs        153.274µs         no
+      1536       5844         68.716µs        323.916µs         no
+      2048       6912          228.8µs         2.5673ms         no
+      3072       8601        284.108µs        409.516µs         no
+      4096      10129        499.541µs       1.194724ms         no
+      8192      15747        619.991µs      19.765241ms         no
+     16384      24644       1.389841ms       2.145558ms         no
+     65536      50459       1.947799ms      23.405341ms         no

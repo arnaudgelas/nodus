@@ -51,7 +51,8 @@ memory OPTIONS:
     --transpose             force the D-08 per-level transpose cache
     --column                also write one property per vertex and measure the column
     --column-type T         i64 | bool (default i64; bool is what a label costs)
-    --path FILE             measure a local dataset instead of a generated graph
+    --path FILE             use a local dataset (MatrixMarket/SNAP; HIF JSON for --kind hyper)
+                            instead of a generated graph (memory, split, readpath, checkpoint)
     --format F              mm | snap (default: sniffed)
 
 split OPTIONS:
@@ -197,6 +198,14 @@ impl Args {
         }
     }
 
+    /// The binary graph this run measures: `--path` when given, else generated.
+    fn graph(&self) -> gen::EdgeList {
+        match &self.path {
+            Some(p) => load::load(std::path::Path::new(p), self.format).expect("dataset load failed"),
+            None => gen::generate(self.family, self.n_vertices(), self.edges, self.seed),
+        }
+    }
+
     fn config(&self) -> Config {
         Config {
             kind: self.kind,
@@ -223,8 +232,8 @@ fn cmd_memory(a: &Args) {
 }
 
 fn cmd_split(a: &Args) {
-    let n_vertices = a.n_vertices();
-    let graph = gen::generate(a.family, n_vertices, a.edges, a.seed);
+    let graph = a.graph();
+    let n_vertices = graph.n_vertices;
 
     // Structural, for the four binary classes.
     let (db, _) = nodus_bench::build::build_binary(a.policy, Kind::Structural, &graph, a.commits)
@@ -270,8 +279,8 @@ fn cmd_split(a: &Args) {
 fn cmd_readpath(a: &Args) {
     use nodus_bench::readpath::{self, Depth};
 
-    let n_vertices = a.n_vertices();
-    let graph = gen::generate(a.family, n_vertices, a.edges, a.seed);
+    let graph = a.graph();
+    let n_vertices = graph.n_vertices;
     let (db, _) = nodus_bench::build::build_binary(a.policy, Kind::Structural, &graph, a.commits)
         .expect("structural build failed");
     let snap = db.read();
@@ -279,7 +288,7 @@ fn cmd_readpath(a: &Args) {
 
     println!(
         "# machine=14-core arm64 (Darwin) build=release kind=structural family={} vertices={} edges={} policy_levels={} seed={}",
-        a.family.name(),
+        a.path.as_deref().map_or_else(|| a.family.name().to_string(), |p| format!("file:{p}")),
         n_vertices,
         graph.edges.len(),
         levels,
@@ -408,6 +417,7 @@ fn cmd_checkpoint(a: &Args) {
         n_vertices: a.n_vertices(),
         n_edges: a.edges,
         seed: a.seed,
+        path: a.path.clone(),
         dir,
         with_column: a.column,
         phase: a.phase,

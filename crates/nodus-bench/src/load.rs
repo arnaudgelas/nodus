@@ -15,7 +15,7 @@
 //!   tab-separated, ids arbitrary `u64`s. Ids are **remapped densely** in first-appearance
 //!   order, since SNAP ids are usually sparse and the engine indexes by slot.
 
-use crate::gen::EdgeList;
+use crate::gen::{EdgeList, HyperList};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
@@ -150,6 +150,178 @@ pub fn load_matrix_market(path: &Path) -> Result<EdgeList, LoadError> {
     finish(edges, rows.max(cols))
 }
 
+/// Load a hypergraph from a **HIF** (Hypergraph Interchange Format) JSON file.
+///
+/// Only `incidences` (`{"edge": id, "node": id}`) and `nodes` (so isolated nodes count towards
+/// the vertex total) are read; attributes and weights are ignored. Ids may be numbers or
+/// strings; they are remapped densely in first-appearance order. Each hyperedge's members are
+/// sorted and deduplicated; empty hyperedges are dropped. The `NaN`/`Infinity` tokens that
+/// some exporters emit inside `attrs` are tolerated.
+pub fn load_hif(path: &Path) -> Result<HyperList, LoadError> {
+    let text = std::fs::read_to_string(path)?;
+    let mut p = Json { b: text.as_bytes(), i: 0 };
+    let root = p.value().map_err(LoadError::Format)?;
+    let J::Obj(root) = root else {
+        return Err(LoadError::Format("HIF root is not an object".into()));
+    };
+    let get = |k: &str| root.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+    let key = |v: &J| -> Option<String> {
+        match v {
+            J::Str(s) => Some(s.clone()),
+            J::Num(n) => Some(n.clone()),
+            _ => None,
+        }
+    };
+    let mut nodes: HashMap<String, u64> = HashMap::new();
+    if let Some(J::Arr(ns)) = get("nodes") {
+        for n in ns {
+            if let J::Obj(o) = n {
+                if let Some(k) = o.iter().find(|(k, _)| k == "node").and_then(|(_, v)| key(v)) {
+                    let next = nodes.len() as u64;
+                    nodes.entry(k).or_insert(next);
+                }
+            }
+        }
+    }
+    let Some(J::Arr(inc)) = get("incidences") else {
+        return Err(LoadError::Format("HIF file has no `incidences` array".into()));
+    };
+    let mut edge_ids: HashMap<String, usize> = HashMap::new();
+    let mut edges: Vec<Vec<u64>> = Vec::new();
+    for rec in inc {
+        let J::Obj(o) = rec else { continue };
+        let f = |name: &str| o.iter().find(|(k, _)| k == name).and_then(|(_, v)| key(v));
+        let (Some(e), Some(n)) = (f("edge"), f("node")) else {
+            return Err(LoadError::Format("incidence without edge/node".into()));
+        };
+        let next = nodes.len() as u64;
+        let v = *nodes.entry(n).or_insert(next);
+        let next = edges.len();
+        let ei = *edge_ids.entry(e).or_insert(next);
+        if ei == edges.len() {
+            edges.push(Vec::new());
+        }
+        edges[ei].push(v);
+    }
+    for e in &mut edges {
+        e.sort_unstable();
+        e.dedup();
+    }
+    edges.retain(|e| !e.is_empty());
+    Ok(HyperList { n_vertices: nodes.len() as u64, edges })
+}
+
+enum J {
+    Obj(Vec<(String, J)>),
+    Arr(Vec<J>),
+    Str(String),
+    Num(String),
+    Other,
+}
+
+/// A deliberately small JSON reader: just enough for HIF, no external crate.
+struct Json<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl Json<'_> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn value(&mut self) -> Result<J, String> {
+        self.ws();
+        let c = *self.b.get(self.i).ok_or("unexpected end of JSON")?;
+        match c {
+            b'{' => {
+                self.i += 1;
+                let mut v = Vec::new();
+                loop {
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(J::Obj(v));
+                        }
+                        Some(b',') => self.i += 1,
+                        Some(b'"') => {
+                            let k = self.string()?;
+                            self.ws();
+                            if self.b.get(self.i) != Some(&b':') {
+                                return Err("expected ':'".into());
+                            }
+                            self.i += 1;
+                            v.push((k, self.value()?));
+                        }
+                        _ => return Err(format!("bad object at byte {}", self.i)),
+                    }
+                }
+            }
+            b'[' => {
+                self.i += 1;
+                let mut v = Vec::new();
+                loop {
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(J::Arr(v));
+                        }
+                        Some(b',') => self.i += 1,
+                        Some(_) => v.push(self.value()?),
+                        None => return Err("unterminated array".into()),
+                    }
+                }
+            }
+            b'"' => Ok(J::Str(self.string()?)),
+            _ => {
+                let st = self.i;
+                while self.i < self.b.len() && !matches!(self.b[self.i], b',' | b'}' | b']') && !self.b[self.i].is_ascii_whitespace() {
+                    self.i += 1;
+                }
+                let tok = std::str::from_utf8(&self.b[st..self.i]).map_err(|_| "bad utf8")?;
+                if tok.is_empty() {
+                    return Err(format!("empty token at byte {st}"));
+                }
+                let numeric = tok.bytes().next().is_some_and(|c| c == b'-' || c.is_ascii_digit());
+                Ok(if numeric { J::Num(tok.to_string()) } else { J::Other })
+            }
+        }
+    }
+    fn string(&mut self) -> Result<String, String> {
+        self.i += 1; // opening quote
+        let mut out = Vec::new();
+        while let Some(&c) = self.b.get(self.i) {
+            self.i += 1;
+            match c {
+                b'"' => return String::from_utf8(out).map_err(|_| "bad utf8 in string".into()),
+                b'\\' => {
+                    let e = *self.b.get(self.i).ok_or("bad escape")?;
+                    self.i += 1;
+                    match e {
+                        b'n' => out.push(b'\n'),
+                        b't' => out.push(b'\t'),
+                        b'r' => out.push(b'\r'),
+                        b'u' => {
+                            let h = std::str::from_utf8(self.b.get(self.i..self.i + 4).ok_or("bad \\u")?).map_err(|_| "bad \\u")?;
+                            let cp = u32::from_str_radix(h, 16).map_err(|_| "bad \\u")?;
+                            self.i += 4;
+                            let ch = char::from_u32(cp).unwrap_or('?');
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                        other => out.push(other),
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        Err("unterminated string".into())
+    }
+}
+
 /// Load a SNAP-style edge list, remapping ids densely in first-appearance order.
 pub fn load_snap(path: &Path) -> Result<EdgeList, LoadError> {
     let mut map: HashMap<u64, u64> = HashMap::new();
@@ -193,6 +365,18 @@ fn finish(mut edges: Vec<(u64, u64)>, n_vertices: u64) -> Result<EdgeList, LoadE
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn hif_loads_incidences_and_tolerates_nan() {
+        let p = tmp(
+            "h.json",
+            r#"{"nodes":[{"node":"z","attrs":{"x":NaN}}],"edges":[],"incidences":[{"edge":"a","node":"p"},{"edge":"a","node":"q"},{"edge":1,"node":"p"},{"edge":"a","node":"p"}]}"#,
+        );
+        let h = load_hif(&p).unwrap();
+        assert_eq!(h.n_vertices, 3);
+        assert_eq!(h.edges, vec![vec![1, 2], vec![1]]);
+        std::fs::remove_file(p).unwrap();
+    }
 
     fn tmp(name: &str, body: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
