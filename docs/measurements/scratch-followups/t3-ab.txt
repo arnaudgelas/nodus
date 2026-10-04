@@ -1,0 +1,36 @@
+== web-Google.txt bench-t1 round1
+onehop-deeper kind=3_hop calls=8 old_us=20.6 new_us=2.5 ratio_old_over_new=8.38 mean_result=152
+onehop-deeper kind=unbounded calls=8 old_us=918959.5 new_us=110846.5 ratio_old_over_new=8.29 mean_result=525435
+== web-Google.txt bench-t3 round1
+onehop-deeper kind=3_hop calls=8 old_us=19.3 new_us=2.4 ratio_old_over_new=8.18 mean_result=152
+onehop-deeper kind=unbounded calls=8 old_us=871058.1 new_us=107302.1 ratio_old_over_new=8.12 mean_result=525435
+== web-Google.txt bench-t1 round2
+onehop-deeper kind=3_hop calls=8 old_us=19.8 new_us=2.6 ratio_old_over_new=7.54 mean_result=152
+onehop-deeper kind=unbounded calls=8 old_us=860543.2 new_us=102354.9 ratio_old_over_new=8.41 mean_result=525435
+== web-Google.txt bench-t3 round2
+onehop-deeper kind=3_hop calls=8 old_us=19.9 new_us=2.4 ratio_old_over_new=8.42 mean_result=152
+onehop-deeper kind=unbounded calls=8 old_us=442339.8 new_us=62172.5 ratio_old_over_new=7.11 mean_result=525435
+== web-Google.txt bench-t1 round3
+onehop-deeper kind=3_hop calls=8 old_us=20.8 new_us=2.8 ratio_old_over_new=7.35 mean_result=152
+onehop-deeper kind=unbounded calls=8 old_us=404720.7 new_us=56808.2 ratio_old_over_new=7.12 mean_result=525435
+== web-Google.txt bench-t3 round3
+onehop-deeper kind=3_hop calls=8 old_us=59.8 new_us=11.9 ratio_old_over_new=5.04 mean_result=152
+onehop-deeper kind=unbounded calls=8 old_us=425085.5 new_us=49637.2 ratio_old_over_new=8.56 mean_result=525435
+== soc-LiveJournal1.txt bench-t1 round1
+onehop-deeper kind=3_hop calls=8 old_us=2652.1 new_us=446.7 ratio_old_over_new=5.94 mean_result=16695
+onehop-deeper kind=unbounded calls=8 old_us=3524505.9 new_us=462477.8 ratio_old_over_new=7.62 mean_result=3300260
+== soc-LiveJournal1.txt bench-t3 round1
+onehop-deeper kind=3_hop calls=8 old_us=1742.7 new_us=149.8 ratio_old_over_new=11.63 mean_result=16695
+onehop-deeper kind=unbounded calls=8 old_us=13183072.4 new_us=1158603.8 ratio_old_over_new=11.38 mean_result=3300260
+== soc-LiveJournal1.txt bench-t1 round2
+onehop-deeper kind=3_hop calls=8 old_us=6506.8 new_us=551.2 ratio_old_over_new=11.81 mean_result=16695
+onehop-deeper kind=unbounded calls=8 old_us=3568727.6 new_us=531961.3 ratio_old_over_new=6.71 mean_result=3300260
+== soc-LiveJournal1.txt bench-t3 round2
+onehop-deeper kind=3_hop calls=8 old_us=3226.4 new_us=213.5 ratio_old_over_new=15.11 mean_result=16695
+onehop-deeper kind=unbounded calls=8 old_us=7626490.0 new_us=472182.9 ratio_old_over_new=16.15 mean_result=3300260
+== soc-LiveJournal1.txt bench-t1 round3
+onehop-deeper kind=3_hop calls=8 old_us=1719.7 new_us=174.4 ratio_old_over_new=9.86 mean_result=16695
+onehop-deeper kind=unbounded calls=8 old_us=3952379.2 new_us=746728.1 ratio_old_over_new=5.29 mean_result=3300260
+== soc-LiveJournal1.txt bench-t3 round3
+onehop-deeper kind=3_hop calls=8 old_us=1843.1 new_us=184.7 ratio_old_over_new=9.98 mean_result=16695
+onehop-deeper kind=unbounded calls=8 old_us=3797711.3 new_us=440407.0 ratio_old_over_new=8.62 mean_result=3300260

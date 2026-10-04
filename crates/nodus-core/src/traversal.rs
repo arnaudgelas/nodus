@@ -121,8 +121,8 @@ pub enum MaxHops {
     /// masked against previously-visited vertices between iterations, only the final
     /// endpoint set is deduplicated (a `HashSet`, per [`reach`]'s doc comment).
     Bounded(usize),
-    /// No finite bound: the visited-mask closure (D-29'', unbounded case) -- terminates in
-    /// at most `|V|` iterations because the frontier is masked by ¬visited each iteration.
+    /// No finite bound: exactly `min` WALK steps, then a visited-mask closure that
+    /// terminates in at most `|V|` additional iterations.
     Unbounded,
 }
 
@@ -282,18 +282,11 @@ pub fn k_hop<R: StructuralExpand + ?Sized>(
 ///   `ℓ=1` can legitimately reappear in the `ℓ=3` frontier via a cycle); the returned
 ///   `HashSet` still reports it only once, since accumulation is a set union across
 ///   qualifying `ℓ`, not a list.
-/// - [`MaxHops::Unbounded`]: the visited-mask closure -- frontiers *are* masked by
-///   ¬visited between iterations, guaranteeing termination in at most `|V|` iterations.
-///   **Known trade-off, stated plainly**: this means an unbounded `Reach` with `min > 0`
-///   can under-count relative to the bounded form's literal "every ℓ in \[min,max\]"
-///   semantics, if a vertex's *only* walk of length `>= min` would revisit it after an
-///   earlier, shorter (`< min`) walk already reached it -- once visited, it is masked out
-///   of all later frontiers and cannot be "reached again" at the longer length. The design
-///   doc mandates masked closure specifically for the unbounded case (to guarantee
-///   termination) without resolving this interaction with `min > 0`; this implementation
-///   takes the design doc's literal instruction and documents the resulting edge case
-///   rather than silently picking a different (unbounded-but-possibly-non-terminating)
-///   semantics. Whoever revisits D-29'' next should know this.
+/// - [`MaxHops::Unbounded`]: exact WALK semantics with a finite closure. First compute
+///   the frontier at exactly `min` steps without masking earlier visits; then take its
+///   visited-mask closure. Every qualifying walk has a prefix of length `min`, so this
+///   includes exactly the endpoints of walks of length at least `min`. The closure
+///   terminates after at most `|V|` further iterations, even when cycles are present.
 pub fn reach(
     relations: &[&dyn StructuralExpand],
     verts: &VertexSlotAllocator,
@@ -322,20 +315,22 @@ pub fn reach(
             }
         }
         MaxHops::Unbounded => {
-            let mut visited: HashSet<VertexId> = sources.iter().copied().collect();
-            let mut current: HashSet<VertexId> = visited.clone();
-            let mut step: usize = 0;
+            let mut current: HashSet<VertexId> = sources.iter().copied().collect();
+            for _ in 0..min {
+                current = expand_union(relations, verts, &current, dir)?;
+                if current.is_empty() {
+                    return Ok(results);
+                }
+            }
+            results.extend(current.iter().copied());
+            let mut visited = current.clone();
             loop {
-                step += 1;
                 let mut next = expand_union(relations, verts, &current, dir)?;
-                // Visited-mask closure: guarantees termination in <= |V| iterations.
                 next.retain(|v| !visited.contains(v));
                 if next.is_empty() {
                     break;
                 }
-                if step >= min {
-                    results.extend(next.iter().copied());
-                }
+                results.extend(next.iter().copied());
                 visited.extend(next.iter().copied());
                 current = next;
             }
@@ -471,27 +466,15 @@ mod tests {
                 }
             }
             None => {
-                let mut visited: HashSet<VertexId> = sources.iter().copied().collect();
-                let mut current = visited.clone();
-                let mut step = 0usize;
-                loop {
-                    step += 1;
-                    let mut next = HashSet::new();
-                    for v in &current {
-                        if let Some(ns) = adj.get(v) {
-                            next.extend(ns.iter().copied());
-                        }
-                    }
-                    next.retain(|v| !visited.contains(v));
-                    if next.is_empty() {
-                        break;
-                    }
-                    if step >= min {
-                        results.extend(next.iter().copied());
-                    }
-                    visited.extend(next.iter().copied());
-                    current = next;
-                }
+                // Independent finite WALK oracle: any suffix after the first `min`
+                // hops can be shortened to a simple path of at most |V|-1 edges.
+                let vertices: HashSet<_> = adj
+                    .keys()
+                    .copied()
+                    .chain(adj.values().flat_map(|ns| ns.iter().copied()))
+                    .chain(sources.iter().copied())
+                    .collect();
+                return oracle_reach(adj, sources, min, Some(min + vertices.len()));
             }
         }
         results
@@ -695,13 +678,39 @@ mod tests {
     }
 
     #[test]
+    fn unbounded_reach_preserves_walks_past_minimum() {
+        let ctx = Context::new();
+        let (verts, ids) = alloc_vertices(9);
+        let mut rel = StructuralRelation::new(&ctx).unwrap();
+        // Self-loop, two-cycle, and a DAG with both short and long walks to 4.
+        for (s, t) in [(0, 0), (1, 2), (2, 1), (3, 4), (3, 5), (5, 6), (6, 4), (4, 7)] {
+            rel.add_edge(&verts, ids[s], ids[t]).unwrap();
+        }
+        let relations: [&dyn StructuralExpand; 1] = [&rel];
+        let cases: &[(usize, usize, &[usize])] = &[
+            (0, 0, &[0]), (0, 1, &[0]), (0, 257, &[0]),
+            (1, 0, &[1, 2]), (1, 1, &[1, 2]), (1, 9, &[1, 2]),
+            (3, 0, &[3, 4, 5, 6, 7]), (3, 2, &[4, 6, 7]),
+            (3, 3, &[4, 7]), (3, 4, &[7]), (3, 5, &[]),
+            (8, 0, &[8]), (8, 1, &[]),
+        ];
+        for &(source, min, expected) in cases {
+            let actual = reach(&relations, &verts, &[ids[source]], min, MaxHops::Unbounded, Direction::Forward).unwrap();
+            let expected: HashSet<_> = expected.iter().map(|&i| ids[i]).collect();
+            assert_eq!(actual, expected, "source={source}, min={min}");
+        }
+        let actual = reach(&relations, &verts, &[ids[0], ids[3]], 4, MaxHops::Unbounded, Direction::Forward).unwrap();
+        assert_eq!(actual, HashSet::from([ids[0], ids[7]]));
+    }
+
+    #[test]
     fn oracle_reach_unbounded_matches_reference_across_60_seeds() {
         for seed in 0..ORACLE_SEEDS {
             let (_ctx, verts, ids, rel, adj) = build_random_graph(seed);
             let mut rng = Lcg(0x1DEA_0000_0000_0001u64.wrapping_add(seed));
             let source = ids[rng.next_below(ORACLE_VERTICES)];
             let relations: [&dyn StructuralExpand; 1] = [&rel];
-            for min in [0usize, 1, 2] {
+            for min in [0usize, 1, 2, 12] {
                 let actual = reach(&relations, &verts, &[source], min, MaxHops::Unbounded, Direction::Forward).unwrap();
                 let expected = oracle_reach(&adj, &[source], min, None);
                 assert_eq!(actual, expected, "seed {seed}, min={min}: unbounded reach disagreement");

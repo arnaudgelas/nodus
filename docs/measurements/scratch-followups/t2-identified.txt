@@ -1,0 +1,15 @@
+onehop kind=identified source=erdos_renyi vertices=100000 edges=600000 calls=400 old_us=0.86 new_us=0.22 new_fresh_us=0.41 new_pooled_us=0.21 reset_only_us=0.22 ratio_old_over_new=3.93 mean_result=6.0
+onehop-deeper kind=3_hop calls=50 old_us=35.9 new_us=8.4 ratio_old_over_new=4.30 mean_result=259
+onehop-deeper kind=unbounded calls=8 old_us=107450.0 new_us=64941.8 ratio_old_over_new=1.65 mean_result=99775
+onehop kind=identified source=erdos_renyi vertices=300000 edges=1800000 calls=400 old_us=0.73 new_us=0.22 new_fresh_us=0.40 new_pooled_us=0.21 reset_only_us=0.50 ratio_old_over_new=3.33 mean_result=6.1
+onehop-deeper kind=3_hop calls=50 old_us=35.5 new_us=9.6 ratio_old_over_new=3.69 mean_result=263
+onehop-deeper kind=unbounded calls=8 old_us=453087.0 new_us=245349.8 ratio_old_over_new=1.85 mean_result=299232
+onehop kind=identified source=erdos_renyi vertices=1000000 edges=6000000 calls=400 old_us=0.92 new_us=0.24 new_fresh_us=0.41 new_pooled_us=0.26 reset_only_us=1.09 ratio_old_over_new=3.90 mean_result=5.9
+onehop-deeper kind=3_hop calls=50 old_us=62.2 new_us=37.2 ratio_old_over_new=1.67 mean_result=276
+onehop-deeper kind=unbounded calls=8 old_us=1915252.5 new_us=1122105.6 ratio_old_over_new=1.71 mean_result=997405
+onehop kind=identified source=erdos_renyi vertices=3000000 edges=18000000 calls=400 old_us=1.50 new_us=0.28 new_fresh_us=0.49 new_pooled_us=0.30 reset_only_us=3.88 ratio_old_over_new=5.30 mean_result=6.0
+onehop-deeper kind=3_hop calls=50 old_us=70.7 new_us=23.8 ratio_old_over_new=2.98 mean_result=250
+onehop-deeper kind=unbounded calls=8 old_us=8002831.1 new_us=3821839.4 ratio_old_over_new=2.09 mean_result=2992536
+onehop kind=identified source=erdos_renyi vertices=5000000 edges=30000000 calls=400 old_us=2.49 new_us=1.57 new_fresh_us=0.61 new_pooled_us=0.29 reset_only_us=5.94 ratio_old_over_new=1.58 mean_result=6.0
+onehop-deeper kind=3_hop calls=50 old_us=83.5 new_us=75.5 ratio_old_over_new=1.10 mean_result=265
+onehop-deeper kind=unbounded calls=8 old_us=7758469.6 new_us=4812954.6 ratio_old_over_new=1.61 mean_result=4987545

@@ -402,3 +402,39 @@ fn collect_bridges_a_row_set_back_to_a_vertex_set_for_further_algebraic_steps() 
         ]
     );
 }
+
+/// Expected endpoint sets are literal WALK semantics, independent of the core traversal.
+#[test]
+fn unbounded_reach_preserves_walks_past_minimum() {
+    let db = Database::new();
+    let ctx = Context::new();
+    db.commit(|w| w.insert_structural("walk", StructuralRelation::new(&ctx).unwrap())).unwrap();
+    let ids = db.commit_and_return(|w| {
+        let ids: Vec<_> = (0..9).map(|_| w.vertex_allocator_mut().allocate_id()).collect();
+        let verts = w.vertex_allocator().clone();
+        let rel = w.structural_mut("walk").unwrap();
+        for (s, t) in [(0, 0), (1, 2), (2, 1), (3, 4), (3, 5), (5, 6), (6, 4), (4, 7)] {
+            rel.add_edge(&verts, ids[s], ids[t]).unwrap();
+        }
+        Ok(ids)
+    }).unwrap();
+    let snap = db.read();
+        let cases: &[(usize, usize, &[usize])] = &[
+            (0, 0, &[0]), (0, 1, &[0]), (0, 257, &[0]),
+            (1, 0, &[1, 2]), (1, 1, &[1, 2]), (1, 9, &[1, 2]),
+            (3, 0, &[3, 4, 5, 6, 7]), (3, 2, &[4, 6, 7]),
+            (3, 3, &[4, 7]), (3, 4, &[7]), (3, 5, &[]),
+            (8, 0, &[8]), (8, 1, &[]),
+        ];
+    for &(source, min, expected) in cases {
+        let actual: HashSet<_> = Query::from_vertices(&snap, [ids[source]]).unwrap()
+            .reach(&["walk"], min, MaxHops::Unbounded, Direction::Forward).unwrap()
+            .vertices().iter().copied().collect();
+        let expected: HashSet<_> = expected.iter().map(|&i| ids[i]).collect();
+        assert_eq!(actual, expected, "source={source}, min={min}");
+    }
+    let actual: HashSet<_> = Query::from_vertices(&snap, [ids[0], ids[3]]).unwrap()
+        .reach(&["walk"], 4, MaxHops::Unbounded, Direction::Forward).unwrap()
+        .vertices().iter().copied().collect();
+    assert_eq!(actual, HashSet::from([ids[0], ids[7]]));
+}

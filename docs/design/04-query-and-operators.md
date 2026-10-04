@@ -42,11 +42,13 @@ Reach(S, R, min, max) = { v : ∃ walk s ⇝ v of length ℓ ∈ [min, max], s �
 - `R` is a set of relations; the frontier moves over their **structural union**.
 - Bounded `max`: `max` iterations of masked-OR `vxm`; each iteration's frontier is
   bounded by |V| entries. Endpoints are accumulated for every ℓ ≥ min.
-- Unbounded `max`: the **visited-mask closure** — the frontier is masked by ¬visited, so
-  it terminates in ≤ |V| iterations.
+- Unbounded `max`: compute exactly `min` WALK steps without masking earlier visits,
+  then take the **visited-mask closure** of that frontier. Every qualifying walk has
+  such a prefix; masking only its suffix gives exact endpoints and terminates in
+  ≤ `min + |V|` iterations.
 - Path mode is **WALK** (ISO GQL's default): cycles are legal and change nothing about
-  termination. For bounded lengths the endpoint set differs from TRAIL/SIMPLE; for
-  unbounded lengths they coincide. Both facts are stated to users.
+  termination. Endpoint sets can differ from TRAIL/SIMPLE even with unbounded `max`
+  when `min > 0`, because cycles can satisfy the minimum walk length.
 - Results are **deduplicated per endpoint**; paths are not enumerated (v2). Shortest
   paths use positional-semiring parent vectors.
 
@@ -167,8 +169,8 @@ plus a slot-indexed bitset for visited/dedup membership; topology comes from `Cs
 hop over the `EveryCommit` steady state allocates nothing per row; `VertexId`s exist **only
 at the API boundary**. D-29'' semantics are preserved exactly — WALK for bounded `max`
 (frontiers are not masked against earlier iterations, endpoints deduplicated per endpoint via
-an epoch-stamp array), the visited-mask closure for `Unbounded` including its documented
-`min > 0` under-count, seeds excluded from `k_hop`, `min == 0` contributing the sources.
+an epoch-stamp array), exactly `min` WALK steps followed by visited-mask closure for
+`Unbounded`, seeds excluded from `k_hop`, `min == 0` contributing the sources.
 
 Measured (14-core arm64, `--release`, Erdős–Rényi, one level unless stated):
 

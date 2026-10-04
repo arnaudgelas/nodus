@@ -81,7 +81,23 @@ impl Depth {
 
 /// Traversal from each probe, old path vs new, over the `Structural` relation.
 pub fn traversal(snap: &Snapshot, calls: u32, depth: Depth) -> Pair {
-    let rel = snap.structural(REL).expect("structural relation");
+    traversal_kind(snap, calls, depth, false)
+}
+
+/// The relation under test, as both the old path's trait object and the slot path's expander.
+fn relation_under_test(snap: &Snapshot, identified: bool) -> (&dyn nodus_core::traversal::StructuralExpand, Expander<'_>) {
+    if identified {
+        let r = snap.identified(REL).expect("identified relation");
+        (r, Expander::lookup(snap, REL, Direction::Forward).expect("expander"))
+    } else {
+        let r = snap.structural(REL).expect("structural relation");
+        (r, Expander::structural(r, Direction::Forward, snap.guard()).expect("expander"))
+    }
+}
+
+/// [`traversal`] over either relation kind (`identified` selects the side-table arm).
+pub fn traversal_kind(snap: &Snapshot, calls: u32, depth: Depth, identified: bool) -> Pair {
+    let (rel, exp) = relation_under_test(snap, identified);
     let verts = snap.vertex_allocator();
     let n = verts.gens().len() as u64;
     let ps = probes(n, calls);
@@ -91,7 +107,7 @@ pub fn traversal(snap: &Snapshot, calls: u32, depth: Depth) -> Pair {
         match depth {
             Depth::Hops(k) => nodus_core::k_hop(rel, verts, &[id], k, Direction::Forward).expect("k_hop").len(),
             Depth::Unbounded => nodus_core::traversal::reach(
-                &[rel as &dyn nodus_core::traversal::StructuralExpand],
+                &[rel],
                 verts,
                 &[id],
                 1,
@@ -103,7 +119,6 @@ pub fn traversal(snap: &Snapshot, calls: u32, depth: Depth) -> Pair {
         }
     };
 
-    let exp = Expander::structural(rel, Direction::Forward).expect("expander");
     let exps = std::slice::from_ref(&exp);
     let mut scratch = Scratch::new();
     let run_new = |p: u64, scratch: &mut Scratch| -> usize {
@@ -155,8 +170,10 @@ pub struct OneHopProbe {
     pub old_us: f64,
     /// `frontier::k_hop_slots(.., 1)` with a reused `Scratch`, ids materialised.
     pub new_us: f64,
-    /// Same with a fresh `Scratch` per call (what `Query::expand` does).
+    /// Same with a fresh `Scratch` per call (what `Query::expand` did before the pool).
     pub fresh_us: f64,
+    /// Same through `frontier::with_scratch` (the per-thread pool `Query::expand` uses now).
+    pub pooled_us: f64,
     /// A bare zero-fill of two `cap/64`-word vectors (the per-call mask reset's size).
     pub reset_us: f64,
     /// Mean result size.
@@ -165,11 +182,15 @@ pub struct OneHopProbe {
 
 /// Times the 1-hop path both ways at one scale; see `docs/lane-notes/one-hop-regression.md`.
 pub fn one_hop_probe(snap: &Snapshot, calls: u32) -> OneHopProbe {
-    let rel = snap.structural(REL).expect("structural relation");
+    one_hop_probe_kind(snap, calls, false)
+}
+
+/// [`one_hop_probe`] over either relation kind (`identified` selects the side-table arm).
+pub fn one_hop_probe_kind(snap: &Snapshot, calls: u32, identified: bool) -> OneHopProbe {
+    let (rel, exp) = relation_under_test(snap, identified);
     let verts = snap.vertex_allocator();
     let n = verts.gens().len() as u64;
     let ps = probes(n, calls);
-    let exp = Expander::structural(rel, Direction::Forward).expect("expander");
     let exps = std::slice::from_ref(&exp);
     let mut scratch = Scratch::new();
     let old = |p: u64| nodus_core::k_hop(rel, verts, &[verts.id_from_index(p)], 1, Direction::Forward).expect("k_hop").len();
@@ -191,6 +212,7 @@ pub fn one_hop_probe(snap: &Snapshot, calls: u32) -> OneHopProbe {
     let (old_us, size) = time(&mut |p| old(p));
     let (new_us, _) = time(&mut |p| new(p, &mut scratch));
     let (fresh_us, _) = time(&mut |p| new(p, &mut Scratch::new()));
+    let (pooled_us, _) = time(&mut |p| frontier::with_scratch(|sc| new(p, sc)));
     let words = (n as usize).div_ceil(64);
     let mut a = vec![0u64; words];
     let mut b = vec![0u64; words];
@@ -203,7 +225,7 @@ pub fn one_hop_probe(snap: &Snapshot, calls: u32) -> OneHopProbe {
         std::hint::black_box(&b);
         usize::from(p == u64::MAX)
     });
-    OneHopProbe { old_us, new_us, fresh_us, reset_us, size }
+    OneHopProbe { old_us, new_us, fresh_us, pooled_us, reset_us, size }
 }
 
 /// T-085 §7's split, re-measured for the **new** traversal path.

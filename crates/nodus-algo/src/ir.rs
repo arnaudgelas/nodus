@@ -105,7 +105,7 @@ pub enum PlanOp {
         relations: Vec<String>,
         /// The minimum walk length whose endpoints are accumulated.
         min: usize,
-        /// The maximum walk length (or unbounded, visited-mask closure).
+        /// The maximum walk length (or unbounded WALK reachability).
         max: MaxHops,
         /// Which direction each hop follows.
         dir: Direction,
