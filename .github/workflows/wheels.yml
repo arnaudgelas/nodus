@@ -1,0 +1,87 @@
+# Linux wheels (T-017 leftover, 07 sec. 3.4). Recipe is scripts/manylinux-build.sh ->
+# scripts/build-wheel.sh (build + static self-containment check) -> ci/wheel-smoke.sh
+# (import + pytest in a clean container).
+#
+# D-03 / 07 sec. 3.2: the DEFAULT artefact is the OpenMP-OFF wheel, because an OpenMP-ON
+# wheel bundles its own runtime, which collides with PyTorch's. The ON wheel is an opt-in
+# extra. Both have the same filename (nodus-<ver>-cp39-abi3-manylinux_2_28_<arch>.whl), so
+# they are uploaded as separate artefacts and must never be published to one index together.
+#
+# NOT RUN: no Docker and no runner were available when this was written. Validated with
+# actionlint only. Docker-in-runner and the native arm64 runner are assumed, not observed.
+name: wheels
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/wheels.yml"
+      - "scripts/build-wheel.sh"
+      - "scripts/manylinux-build.sh"
+      - "ci/wheel-smoke.sh"
+      - "crates/nodus-py/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-wheel:
+    name: wheel ${{ matrix.arch }} openmp-${{ matrix.omp }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # default artefacts
+          - { arch: x86_64,  runner: ubuntu-24.04,     omp: "off" }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, omp: "off" }
+          # opt-in extras
+          - { arch: x86_64,  runner: ubuntu-24.04,     omp: "on" }
+          - { arch: aarch64, runner: ubuntu-24.04-arm, omp: "on" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - run: git submodule update --init --depth 1 vendor/GraphBLAS
+
+      # Native builds on each architecture's own runner: no QEMU.
+      - name: Build, repair (auditwheel) and statically verify in manylinux_2_28
+        run: |
+          mkdir -p wheelhouse
+          docker run --rm \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            -v "$PWD":/io -w /io \
+            "quay.io/pypa/manylinux_2_28_${{ matrix.arch }}" \
+            /io/scripts/manylinux-build.sh "${{ matrix.omp }}" /io/wheelhouse
+      - name: Show the repaired wheel
+        run: |
+          ls -l wheelhouse
+          python3 -m pip install --quiet auditwheel
+          auditwheel show wheelhouse/nodus-*.whl
+
+      # Self-containment beyond the static check: import in images that have neither the
+      # build toolchain nor an OpenMP runtime. python:3.9-slim is the abi3 floor.
+      - name: Import smoke test in a clean python:3.9-slim container
+        run: |
+          docker run --rm -v "$PWD":/io -w /io \
+            -e EXPECT_OPENMP="${{ matrix.omp }}" \
+            python:3.9-slim \
+            ci/wheel-smoke.sh "$(ls wheelhouse/nodus-*.whl)" python3
+      - name: Import smoke test on the bare runner (python 3.12)
+        run: |
+          EXPECT_OPENMP="${{ matrix.omp }}" ci/wheel-smoke.sh "$(ls wheelhouse/nodus-*.whl)" python3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          # off = the default artefact; on = opt-in extra. Name says which.
+          name: nodus-wheel-linux-${{ matrix.arch }}-openmp-${{ matrix.omp }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          retention-days: 30
