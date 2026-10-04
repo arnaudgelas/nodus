@@ -199,3 +199,34 @@ jobs:
           name: asan-${{ matrix.os }}-${{ matrix.omp }}
           path: target-san-out/
           retention-days: 7
+
+  # ------------------------------------------------------------------ unsafe budget
+  # ci/geiger.sh: the `nodus` facade must stay at 0 unsafe, nodus-algo must not exceed
+  # ci/geiger-baseline.json. cargo-geiger needs a real package (run from crates/nodus) and
+  # cleans the workspace packages first, so this is a full rebuild; informational elsewhere.
+  geiger:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GRAPHBLAS_OPENMP: "off"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target-ci
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: false
+      - run: git submodule update --init --depth 1 vendor/GraphBLAS
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake libclang-dev clang
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: geiger
+          workspaces: ". -> target-ci"
+      # `--locked` is required: without it cargo-geiger 0.13.0 fails to compile.
+      - name: Install cargo-geiger
+        run: command -v cargo-geiger || cargo install cargo-geiger --version 0.13.0 --locked
+      - name: Compare against ci/geiger-baseline.json
+        run: ci/geiger.sh

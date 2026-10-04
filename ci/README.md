@@ -23,8 +23,10 @@ OpenMP-on needs `brew install libomp` (macOS) or `libgomp`/`libomp-dev` (Linux).
 
 Not covered: **UBSan** (`ci/sanitizers.sh` and `GRAPHBLAS_SANITIZE` only know `thread` and
 `address`; adding `undefined` needs a `build.rs` change, which is engine-crate territory),
-`cargo geiger` (needs a cargo-clean rebuild; run by hand, `docs/unsafe-audit.md` 8.3), Windows
-(deferred, 07 sec. 4), and macOS wheels in CI.
+Windows (deferred, 07 sec. 4) and macOS ON wheels. `ci.yml`/`geiger` runs `ci/geiger.sh`
+(cleans the workspace first, full rebuild; `--update` rewrites `ci/geiger-baseline.json`);
+`wheels.yml`/`macos-wheel` and `distinct-names` cover the macOS OFF wheel and filename collisions.
+Clippy should flip to `-D warnings` once `lane/ubsan-clippy` lands.
 
 ## Flaky by design
 
