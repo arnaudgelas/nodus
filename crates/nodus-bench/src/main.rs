@@ -510,6 +510,45 @@ fn cmd_quick(json: bool) {
     }
 }
 
+/// 1-hop regression probe: old path vs slot path (reused and fresh `Scratch`) vs a bare
+/// mask-reset of the same size, at this graph's vertex count.
+fn cmd_onehop(a: &Args) {
+    let graph = a.graph();
+    let (db, _) = nodus_bench::build::build_binary(a.policy, Kind::Structural, &graph, a.commits)
+        .expect("structural build failed");
+    let snap = db.read();
+    let r = nodus_bench::readpath::one_hop_probe(&snap, a.calls);
+    println!(
+        "onehop source={} vertices={} edges={} calls={} old_us={:.2} new_us={:.2} new_fresh_us={:.2} reset_only_us={:.2} ratio_old_over_new={:.2} mean_result={:.1}",
+        a.path.as_deref().map_or_else(|| a.family.name().to_string(), |p| format!("file:{p}")),
+        graph.n_vertices,
+        graph.edges.len(),
+        a.calls,
+        r.old_us,
+        r.new_us,
+        r.fresh_us,
+        r.reset_us,
+        r.old_us / r.new_us,
+        r.size
+    );
+    // Deeper traversals share the visited-set code; guard them in the same run.
+    use nodus_bench::readpath::{traversal, Depth};
+    let bfs_calls = (a.calls / 8).max(1);
+    for (name, p) in [
+        ("3_hop", traversal(&snap, bfs_calls, Depth::Hops(3))),
+        ("unbounded", traversal(&snap, bfs_calls.min(8), Depth::Unbounded)),
+    ] {
+        println!(
+            "onehop-deeper kind={name} calls={} old_us={:.1} new_us={:.1} ratio_old_over_new={:.2} mean_result={:.0}",
+            p.calls,
+            p.before.as_secs_f64() * 1e6,
+            p.after.as_secs_f64() * 1e6,
+            p.speedup(),
+            p.size
+        );
+    }
+}
+
 fn main() -> ExitCode {
     if cfg!(debug_assertions) {
         eprintln!("warning: this is a debug build; every number below is meaningless for the record. Use --release.");
@@ -525,6 +564,7 @@ fn main() -> ExitCode {
         "memory" => cmd_memory(&a),
         "split" => cmd_split(&a),
         "readpath" => cmd_readpath(&a),
+        "onehop" => cmd_onehop(&a),
         "gen" => cmd_gen(&a),
         "load" => {
             if let Err(e) = cmd_load(&a) {

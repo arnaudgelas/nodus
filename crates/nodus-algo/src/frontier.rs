@@ -25,8 +25,8 @@
 //!   empties. The result is everything reached at hops `1..=k`, seeds excluded.
 //! - **`reach` bounded**: D-29'' **WALK** semantics. Frontiers are *not* masked against
 //!   earlier iterations (a cycle legitimately re-enters), endpoints accumulate for every
-//!   `ℓ >= min`, and the result is deduplicated per endpoint. Per-step dedup uses an epoch
-//!   stamp array rather than a `HashSet`.
+//!   `ℓ >= min`, and the result is deduplicated per endpoint. Per-step dedup uses a `Visited`
+//!   set (sparse table, dense bitmap when large) rather than a `HashSet`.
 //! - **`reach` unbounded**: the visited-mask closure, including `traversal::reach`'s
 //!   documented `min > 0` under-count edge case — reproduced, not silently fixed, because
 //!   these two paths are each other's oracle.
@@ -214,20 +214,167 @@ impl<'a> Expander<'a> {
     }
 }
 
-/// Reusable scratch buffers for a traversal: the visited/dedup mask, the two frontier
+/// A slot set whose cost is proportional to what was inserted, not to the slot space.
+///
+/// **Why it exists (see `docs/lane-notes/one-hop-regression.md`).** The first slot-indexed
+/// frontier zeroed a `cap/64`-word bitmap (twice) at the start of every call. That is free at
+/// 10^5 vertices and is the whole cost at 5x10^6: a 1-hop probe returns ~6 vertices in
+/// ~0.65 us on the `HashSet` path, while a 5 MB memset takes ~6 us. So membership starts as a
+/// small open-addressing table of the slots actually seen and is promoted to a dense bitmap
+/// only once the table would out-weigh one (`len > cap / PROMOTE_DIV`). A dense bitmap is then
+/// cleared wholesale, which is amortised against the >= `cap/PROMOTE_DIV` inserts that
+/// forced the promotion. No call ever pays O(cap) for a small frontier.
+#[derive(Debug, Default)]
+struct Visited {
+    /// Open-addressing table (linear probing); `EMPTY` marks a free cell. Len is a power of two.
+    table: Vec<u64>,
+    /// Cells filled this round, so `clear` is O(len), not O(table).
+    used: Vec<u32>,
+    /// Dense bitmap; only non-empty once promoted.
+    words: Vec<u64>,
+    dense: bool,
+    /// Slot-space size this round (promotion threshold input).
+    cap: u64,
+}
+
+const EMPTY: u64 = u64::MAX;
+/// Promote the table to a bitmap once it holds more than `cap / PROMOTE_DIV` slots. Not the
+/// byte break-even (128): measured on 3-hop over LiveJournal (28.8k results, cap 4.85M) the
+/// per-call time was 829 us at 128, 582 us at 512, 480 us at 2048 -- hashing loses to a
+/// bitmap long before the bitmap's footprint does. The bitmap's wholesale clear is amortised
+/// against >= `cap / PROMOTE_DIV` inserts. 1-hop (a handful of slots) is unaffected.
+const PROMOTE_DIV: u64 = 2048;
+/// Below this many slots the table is never worth promoting regardless of `cap`.
+const MIN_PROMOTE: usize = 64;
+
+impl Visited {
+    /// Forget everything and size for a slot space of `cap`.
+    fn begin(&mut self, cap: u64) {
+        self.clear();
+        self.cap = cap;
+    }
+
+    fn clear(&mut self) {
+        if self.dense {
+            self.words.iter_mut().for_each(|w| *w = 0);
+            self.dense = false;
+        }
+        for &i in &self.used {
+            self.table[i as usize] = EMPTY;
+        }
+        self.used.clear();
+    }
+
+    #[inline]
+    fn hash(&self, i: u64) -> usize {
+        (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & (self.table.len() - 1)
+    }
+
+    #[inline]
+    fn contains(&self, i: u64) -> bool {
+        if self.dense {
+            let w = (i >> 6) as usize;
+            return w < self.words.len() && (self.words[w] >> (i & 63)) & 1 != 0;
+        }
+        if self.table.is_empty() {
+            return false;
+        }
+        let mut h = self.hash(i);
+        loop {
+            let k = self.table[h];
+            if k == i {
+                return true;
+            }
+            if k == EMPTY {
+                return false;
+            }
+            h = (h + 1) & (self.table.len() - 1);
+        }
+    }
+
+    /// Insert `i`; `true` if it was not already present.
+    #[inline]
+    fn insert(&mut self, i: u64) -> bool {
+        if self.dense {
+            return bit_insert(&mut self.words, i);
+        }
+        if self.table.is_empty() {
+            self.table = vec![EMPTY; 64];
+        }
+        if (self.used.len() + 1) * 2 > self.table.len() {
+            if self.used.len() >= MIN_PROMOTE && self.used.len() as u64 > self.cap / PROMOTE_DIV {
+                self.promote();
+                return bit_insert(&mut self.words, i);
+            }
+            self.grow();
+        }
+        let mask = self.table.len() - 1;
+        let mut h = self.hash(i);
+        loop {
+            let k = self.table[h];
+            if k == i {
+                return false;
+            }
+            if k == EMPTY {
+                self.table[h] = i;
+                self.used.push(h as u32);
+                return true;
+            }
+            h = (h + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let keys: Vec<u64> = self.used.iter().map(|&h| self.table[h as usize]).collect();
+        for &h in &self.used {
+            self.table[h as usize] = EMPTY;
+        }
+        self.used.clear();
+        let want = self.table.len() * 2;
+        if self.table.len() < want {
+            self.table.resize(want, EMPTY);
+        }
+        for k in keys {
+            let mask = self.table.len() - 1;
+            let mut h = self.hash(k);
+            while self.table[h] != EMPTY {
+                h = (h + 1) & mask;
+            }
+            self.table[h] = k;
+            self.used.push(h as u32);
+        }
+    }
+
+    fn promote(&mut self) {
+        let need = (self.cap as usize).div_ceil(64);
+        if self.words.len() < need {
+            self.words.resize(need, 0);
+        }
+        for &h in &self.used {
+            let k = self.table[h as usize];
+            self.table[h as usize] = EMPTY;
+            bit_insert(&mut self.words, k);
+        }
+        self.used.clear();
+        self.dense = true;
+    }
+}
+
+/// Reusable scratch buffers for a traversal: the visited/dedup sets, the two frontier
 /// buffers, and the per-row append buffer. Hoisted out of the traversal functions so a
 /// caller running many traversals (an analytics kernel, a benchmark, a batch of probes)
-/// allocates once, not once per call.
+/// allocates once, not once per call. Cost per call is proportional to the work done, never
+/// to the relation's capacity (see [`Visited`]).
 #[derive(Debug, Default)]
 pub struct Scratch {
-    mask: Vec<u64>,
-    stamp: Vec<u32>,
-    epoch: u32,
+    mask: Visited,
+    /// Per-step dedup for walk-semantics `reach` (was an epoch-stamp array of `cap` u32s).
+    step: Visited,
     frontier: Vec<u64>,
     next: Vec<u64>,
     row: Vec<u64>,
     result: Vec<u64>,
-    result_mask: Vec<u64>,
+    result_mask: Visited,
 }
 
 impl Scratch {
@@ -237,24 +384,9 @@ impl Scratch {
     }
 
     fn reset_mask(&mut self, cap: u64) {
-        let words = (cap as usize).div_ceil(64);
-        self.mask.clear();
-        self.mask.resize(words, 0);
-        self.result_mask.clear();
-        self.result_mask.resize(words, 0);
-    }
-
-    fn bump_epoch(&mut self, cap: u64) {
-        if self.stamp.len() < cap as usize {
-            self.stamp.resize(cap as usize, 0);
-        }
-        self.epoch = match self.epoch.checked_add(1) {
-            Some(e) => e,
-            None => {
-                self.stamp.iter_mut().for_each(|s| *s = 0);
-                1
-            }
-        };
+        self.mask.begin(cap);
+        self.result_mask.begin(cap);
+        self.step.begin(cap);
     }
 }
 
@@ -312,7 +444,7 @@ pub fn k_hop_slots(
     scratch.frontier.clear();
     scratch.result.clear();
     for &s in start {
-        if bit_insert(&mut scratch.mask, s) {
+        if scratch.mask.insert(s) {
             scratch.frontier.push(s);
         }
     }
@@ -331,7 +463,7 @@ pub fn k_hop_slots(
                     e.expand_slot(verts, v, &mut row)?;
                 }
                 for &w in &row {
-                    if bit_insert(&mut scratch.mask, w) {
+                    if scratch.mask.insert(w) {
                         next.push(w);
                     }
                 }
@@ -371,9 +503,8 @@ pub fn reach_slots(
     {
         let mut seen = std::mem::take(&mut scratch.next);
         seen.clear();
-        let mut dedup = vec![0u64; (cap as usize).div_ceil(64)];
         for &s in sources {
-            if bit_insert(&mut dedup, s) {
+            if scratch.step.insert(s) {
                 seen.push(s);
             }
         }
@@ -383,7 +514,7 @@ pub fn reach_slots(
 
     if min == 0 {
         for &s in &scratch.frontier.clone() {
-            if bit_insert(&mut scratch.result_mask, s) {
+            if scratch.result_mask.insert(s) {
                 scratch.result.push(s);
             }
         }
@@ -392,8 +523,7 @@ pub fn reach_slots(
     match max {
         MaxHops::Bounded(max_len) => {
             for step in 1..=max_len {
-                scratch.bump_epoch(cap);
-                let epoch = scratch.epoch;
+                scratch.step.begin(cap);
                 let mut frontier = std::mem::take(&mut scratch.frontier);
                 let mut next = std::mem::take(&mut scratch.next);
                 next.clear();
@@ -406,12 +536,7 @@ pub fn reach_slots(
                             e.expand_slot(verts, v, &mut row)?;
                         }
                         for &w in &row {
-                            let idx = w as usize;
-                            if idx >= scratch.stamp.len() {
-                                scratch.stamp.resize(idx + 1, 0);
-                            }
-                            if scratch.stamp[idx] != epoch {
-                                scratch.stamp[idx] = epoch;
+                            if scratch.step.insert(w) {
                                 next.push(w);
                             }
                         }
@@ -422,7 +547,7 @@ pub fn reach_slots(
                 r?;
                 if step >= min {
                     for &w in &next {
-                        if bit_insert(&mut scratch.result_mask, w) {
+                        if scratch.result_mask.insert(w) {
                             scratch.result.push(w);
                         }
                     }
@@ -438,13 +563,12 @@ pub fn reach_slots(
         }
         MaxHops::Unbounded => {
             for &s in &scratch.frontier.clone() {
-                bit_insert(&mut scratch.mask, s);
+                scratch.mask.insert(s);
             }
             let mut step = 0usize;
             loop {
                 step += 1;
-                scratch.bump_epoch(cap);
-                let epoch = scratch.epoch;
+                scratch.step.begin(cap);
                 let mut frontier = std::mem::take(&mut scratch.frontier);
                 let mut next = std::mem::take(&mut scratch.next);
                 next.clear();
@@ -457,18 +581,9 @@ pub fn reach_slots(
                             e.expand_slot(verts, v, &mut row)?;
                         }
                         for &w in &row {
-                            let idx = w as usize;
-                            if idx >= scratch.stamp.len() {
-                                scratch.stamp.resize(idx + 1, 0);
-                            }
                             // Per-step dedup, then the visited mask (the closure).
-                            if scratch.stamp[idx] != epoch {
-                                scratch.stamp[idx] = epoch;
-                                let w6 = (w >> 6) as usize;
-                                let seen = w6 < scratch.mask.len() && scratch.mask[w6] & (1u64 << (w & 63)) != 0;
-                                if !seen {
-                                    next.push(w);
-                                }
+                            if scratch.step.insert(w) && !scratch.mask.contains(w) {
+                                next.push(w);
                             }
                         }
                     }
@@ -483,13 +598,13 @@ pub fn reach_slots(
                 }
                 if step >= min {
                     for &w in &next {
-                        if bit_insert(&mut scratch.result_mask, w) {
+                        if scratch.result_mask.insert(w) {
                             scratch.result.push(w);
                         }
                     }
                 }
                 for &w in &next {
-                    bit_insert(&mut scratch.mask, w);
+                    scratch.mask.insert(w);
                 }
                 std::mem::swap(&mut frontier, &mut next);
                 scratch.frontier = frontier;
@@ -520,7 +635,7 @@ pub fn expand_slots(
                 e.expand_slot(verts, v, &mut row)?;
             }
             for &w in &row {
-                if bit_insert(&mut scratch.mask, w) {
+                if scratch.mask.insert(w) {
                     out.push(w);
                 }
             }
@@ -542,4 +657,53 @@ pub fn slots_of(verts: &VertexSlotAllocator, ids: impl IntoIterator<Item = Verte
 /// touches ids, and the exact conversion `relation.rs`'s own `neighbours` performs.
 pub fn ids_of(verts: &VertexSlotAllocator, slots: &[u64]) -> Vec<VertexId> {
     slots.iter().map(|&s| verts.id_from_index(s)).collect()
+}
+
+#[cfg(test)]
+mod visited_tests {
+    use super::Visited;
+    use std::collections::HashSet;
+
+    /// Regression guard for the 1-hop slowdown at large vertex counts: a small frontier over
+    /// a huge slot space must never allocate or touch an O(cap) structure.
+    #[test]
+    fn small_set_over_huge_cap_allocates_no_bitmap() {
+        let mut v = Visited::default();
+        for round in 0..3 {
+            v.begin(1 << 40);
+            for i in 0..20u64 {
+                assert!(v.insert(i * 7919 + round));
+                assert!(!v.insert(i * 7919 + round));
+            }
+            assert!(!v.dense && v.words.is_empty(), "bitmap allocated for 20 slots");
+            assert!(v.table.len() <= 64);
+        }
+    }
+
+    /// Sparse -> dense promotion preserves membership, and `begin` fully resets both modes.
+    #[test]
+    fn promotion_and_reuse_match_a_hashset() {
+        let mut v = Visited::default();
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for cap in [100u64, 1000, 5000, 1 << 20] {
+            for _round in 0..3 {
+                v.begin(cap);
+                let mut model = HashSet::new();
+                for _ in 0..3000 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let s = x % cap;
+                    assert_eq!(v.contains(s), model.contains(&s));
+                    assert_eq!(v.insert(s), model.insert(s));
+                }
+                for s in 0..cap.min(5000) {
+                    assert_eq!(v.contains(s), model.contains(&s));
+                }
+                if cap <= 5000 {
+                    assert!(v.dense, "cap {cap} with 3000 inserts should have promoted");
+                }
+            }
+        }
+    }
 }
