@@ -7,7 +7,7 @@ Branch `lane/durability` (from `lane/checkpoint-crc`). Scope: `crates/nodus-stor
 Slice-by-8, portable safe Rust, no new unsafe, no new dependency. `crc32c` and `crc32c_two`
 share one `update` fold. Tested bit-identical against a bitwise reference over lengths
 0..300 + larger, offsets 0..8, plus the `123456789` vector; `crc32c_throughput` (ignored test)
-measures. No hardware CRC (std::arch) added: it needs `unsafe` plus runtime detection and the
+measures: release, best of 5, 64 MB: bytewise 533 MB/s -> slice-by-8 2389 MB/s (4.5x; box at load ~80). Miri on the pure nodus-store tests: 22 passed. No hardware CRC (std::arch) added: it needs `unsafe` plus runtime detection and the
 audit tally; left as an open item. unsafe-audit.md unchanged (still no new unsafe).
 
 ## Durability
