@@ -334,6 +334,7 @@ impl StructuralRelation {
 /// `nvec_nonempty` field is closed by materialising it before publication (§36). Gates
 /// `ci/sanitizers.sh` (TSan/ASan x OpenMP on/off) and `ci/hazard-probes.sh` pass without it.
 /// A commit's only GraphBLAS work is the O(1) container load; readers are never blocked.
+#[derive(Clone)]
 pub struct PublishedStructuralRelation {
     /// Newest first. Under `EveryCommit`: exactly one tombstone-free level after every commit.
     levels: Vec<Arc<Level>>,
@@ -349,6 +350,18 @@ impl PublishedStructuralRelation {
     /// The level list, newest first.
     pub fn levels(&self) -> &[Arc<Level>] {
         &self.levels
+    }
+
+    /// Plan the merges `policy` would perform over this relation's levels, off the commit
+    /// path (see [`crate::level::plan_level_merges`]). Holds no lock; does not modify `self`.
+    pub fn plan_compaction(&self, policy: CompactionPolicy) -> Result<Vec<crate::level::LevelMerge<bool>>> {
+        crate::level::plan_level_merges(&self.levels, self.capacity, self.capacity, policy)
+    }
+
+    /// This relation with `merges` applied by identity, or `None` if none still applies.
+    pub(crate) fn with_merges(&self, merges: &[crate::level::LevelMerge<bool>]) -> Option<(Self, u32, u32)> {
+        let applied = crate::level::apply_level_merges(&self.levels, merges)?;
+        Some((Self { levels: applied.levels, capacity: self.capacity }, applied.applied, applied.stale))
     }
 
     /// The relation's complete `(s_idx, t_idx)` entry set, newest-wins across every level
@@ -1283,6 +1296,7 @@ impl IdentifiedRelation {
 /// `Sync` for free: `Arc<Level<EdgeIdRaw>>` (`PublishedMatrix<T>`'s audited impl is generic
 /// over any `GraphBlasType`), `Arc<SideTables>`, `u64` -- no `unsafe impl`. No lock (see
 /// [`PublishedStructuralRelation`]).
+#[derive(Clone)]
 pub struct PublishedIdentifiedRelation {
     levels: Vec<Arc<Level<EdgeIdRaw>>>,
     capacity: u64,
@@ -1298,6 +1312,23 @@ impl PublishedIdentifiedRelation {
     /// The level list (valued levels), newest first.
     pub fn levels(&self) -> &[Arc<Level<EdgeIdRaw>>] {
         &self.levels
+    }
+
+    /// Plan the merges `policy` would perform over this relation's levels, off the commit
+    /// path (see [`crate::level::plan_level_merges`]). The side tables are not involved:
+    /// compaction only re-shapes the representative matrix cells, never the multiplicity.
+    pub fn plan_compaction(&self, policy: CompactionPolicy) -> Result<Vec<crate::level::LevelMerge<EdgeIdRaw>>> {
+        crate::level::plan_level_merges(&self.levels, self.capacity, self.capacity, policy)
+    }
+
+    /// This relation with `merges` applied by identity (side tables shared), or `None`.
+    pub(crate) fn with_merges(&self, merges: &[crate::level::LevelMerge<EdgeIdRaw>]) -> Option<(Self, u32, u32)> {
+        let applied = crate::level::apply_level_merges(&self.levels, merges)?;
+        Some((
+            Self { levels: applied.levels, capacity: self.capacity, tables: Arc::clone(&self.tables) },
+            applied.applied,
+            applied.stale,
+        ))
     }
 
     /// The representative edge the **matrix** holds for `s -> t` (pure-Rust arena read,

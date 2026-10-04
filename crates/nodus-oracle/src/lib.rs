@@ -33,6 +33,7 @@
 //! `nodus-store`'s checkpoint tests, which this lane does own.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use nodus_core::columns::{Column, Value};
 use nodus_core::hyper_relation::HyperRelation;
@@ -43,6 +44,8 @@ use nodus_core::Context;
 
 /// Re-exported so a test target only needs to depend on this crate.
 pub use nodus_core::level::CompactionPolicy;
+/// Re-exported for the same reason.
+pub use nodus_core::SlotReusePolicy;
 
 /// The structural relation every harness declares.
 pub const REL: &str = "knows";
@@ -345,7 +348,11 @@ impl std::fmt::Display for Divergence {
 
 /// Drives one op sequence against a real [`Database`] and [`Model`] in lockstep.
 pub struct Harness {
-    db: Database,
+    db: Arc<Database>,
+    /// Reader pins (v1 epoch-retirement lane): snapshots held open, each with the model as it
+    /// stood when pinned. Every verification re-checks every pin against its own model, so a
+    /// compaction, a retirement or a later commit that disturbed a pinned reader is caught.
+    pins: Vec<(Arc<Snapshot>, Model)>,
     /// Kept alive for the lifetime of the harness: relations built later (none today, but
     /// a caller adding a schema op will need it) must use the same `Context`.
     _ctx: Context,
@@ -364,7 +371,12 @@ impl Harness {
     /// A fresh harness with the schema (`REL`, `IDREL`, `HYPER` with [`ROLES`], `COL`)
     /// already declared.
     pub fn new(seed: u64, policy: CompactionPolicy) -> Self {
-        let db = Database::with_policy(policy);
+        Self::with_options(seed, policy, SlotReusePolicy::Immediate)
+    }
+
+    /// [`Self::new`] with an explicit [`SlotReusePolicy`].
+    pub fn with_options(seed: u64, policy: CompactionPolicy, slot_reuse: SlotReusePolicy) -> Self {
+        let db = Arc::new(Database::with_options(policy, slot_reuse));
         let ctx = Context::new();
         db.commit(|ws| {
             ws.insert_structural(REL, StructuralRelation::new(&ctx)?)?;
@@ -376,6 +388,7 @@ impl Harness {
         .expect("schema commit");
         Harness {
             db,
+            pins: Vec::new(),
             _ctx: ctx,
             model: Model::default(),
             verts: Vec::new(),
@@ -395,6 +408,41 @@ impl Harness {
     /// The database under test.
     pub fn db(&self) -> &Database {
         &self.db
+    }
+
+    /// A shared handle to the database under test (for `spawn_compactor`).
+    pub fn db_arc(&self) -> Arc<Database> {
+        Arc::clone(&self.db)
+    }
+
+    /// Pin the current snapshot together with the model as it stands now (a reader that
+    /// started here and never lets go until [`Self::unpin`]). Returns the pin's index.
+    pub fn pin(&mut self) -> usize {
+        self.pins.push((self.db.read(), self.model.clone()));
+        self.pins.len() - 1
+    }
+
+    /// Release pin `i` (swap-remove). Out-of-range is a no-op.
+    pub fn unpin(&mut self, i: usize) {
+        if i < self.pins.len() {
+            self.pins.swap_remove(i);
+        }
+    }
+
+    /// How many pins are held.
+    pub fn pin_count(&self) -> usize {
+        self.pins.len()
+    }
+
+    /// Run one foreground compaction pass under `policy` (the maintenance op: it must change
+    /// no read), then verify everything -- the current snapshot against the model and every
+    /// pin against its own.
+    pub fn compact(&mut self, policy: CompactionPolicy) -> Result<nodus_core::CompactionReport, Box<Divergence>> {
+        let report = self.db.compact_with(policy).map_err(|e| {
+            self.diverge("Database::compact_with", format!("{e:?}"), "Ok".to_string())
+        })?;
+        self.verify()?;
+        Ok(report)
     }
 
     /// The transactions applied so far.
@@ -475,8 +523,20 @@ impl Harness {
     /// Compare the whole read API against the model, and run `check()`.
     pub fn verify(&self) -> Result<(), Box<Divergence>> {
         let snap = self.db.read();
-        self.compare(&snap)?;
-        self.check(&snap)
+        self.compare_with(&snap, &self.model)?;
+        self.check(&snap)?;
+        for (pinned, model) in &self.pins {
+            self.compare_with(pinned, model)?;
+            self.check(pinned)?;
+        }
+        Ok(())
+    }
+
+    /// Compare an arbitrary `snap` -- one that is *not* the database's current snapshot, e.g.
+    /// a hand-built compaction of it -- against the harness's current model, and run `check()`.
+    pub fn verify_snapshot(&self, snap: &Snapshot) -> Result<(), Box<Divergence>> {
+        self.compare_with(snap, &self.model)?;
+        self.check(snap)
     }
 
     /// T-082 hook: `Database::check()` must be clean after every commit.
@@ -501,22 +561,22 @@ impl Harness {
         })
     }
 
-    fn compare(&self, snap: &Snapshot) -> Result<(), Box<Divergence>> {
+    fn compare_with(&self, snap: &Snapshot, model: &Model) -> Result<(), Box<Divergence>> {
         let verts = snap.vertex_allocator();
         let edges = snap.edge_allocator();
 
         // ---- liveness ----
         let engine_live: BTreeSet<u64> =
             (0..verts.slot_count() as u64).filter(|&i| verts.is_live_slot(i)).collect();
-        if engine_live != self.model.live_vertices {
+        if engine_live != model.live_vertices {
             return Err(self.diverge(
                 "live vertex slots",
                 format!("{engine_live:?}"),
-                format!("{:?}", self.model.live_vertices),
+                format!("{:?}", model.live_vertices),
             ));
         }
 
-        let live: Vec<u64> = self.model.live_vertices.iter().copied().collect();
+        let live: Vec<u64> = model.live_vertices.iter().copied().collect();
 
         // ---- structural ----
         let rel = snap.structural(REL).expect("REL declared");
@@ -528,7 +588,7 @@ impl Harness {
                 .into_iter()
                 .map(|v| v.slot())
                 .collect::<BTreeSet<_>>();
-            let want: BTreeSet<u64> = self.model.out(a).into_iter().collect();
+            let want: BTreeSet<u64> = model.out(a).into_iter().collect();
             if got != want {
                 return Err(self.diverge(
                     &format!("{REL}.neighbours_out(slot {a})"),
@@ -542,7 +602,7 @@ impl Harness {
                 .into_iter()
                 .map(|v| v.slot())
                 .collect::<BTreeSet<_>>();
-            let want_in: BTreeSet<u64> = self.model.inn(a).into_iter().collect();
+            let want_in: BTreeSet<u64> = model.inn(a).into_iter().collect();
             if got_in != want_in {
                 return Err(self.diverge(
                     &format!("{REL}.neighbours_in(slot {a})"),
@@ -569,7 +629,7 @@ impl Harness {
             for &b in &live {
                 let vb = verts.id_from_index(b);
                 let got = rel.has_edge(verts, va, vb).expect("has_edge");
-                let want = self.model.structural.contains(&(a, b));
+                let want = model.structural.contains(&(a, b));
                 if got != want {
                     return Err(self.diverge(
                         &format!("{REL}.has_edge({a}, {b})"),
@@ -592,7 +652,7 @@ impl Harness {
                     .into_iter()
                     .map(|e| e.to_raw())
                     .collect();
-                let want = self.model.identified.get(&(a, b)).cloned().unwrap_or_default();
+                let want = model.identified.get(&(a, b)).cloned().unwrap_or_default();
                 if got != want {
                     return Err(self.diverge(
                         &format!("{IDREL}.edges_between({a}, {b})"),
@@ -625,7 +685,7 @@ impl Harness {
                 .into_iter()
                 .map(|v| v.slot())
                 .collect();
-            let want_out: BTreeSet<u64> = self.model.id_out(a).into_iter().collect();
+            let want_out: BTreeSet<u64> = model.id_out(a).into_iter().collect();
             if got_out != want_out {
                 return Err(self.diverge(
                     &format!("{IDREL}.neighbours_out(slot {a})"),
@@ -639,7 +699,7 @@ impl Harness {
                 .into_iter()
                 .map(|v| v.slot())
                 .collect();
-            let want_in: BTreeSet<u64> = self.model.id_in(a).into_iter().collect();
+            let want_in: BTreeSet<u64> = model.id_in(a).into_iter().collect();
             if got_in != want_in {
                 return Err(self.diverge(
                     &format!("{IDREL}.neighbours_in(slot {a})"),
@@ -651,7 +711,7 @@ impl Harness {
 
         // ---- hyper ----
         let hy = snap.hyper(HYPER).expect("HYPER declared");
-        let live_h: Vec<u64> = self.model.live_hyperedges.iter().copied().collect();
+        let live_h: Vec<u64> = model.live_hyperedges.iter().copied().collect();
         for &h in &live_h {
             let he = edges.id_from_index(h);
             for (r, role) in ROLES.iter().enumerate() {
@@ -661,7 +721,7 @@ impl Harness {
                     .into_iter()
                     .map(|v| v.slot())
                     .collect();
-                let want: BTreeSet<u64> = self.model.members(h, r).into_iter().collect();
+                let want: BTreeSet<u64> = model.members(h, r).into_iter().collect();
                 if got != want {
                     return Err(self.diverge(
                         &format!("{HYPER}.members(hyperedge {h}, {role})"),
@@ -692,7 +752,7 @@ impl Harness {
                     .into_iter()
                     .map(|e| e.slot())
                     .collect();
-                let want: BTreeSet<u64> = self.model.incident(v, r).into_iter().collect();
+                let want: BTreeSet<u64> = model.incident(v, r).into_iter().collect();
                 if got != want {
                     return Err(self.diverge(
                         &format!("{HYPER}.incident(slot {v}, {role})"),
@@ -713,11 +773,11 @@ impl Harness {
                 other => panic!("column {COL} holds {other:?}, which the oracle never writes"),
             })
             .collect();
-        if engine_props != self.model.props {
+        if engine_props != model.props {
             return Err(self.diverge(
                 &format!("column {COL}"),
                 format!("{engine_props:?}"),
-                format!("{:?}", self.model.props),
+                format!("{:?}", model.props),
             ));
         }
 
@@ -915,5 +975,51 @@ pub fn run_sequence(
         let txn = gen_transaction(&mut rng, h.vertex_count(), h.hyperedge_count(), len);
         h.apply(txn)?;
     }
+    Ok(h)
+}
+
+/// Knobs for [`run_sequence_with`]: the v1 maintenance lane's opt-in behaviour, interleaved
+/// with the usual random transactions.
+#[derive(Debug, Clone, Copy)]
+pub struct Maintenance {
+    /// Slot-reuse policy of the database.
+    pub slot_reuse: SlotReusePolicy,
+    /// Percent chance, after each transaction, of a foreground compaction pass
+    /// (a random member of [`POLICIES`], or full compaction).
+    pub compact_percent: u64,
+    /// Percent chance, after each transaction, of pinning the current snapshot.
+    pub pin_percent: u64,
+    /// Percent chance, after each transaction, of releasing a random pin.
+    pub unpin_percent: u64,
+}
+
+/// [`run_sequence`] plus reader pinning, off-commit-path compaction and (optionally) epoch
+/// retirement, all verified against the model after every step, pins against their own models.
+pub fn run_sequence_with(
+    seed: u64,
+    policy: CompactionPolicy,
+    maint: Maintenance,
+    txns: usize,
+    ops_per_txn: usize,
+) -> Result<Harness, Box<Divergence>> {
+    let mut rng = Rng::new(seed ^ 0x6D61_696E_7465_6E61);
+    let mut h = Harness::with_options(seed, policy, maint.slot_reuse);
+    for _ in 0..txns {
+        let len = 1 + rng.below(ops_per_txn);
+        let txn = gen_transaction(&mut rng, h.vertex_count(), h.hyperedge_count(), len);
+        h.apply(txn)?;
+        if rng.chance(maint.pin_percent) {
+            h.pin();
+        }
+        if rng.chance(maint.compact_percent) {
+            let p = if rng.chance(25) { CompactionPolicy::EveryCommit } else { POLICIES[1 + rng.below(3)] };
+            h.compact(p)?;
+        }
+        if h.pin_count() > 0 && rng.chance(maint.unpin_percent) {
+            let i = rng.below(h.pin_count());
+            h.unpin(i);
+        }
+    }
+    h.verify()?;
     Ok(h)
 }

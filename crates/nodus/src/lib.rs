@@ -108,4 +108,7 @@ pub use snapshot::{CsrView, Snapshot};
 
 // Plain data types from `nodus-core` that carry no engine handle: ids, values, the
 // compaction policy, commit statistics, and the stale-id diagnostic.
-pub use nodus_core::{ColumnKind, CommitStats, CompactionPolicy, EdgeId, StaleId, Value, VertexId};
+pub use nodus_core::{
+    ColumnKind, CommitStats, CompactionPolicy, CompactionReport, Compactor, CompactorStats, EdgeId, SlotReusePolicy, StaleId,
+    Value, VertexId,
+};

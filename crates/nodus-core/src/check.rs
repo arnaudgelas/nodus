@@ -343,6 +343,18 @@ fn check_allocator<K>(r: &mut CheckReport, obj: &str, alloc: &SlotAllocator<K>) 
         }
     }
 
+    // Slots retired under `SlotReusePolicy::EpochRetired` are odd-generation and awaiting
+    // reuse exactly like free-listed ones; they must not also be on the free list.
+    for &(idx, _) in alloc.retired_slots() {
+        if !seen.insert(idx) {
+            r.push(
+                ViolationKind::FreeListDuplicate,
+                format!("{obj}.retired"),
+                format!("slot {idx} is retired and also free-listed or retired twice"),
+            );
+        }
+    }
+
     for (idx, &g) in gens.iter().enumerate() {
         let idx = idx as u64;
         let on_free_list = seen.contains(&idx);

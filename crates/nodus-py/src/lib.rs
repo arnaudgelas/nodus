@@ -401,6 +401,7 @@ impl PyDatabase {
             CompactionPolicy::SizeTiered { fanout, min_levels } => {
                 ("size_tiered", fanout, min_levels).into_pyobject(py)?.into_any()
             }
+            CompactionPolicy::Deferred { max_levels } => ("deferred", max_levels).into_pyobject(py)?.into_any(),
         })
     }
 
@@ -417,6 +418,13 @@ impl PyDatabase {
                     return Err(PyValueError::new_err("size_tiered needs fanout >= 1 and min_levels >= 2"));
                 }
                 CompactionPolicy::size_tiered(f, m)
+            }
+            "deferred" => {
+                let m = min_levels.unwrap_or(8);
+                if m < 2 {
+                    return Err(PyValueError::new_err("deferred needs min_levels (the max level count) >= 2"));
+                }
+                CompactionPolicy::deferred(m)
             }
             other => return Err(PyValueError::new_err(format!("unknown policy {other:?}"))),
         };
