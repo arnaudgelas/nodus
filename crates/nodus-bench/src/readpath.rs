@@ -91,7 +91,7 @@ fn relation_under_test(snap: &Snapshot, identified: bool) -> (&dyn nodus_core::t
         (r, Expander::lookup(snap, REL, Direction::Forward).expect("expander"))
     } else {
         let r = snap.structural(REL).expect("structural relation");
-        (r, Expander::structural(r, Direction::Forward, snap.guard()).expect("expander"))
+        (r, Expander::structural(r, Direction::Forward).expect("expander"))
     }
 }
 

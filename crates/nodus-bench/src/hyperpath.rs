@@ -355,7 +355,7 @@ fn ns(t: std::time::Duration, calls: usize) -> f64 {
 /// hyperedges are deduplicated before their members are read (the API does the same, with a
 /// `HashSet`); with `dedup` the member slots are also sorted and deduplicated into the final
 /// vertex set, which is the benchmark-local "slot" path.
-fn raw_expand(levels: &[std::sync::Arc<nodus_core::Level<bool>>], guard: &std::sync::RwLock<()>, f: &[u64], dedup: bool) -> Vec<u64> {
+fn raw_expand(levels: &[std::sync::Arc<nodus_core::Level<bool>>], f: &[u64], dedup: bool) -> Vec<u64> {
     let mut inc: Vec<u64> = Vec::new();
     for &v in f {
         inc.extend(level::levels_row(levels, v));
@@ -366,7 +366,7 @@ fn raw_expand(levels: &[std::sync::Arc<nodus_core::Level<bool>>], guard: &std::s
     }
     let mut out: Vec<u64> = Vec::new();
     for e in inc {
-        out.extend(level::levels_col(levels, e, guard).expect("levels_col"));
+        out.extend(level::levels_col(levels, e).expect("levels_col"));
     }
     if dedup {
         out.sort_unstable();
@@ -381,7 +381,6 @@ fn time_all(c: &Ctx, w: &Workload, o_sizes: [f64; 5], k: usize, reps: usize, mat
     let rel = snap.hyper(REL).expect("relation");
     let (verts, edges) = (snap.vertex_allocator(), snap.edge_allocator());
     let levels = rel.role_levels(c.role).expect("role");
-    let guard = snap.guard();
     let sink = |x: usize| {
         std::hint::black_box(x);
     };
@@ -389,7 +388,7 @@ fn time_all(c: &Ctx, w: &Workload, o_sizes: [f64; 5], k: usize, reps: usize, mat
     // Warm everything (also builds the D-08 transposes `members` needs).
     for &i in &w.edges {
         sink(rel.members(verts, edges, c.eids[i], c.role).expect("members").len());
-        sink(level::levels_col(levels, i as u64, guard).expect("levels_col").len());
+        sink(level::levels_col(levels, i as u64).expect("levels_col").len());
     }
     for &v in &w.verts {
         sink(rel.incident(verts, edges, c.vids[v], c.role).expect("incident").len());
@@ -422,7 +421,7 @@ fn time_all(c: &Ctx, w: &Workload, o_sizes: [f64; 5], k: usize, reps: usize, mat
         sink(hexp(ids));
     }
     for f in w.f1.iter().chain(w.fk.iter()) {
-        sink(raw_expand(levels, guard, f, true).len());
+        sink(raw_expand(levels, f, true).len());
     }
     for &(a, b) in &w.pairs {
         sink(role_and(a, b));
@@ -462,7 +461,7 @@ fn time_all(c: &Ctx, w: &Workload, o_sizes: [f64; 5], k: usize, reps: usize, mat
         // members
         let t = Instant::now();
         for &i in &w.edges {
-            sink(level::levels_col(levels, i as u64, guard).expect("levels_col").len());
+            sink(level::levels_col(levels, i as u64).expect("levels_col").len());
         }
         let topo = ns(t.elapsed(), w.edges.len());
         let t = Instant::now();
@@ -485,12 +484,12 @@ fn time_all(c: &Ctx, w: &Workload, o_sizes: [f64; 5], k: usize, reps: usize, mat
         for (idx_c, idx_h, fs, ids) in [(i_c1, i_h1, &w.f1, &id1), (i_ck, i_hk, &w.fk, &idk)] {
             let t = Instant::now();
             for f in fs {
-                sink(raw_expand(levels, guard, f, false).len());
+                sink(raw_expand(levels, f, false).len());
             }
             let topo = ns(t.elapsed(), fs.len());
             let t = Instant::now();
             for f in fs {
-                sink(raw_expand(levels, guard, f, true).len());
+                sink(raw_expand(levels, f, true).len());
             }
             let slot = ns(t.elapsed(), fs.len());
             let t = Instant::now();
