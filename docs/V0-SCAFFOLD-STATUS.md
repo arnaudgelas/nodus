@@ -7797,3 +7797,194 @@ Verified by listing the files and running `ci/check-notice.sh` and `scripts/chec
 - **`docs/lane-notes/main-sync.patch`**: a doc-only patch for `main` (README quick start, 06/07,
   decision-log) with per-hunk safety notes. **Not applied to `main`**; it carries explicit "do not
   apply automatically" warnings.
+
+## 44. Guard removal, and the two flaky-test sources fixed -- `nodus-core`, `nodus-algo`, `nodus-bench` (lanes `guard-removal`, `final`)
+
+Source: `docs/lane-notes/guard-removal.md` (commit `a5d0c28`, base `f20a980`) and the integration
+lane's own runs (below). Closes the §29.5 / §36.5 removal of the T-034 database-wide guard.
+
+1. **What was removed.** `Arc<RwLock<()>>` is gone from `Snapshot`, `WorkingSnapshot` and the six
+   relation types (structural, identified, hyper; published and working); `Snapshot::guard()` is
+   deleted. The lock parameter is gone from `Level::transposed`, `levels_col`, `levels_col_mxv`,
+   `WorkingLevels::{publish,col}`, relation `new_empty`/`from_relation`, `CsrView::columns` and
+   `Expander::structural`; every caller (`nodus-algo`, `nodus-bench`, tests) was updated.
+   `LiveView::with_guard` is kept as a plain call. `CommitStats::{guarded,unguarded}` became
+   `{container_load,rust_build}`, the helper `assert_guarded_is_a_minority` became
+   `assert_container_load_is_a_minority` (same ratio and noise floor), and the timing tests were renamed
+   `..._container_load_fraction_...`. Doc comments that called the lock a GraphBLAS necessity were
+   corrected, as was `docs/unsafe-audit.md` (the C-class `Send` note and the C5 status; **no unsafe
+   site was added or removed**, so the audit tally is unchanged). `crates/graphblas/tests/openmp_hazard.rs`
+   keeps a *local* `RwLock` in its `*_guarded` probe: that is a self-contained control, not the engine lock.
+2. **Why it was safe to do.** §29 showed the T-034 crash was a double free in `container::publish`;
+   §36 removed the one real reader-vs-reader race (`nvec_nonempty`) at its source. Nothing was left
+   for the guard to protect.
+3. **Latency effect: none measurable** (lane note; debug profile, machine at load 27-50). Tiered
+   single-edge ADD, no merge: 1.19-1.32 ms before, 1.21-1.39 ms after (container load 0.59-0.61 ms
+   both). Single-edge ADD at nnz = 10^5: 9.8-10.2 ms before, 9.7-10.1 ms after.
+4. **The parallel-suite flakiness, and what was done about it.** Gate (b) needs a stable parallel
+   `cargo test --workspace`. Two sources remained after §36.5:
+   - `meter::tests::alloc_count_and_peak_are_monotone` read the process-global allocation counters
+     inside the `nodus-bench` library's unit-test binary, where ~38 other tests allocate
+     concurrently. **Fixed** by moving it, assertions unchanged, into the existing
+     `crates/nodus-bench/tests/metering.rs` integration binary (called from that file's single
+     `#[test]`, like the other global-counter checks, so nothing in that process overlaps it).
+   - The wall-clock `container_load < total / 2` assertions in `nodus-core/src/snapshot.rs`
+     (`assert_container_load_is_a_minority`, nine call sites in four timing tests) judged one
+     sample; one scheduler preemption inside a sub-ms section decides such a ratio. **Fixed** without
+     changing the 1/2 threshold or the 5 ms noise floor: a first sample that satisfies the ratio is
+     accepted; one that does not is **re-measured with two more commits of the same kind** (each
+     test supplies a resampler that restores comparable state: another add, or add-then-delete of a
+     fresh edge or hyperedge, in the same compaction policy) and the assertion requires the **median
+     of three** (2 of 3 passing). A real regression fails all three samples, so it still fails.
+     The method is documented in the helper's doc comment. In the tiered-identified test the policy
+     is `min_levels: 1000` rather than 8 so that resampled commits (up to six extra levels) cannot
+     trigger a merge; neither value is reached by the original two commits, so first samples are
+     identical. The resample branch was exercised by temporarily forcing the first sample to fail
+     (3/3 resamples passed, and one forced sub-floor case failed 1/3 as it should) and the forcing
+     was reverted; in normal runs the resample path is not taken.
+5. **Gates** (run on `lane/final`, macOS arm64, rustc 1.99.0; the guard lane's own note records
+   only the timing in item 3, so the gate results below are the integration lane's):
+   - `cargo build --workspace` ok. `cargo test --workspace -- --test-threads=1`: 392 passed, 0 failed,
+     7 ignored. **Parallel `cargo test --workspace`, three runs: 392 passed, 0 failed, 7 ignored each
+     time** (OpenMP on). The same serial and parallel runs with `GRAPHBLAS_OPENMP=off`: 392 / 0 / 7.
+   - Gate (b), `ci/hazard-probes.sh`: the probe loop is **30 runs of 6 tests per OpenMP setting, all
+     ok, 0 signal deaths** (on and off). The script's own "workspace suite" steps hit **disk
+     exhaustion** (ENOSPC on a shared machine, 1-3 GB free) and failed for that reason only; the
+     OpenMP-off probes were therefore re-run by a manual copy of the script's loop (same commands) and the
+     suites by the runs above. The script itself did not complete green end to end on this machine.
+   - Gate (a), `ci/sanitizers.sh`: thread/on, thread/off, address/on, address/off all **PASS**, 0
+     sanitizer reports in every probe, none naming our code. This includes the unguarded code, and
+     thread/off (the configuration that failed in §32).
+   - `cargo clippy --workspace --all-targets`: exit 0, **12 warnings, 6 distinct, identical to a
+     clippy run of `f20a980` made on the same toolchain (1.99.0) and compared by (lint, file): 4x
+     `&PathBuf` in `graphblas-sys/build.rs`; 5x undocumented-unsafe (generated bindings, 4x in
+     `impl_graphblas_type!`, 1x `matrix_ffi_roundtrip.rs`); `items_after_test_module` in
+     `nodus-bench/src/report.rs`; `clone_on_copy` on `Timestamp` in `nodus-py`. None new.** (The last
+     two are not in §33.7's list, written on an older toolchain.) `cargo deny check` ok;
+     `ci/check-notice.sh` ok (NOTICE up to date); `scripts/check-api-guide.py` 26 Rust + 24 Python blocks.
+   - `maturin build` (debug profile) + `pip install` of the wheel into a git-ignored venv:
+     `pytest crates/nodus-py/tests` 97 passed; `python crates/nodus-py/examples/api_guide.py` passed.
+   - Miri (`ci/miri.sh`): **PASS**: `nodus-core --lib` 48 passed, `nodus-store --lib` 22 passed (70 tests, 0 UB reports; the audit
+     §8.2 count was 68). `nodus-core` took 898 s against 136 s in the audit because `columns::tests::iter_present_equals_iter_entries_on_random_sparse_and_dense_columns`
+     (lane `api-followups`) matches the existing `columns::` filter and builds columns of up to 140k slots under Miri
+     (about 12 min on its own). It was kept, not skipped.
+6. **Caveats.** Timings are debug-profile single runs on a shared machine. No concurrent-read
+   throughput benchmark exists, so no *scaling* claim is made about the unguarded engine, only that
+   it is correct under the gates above. The sanitizer runs cover the probes and the two `nodus-core`
+   concurrency tests, not the whole suite.
+
+## 45. Checkpoint durability: slice-by-8 CRC32C, fsync protocol, crash injection -- `nodus-store` (lane `durability`)
+
+Source: `docs/lane-notes/durability.md`; `docs/format.md` §12 and `docs/design/05-persistence.md`
+updated by the lane. D-24 gap (b) was closed in §40; this is the cost and durability follow-up.
+
+- **CRC speed.** `crc32c`/`crc32c_two` now share one slice-by-8 `update` fold: portable safe Rust,
+  no new unsafe, no new dependency. Bit-identical to a bitwise reference over lengths 0..300 and
+  larger, offsets 0..8, plus the `123456789` vector. `crc32c_throughput` (ignored test; release, best
+  of 5, 64 MB, machine at load ~80): **bytewise 533 MB/s -> slice-by-8 2389 MB/s (4.5x)**. No
+  hardware CRC (`std::arch` needs `unsafe` and runtime detection): open. Miri on the pure
+  `nodus-store` tests: 22 passed (lane). The `unsafe-audit.md` tally is unchanged.
+- **Write protocol** (`src/ckpt_io.rs` holds the only four mutating I/O calls of `save`:
+  `create_dir_all`, `write_synced`, `sync_dir`, `rename`). Every file is written and fsynced; then
+  `rel/inc/col`, `snap/N`, `snap` and the root directory are fsynced (six directory fsyncs before the
+  MANIFEST is staged); the `MANIFEST` is written to a temporary name, fsynced, renamed over the old
+  one, and the root fsynced again. A leftover `snap/N` is removed before writing; `gc_orphans` also
+  removes stale `.MANIFEST.tmp-*`. Trace-shape tests assert every write is followed by its fsync.
+- **Crash-injection coverage** (`checkpoint::tests::crash_at_every_step_*`, with and without a prior
+  checkpoint). A `cfg(test)` thread-local fault layer crashes at step N (every later step fails),
+  tears or empties a write, and models power loss (unsynced files truncated, or vanished with unsynced
+  renames undone). Every step x {no tear, half, empty at writes} x {process crash, power loss
+  truncated, power loss vanished}: `save` fails; reopen+load yields **either the old checkpoint or the
+  whole new one** (new only if the crash was after the rename); `check()` is clean; only the live
+  `snap` dir survives GC; no tmp leftovers; a retry `save` then loads.
+- **Limits.** The crash model is simulated (a fault layer plus post-hoc mutation of the files), **not
+  `kill -9` of a real process and not a real power cut**. The `F_FULLFSYNC`-to-`fsync` fallback on macOS
+  is silent, and Windows has no directory fsync. **D-23 (log-side) crash injection is not done.** Zstd
+  (D-24 a) and streaming save (D-24 c) are untouched and still open. The cost of the added fsyncs on
+  save time was not measured here.
+
+## 46. API follow-ups: Python join, sparse-column scan, Rust fork guard -- `nodus`, `nodus-core`, `nodus-py` (lane `api-followups`)
+
+Source: `docs/lane-notes/api-followups.md`. Closes §41's "joins not in Python" and §33.9's Rust
+fork leftover; `docs/api-guide.md` now covers all of it.
+
+- **Python `Query.join`.** Facade: `JoinSpec {left, right, left_key, right_key, kind}` and
+  `Snapshot::execute_join(&JoinSpec) -> JoinedRows` (replays both operands through the typed builder,
+  then the same `RowQuery::join`). `QueryStep` is unchanged: a join yields pairs, so it is a
+  terminal spec, not a step that can be followed by `project`/`limit`. Python:
+  `Query.join(right, left_key, right_key, kind="inner")` -> `Join` with `rows()`
+  (`[{"left": row|None, "right": row|None}]`), `count()`, `left_columns()`, `right_columns()`; bad
+  `kind`, an ungathered operand or key -> `ValueError`. Test: `test_joins.py`, a nested-loop oracle
+  over the gathered rows, 25 random fixtures x 4 kinds, with null keys.
+- **`Column::iter_present()`** (`nodus-core` `columns.rs`): same `(index, value)` sequence as
+  `iter_entries()`, skipping unallocated chunks and scanning validity bitmaps a `u64` at a time.
+  `analytics::edge_weights` now uses it. Equivalence test over random sparse/dense I64/String/Bool
+  columns with explicit nulls (0..140k slots). **Measured (release): 400 chunks, one entry each:
+  17.4 ms -> 0.148 ms, ~117x.** Dense columns not benchmarked (same asymptotics; no regression
+  expected). `iter_entries` is untouched and still used by checkpoint, check and the oracle.
+- **Rust fork guard.** `Database` records the opener pid (`std::process::id()`, no unsafe). New
+  `Error::ForkUnsafe { owner, current }` (Python `ForkUnsafeError`); opt-out `NODUS_ALLOW_FORK` in
+  {1,on,true,yes}. `save`, `try_write`, `commit`, new `try_snapshot` and `check_fork` return the error;
+  `snapshot()` and `write()` cannot return `Result` and panic with the same message. **Limits:** a
+  `Snapshot`/`WriteTxn` obtained before the fork is not guarded; a real fork needs libc/unsafe, so
+  the pid source is injectable and only the pure `fork_check(owner, current, allow)` and the
+  injected-pid path are tested; **there is no real-fork test and no Database-level test of the env
+  opt-out** (setting env is racy/unsafe in edition 2024).
+- **Merge note.** Merging this lane after `guard-removal` produced no textual conflict (the `edge_weights` edit
+  in `nodus-algo/analytics.rs` and the facade are disjoint from the lock-parameter removal).
+
+## 47. One-hop regression fixed; CI matrix recipe -- `nodus-algo`, `nodus-bench`, `.github/`, `ci/` (lanes `one-hop-regression`, `ci`)
+
+Sources: `docs/lane-notes/one-hop-regression.md`, `docs/measurements/one-hop/{before,after}.txt`,
+`docs/lane-notes/ci.md`. Closes the open regression of §42 item 2, §37.10 and `design/04` §8b.
+
+**One-hop.** *Root cause (measured):* `Scratch::reset_mask(cap)` zero-filled two `cap/64`-word
+bitmaps at the start of **every** `k_hop_slots`/`reach_slots`/`expand_slots` call (plus a `cap`-sized
+`u32` epoch-stamp array in the closure and a third bitmap in `reach_slots`): O(|V|) work for a probe
+returning ~6 slots. The old `HashSet<VertexId>` path is flat at 0.6 us. The slot path tracked a bare
+zero-fill of the same bitmaps (V = 5x10^6: 10.00 us vs 5.93 us bare reset); a fresh `Scratch` per
+call was no better, so reuse could not help; skew is irrelevant (ER control matches web-Google).
+*Fix:* a `Visited` set (frontier.rs) replaces all four membership structures: an open-addressing
+table of the slots seen, **promoted to a dense bitmap only above cap/2048 slots** (min 64), so a
+call costs O(slots touched). The divisor was chosen on 3-hop LiveJournal (829 us at cap/128, 582 at
+/512, 480 at /2048; 1-hop identical at all three). No change to semantics, public API or `nodus-core`.
+*Guards:* `frontier::visited_tests` (a 20-slot set over cap 2^40 must not allocate a bitmap; promotion
+vs a `HashSet` model), `read_path_oracle.rs` unchanged and green, and `nodus-bench onehop` as the
+benchmark guard (ratio must be >= 1 at every V).
+
+| graph | V | 1-hop old us | before: slot us (old/new) | after: slot us (old/new) | 3-hop old/new before -> after | unbounded old/new before -> after |
+|---|---:|---:|---|---|---|---|
+| ER (6 edges/vertex) | 100 000 | 0.60 | 0.42 (1.43x) | 0.10 (5.50x) | 12.9x -> 8.5x | 7.9x -> 6.6x |
+| ER | 300 000 | 0.63 | 1.23 (0.51x) | 0.11 (5.64x) | 8.9x -> 9.1x | 7.7x -> 6.2x |
+| ER | 1 000 000 | 0.64 | 2.69 (0.24x) | 0.09 (5.89x) | 7.0x -> 8.8x | 5.7x -> 4.4x |
+| ER | 3 000 000 | 0.63 | 5.69 (0.11x) | 0.10 (5.70x) | 3.2x -> 9.1x | 5.6x -> 4.3x |
+| ER | 5 000 000 | 0.64 | 10.00 (0.06x) | 0.09 (5.89x) | 2.3x -> 8.9x | 6.1x -> 4.7x |
+| ca-GrQc | 5 242 | 0.58 | 0.12 (4.83x) | 0.11 (5.18x) | 11.1x -> 9.1x | 9.0x -> 6.9x |
+| soc-Epinions1 | 75 879 | 0.70 | 0.39 (1.79x) | 0.11 (5.91x) | 12.6x -> 10.1x | 8.8x -> 7.0x |
+| web-Google | 875 713 | 0.60 | 2.11 (0.28x) | 0.10 (6.60x) | 5.6x -> 8.6x | 7.8x -> 6.2x |
+| roadNet-CA | 1 971 281 | 0.41 | 3.30 (0.12x) | 0.09 (4.00x) | 0.9x -> 3.7x | 8.7x -> 6.9x |
+| soc-LiveJournal1 | 4 847 571 | 1.22 | 10.27 (0.12x) | 0.16 (6.75x) | 9.5x -> 7.9x | 8.4x -> 7.1x |
+
+(ER at V = 875 713 and the full set are in the lane note.) *Honest notes:* unbounded `Reach` is a bit
+less favourable (7.9x -> 6.2x on web-Google) because it pays a sparse-table phase before promotion;
+3-hop on small-V graphs drifts down (12.9x -> 8.5x at 10^5). Nothing measured is below 1.0x after the
+fix; single runs on a shared machine, +-10 % is noise. *Remaining:* `Query::expand`/`reach` construct
+`Scratch::new()` per call (0.25-0.45 us vs 0.1 us reused; still faster than old everywhere); the
+`Identified` expander arm is unchanged and not covered by the probe. **The numbers above are the
+lane's; the integration lane re-ran the correctness tests (§44 gates) but did not re-run `onehop`.**
+
+**CI (lane `ci`; nothing has run on a runner).** No GitHub runner, Docker or Linux was available.
+Checked only: `actionlint` clean on `ci.yml`, `wheels.yml`, `concurrency.yml`; `shellcheck -S warning`
+on the new scripts (`ci/sanitizers.sh` has two pre-existing warnings); YAML parse. Added:
+`.github/workflows/ci.yml` (`test` 8 legs, `deny`, `bindings`, `miri`, `asan`),
+`.github/workflows/wheels.yml` (manylinux_2_28 x86_64/aarch64, OpenMP off default, on opt-in),
+`ci/miri.sh`, `ci/wheel-smoke.sh`, `scripts/manylinux-build.sh`, `ci/README.md`, a Linux branch in
+`scripts/build-wheel.sh` (DT_NEEDED check against a manylinux set, rejects a build-tree RPATH, fails an
+OFF build that bundled an OpenMP runtime), and `design/07` §7. **Unobserved:** the Linux branch of
+`build-wheel.sh`, the manylinux container script and its dnf package names, `libomp-dev` + clang on
+ubuntu-24.04, ASan on Linux aarch64, Miri on Linux, the `ubuntu-24.04-arm` label. Deviations: one
+`deny` job rather than per leg; clippy gates on errors only (baseline carries warnings); the bindgen
+snapshot test is gated in `bindings` (macOS) not the matrix; the ASan job covers Linux aarch64 only;
+**UBSan is not covered** (needs `build.rs` and `sanitizers.sh` changes). Open: run the workflows, pin
+actions to SHAs, distinct names for ON/OFF wheels before publishing, Linux PyTorch/libgomp coexistence
+(unmeasured), clippy baseline cleanup then `-D warnings`.

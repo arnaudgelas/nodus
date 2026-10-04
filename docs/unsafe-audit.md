@@ -434,6 +434,9 @@ test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; fi
 ```
 
 **68 tests under Miri, 0 failures, 0 Undefined Behaviour reports, 0 memory leaks reported.**
+*Update (lane `final`, `ci/miri.sh`, same filters): 70 tests (`nodus-core` 48, `nodus-store` 22), 0 failures, 0 UB. The new
+`Column::iter_present` equivalence test and the slice-by-8 CRC tests are covered; `nodus-core` now takes ~900 s, almost all of it
+that one test. No unsafe site was added or removed by the guard removal, durability, API or one-hop lanes.*
 What that covers: the bit-packed identity and slot allocator (`id.rs`), the chunked/interned
 property column store including the widening and far-apart-chunk paths (`columns.rs`), the
 pure-Rust CSR merge-join and `CompactionPolicy::next_merge` (`level.rs`), this lane's
