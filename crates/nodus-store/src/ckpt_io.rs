@@ -24,18 +24,33 @@ pub(crate) fn create_dir_all(path: &Path) -> io::Result<()> {
 /// (`F_FULLFSYNC` on macOS). Two injectable steps: the write, then the fsync. The new
 /// directory entry is not durable until [`sync_dir`] on the parent.
 pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_bytes_synced(path, bytes, false)
+}
+
+fn create_output(path: &Path, new_file: bool) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    if new_file {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
+    options.open(path)
+}
+
+fn write_bytes_synced(path: &Path, bytes: &[u8], new_file: bool) -> io::Result<()> {
     #[cfg(test)]
     let bytes_to_write = match fault::write_point(path, bytes)? {
         fault::WriteAction::Full => bytes,
         fault::WriteAction::Torn(n) => {
             // Torn write: a prefix lands, then the process dies before fsync.
-            fs::write(path, &bytes[..n])?;
+            create_output(path, new_file)?.write_all(&bytes[..n])?;
             return Err(fault::crashed());
         }
     };
     #[cfg(not(test))]
     let bytes_to_write = bytes;
-    let mut f = File::create(path)?;
+    let mut f = create_output(path, new_file)?;
     f.write_all(bytes_to_write)?;
     #[cfg(test)]
     fault::point(fault::Op::Fsync, path)?;
@@ -45,7 +60,9 @@ pub(crate) fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Streams a file body before the same durable flush as [`write_synced`].
+/// Creates a fresh checkpoint data file and streams it before a durable flush.
+/// Never truncates an existing file: this also rejects filesystem-normalized name
+/// aliases inside an unpublished checkpoint. MANIFEST staging uses [`write_synced`].
 /// Only an explicitly installed test fault/trace session collects the body for
 /// precise half-write simulation. Ordinary unit tests and production both stream.
 pub(crate) fn write_synced_with(
@@ -56,9 +73,9 @@ pub(crate) fn write_synced_with(
     if fault::active() {
         let mut bytes = Vec::new();
         write(&mut bytes)?;
-        return write_synced(path, &bytes);
+        return write_bytes_synced(path, &bytes, true);
     }
-    let mut f = File::create(path)?;
+    let mut f = create_output(path, true)?;
     write(&mut f)?;
     durable_flush(&f)
 }
