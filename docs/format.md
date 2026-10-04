@@ -443,27 +443,51 @@ from colliding with a freed one.
 
 `save(snapshot, watermark_txn_id)`:
 
-1. `N := (MANIFEST's snapshot_id) + 1`, or `0` when there is no `MANIFEST`.
+1. `N := (MANIFEST's snapshot_id) + 1`, or `0` when there is no `MANIFEST`. A leftover
+   `snap/N` (a crashed earlier save) is removed first.
 2. `mkdir -p snap/N/{rel,inc,col}`.
-3. Write every object file, then `catalog`, then `generations`. Each goes directly to its
-   final name, built in memory with its CRC32C trailer appended and written in one call. **None of them is fsynced**, and the
-   directory is not fsynced either: durability against a *power* loss is not provided, only
-   against a process crash. (The D-23 log's `fsync.rs`, including macOS `F_FULLFSYNC`, exists
-   and is not used here.)
-4. Encode the new `MANIFEST` in memory, write it to `.MANIFEST.tmp-<pid>` **in the store root**,
-   `sync_all()` that file, and `rename(2)` it onto `MANIFEST`.
-5. Run orphan GC.
+3. Write every object file, then `catalog`, then `generations`. Each is built in memory with
+   its CRC32C trailer, written to its final name in one call, then **fsynced** (`F_FULLFSYNC`
+   on macOS, via `fsync.rs`; plain `fsync` elsewhere).
+4. fsync the directories, children first: `rel/`, `inc/`, `col/`, `snap/N/`, `snap/`, and the
+   store root. After this the whole `snap/N` tree is durable and reachable.
+5. Encode the new `MANIFEST`, write it to `.MANIFEST.tmp-<pid>` **in the store root**, fsync
+   that file, `rename(2)` it onto `MANIFEST`, then **fsync the store root** again.
+6. Run orphan GC (not fsynced; see below).
 
-The rename in step 4 is the commit point. Same-directory `rename(2)` is atomic at the OS
-level, so a crash leaves either the old `MANIFEST` (pointing at a complete older checkpoint,
-with `snap/N` an orphan) or the new one (pointing at a complete `snap/N`) — never a
-half-written pointer. The temp name carries the pid, so two processes saving into one store do
-not clobber each other's temp file; they do race on `N` and on the rename, and nothing here
-locks the store. **One writer per store is a precondition the format does not enforce.**
+The rename in step 5 is the commit point. Same-directory `rename(2)` is atomic, and every byte
+the new `MANIFEST` points at was durable before the rename was issued, so at any crash point
+(process crash or power loss) a reopen sees either the old `MANIFEST` (pointing at the
+complete older checkpoint, `snap/N` an orphan) or the new one (pointing at a complete,
+CRC-valid `snap/N`). A half-written checkpoint is never loaded: it is only reachable through
+a `MANIFEST` that is only renamed into place after the tree is durable. The crash tests
+(`checkpoint.rs`, `crash_at_every_step_*`) fail the save at every mkdir/write/fsync/rename/
+dir-fsync step, tear or empty the write at each write step, and apply two power-loss models
+(unsynced files truncated or vanished, unsynced renames undone); each case reopens, checks
+`Snapshot::check()`, checks only the live directory survives GC, and re-saves.
+
+**Guaranteed:** the above, on a filesystem that honours `fsync`/`F_FULLFSYNC` and same-
+directory rename atomicity. The `MANIFEST` commit durability (that a *completed* `save`
+survives power loss) holds once step 5's directory fsync returns.
+
+**Not guaranteed:**
+- If `F_FULLFSYNC` is refused (some network/virtual filesystems) the code falls back to
+  `fsync`, which on macOS does not flush the drive cache; power-loss durability is then
+  best-effort. Windows gets no directory fsync at all.
+- Between the rename and the final directory fsync a power loss may revert to the old
+  checkpoint; `save` has not yet returned `Ok`, so this is consistent.
+- Orphan GC deletions are not fsynced; after a power loss an already-GC'd directory may
+  reappear and is simply GC'd again on the next `open`.
+- A disk that lies about fsync, or bit rot after the write, is out of scope (the CRC trailer
+  detects the latter at load).
+- The temp name carries the pid, so two processes saving into one store do not clobber each
+  other's temp file, but they race on `N` and on the rename, and nothing locks the store.
+  **One writer per store is a precondition the format does not enforce.**
 
 **Orphan GC** runs on `CheckpointStore::open` and at the end of every `save`: every
 `snap/<entry>` that is a directory and is not *exactly* the `MANIFEST`'s `snapshot_id` is
-`remove_dir_all`ed — including a directory whose name is not a decimal number at all. With no
+`remove_dir_all`ed — including a directory whose name is not a decimal number at all; stray
+`.MANIFEST.tmp-*` files in the root are removed too. With no
 `MANIFEST`, every `snap/*` directory is deleted. Files directly under `snap/` are left alone.
 Checkpoints are therefore **not** retained: a store holds exactly one, and `save` destroys the
 previous one as soon as its own rename lands.
