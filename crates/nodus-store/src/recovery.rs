@@ -135,7 +135,7 @@ impl RecoveryPlan {
     /// See [`Self::from_checkpoint`] for the D-24-backed alternative, now that a real
     /// checkpoint loader exists.
     pub fn from_empty(log: &Log, memory_limit: MemoryLimit) -> Result<Self, RecoveryPlanError> {
-        Self::plan_from(log, memory_limit, 0)
+        Self::plan_from(log, memory_limit, None)
     }
 
     /// Builds a recovery plan starting from a **real checkpoint's watermark** (D-24,
@@ -161,13 +161,13 @@ impl RecoveryPlan {
         log: &Log,
         memory_limit: MemoryLimit,
     ) -> Result<Self, RecoveryPlanError> {
-        Self::plan_from(log, memory_limit, watermark_txn_id)
+        Self::plan_from(log, memory_limit, Some(watermark_txn_id))
     }
 
     fn plan_from(
         log: &Log,
         memory_limit: MemoryLimit,
-        watermark_txn_id: u64,
+        watermark_txn_id: Option<u64>,
     ) -> Result<Self, RecoveryPlanError> {
         let total_bytes = total_log_bytes(log.dir())?;
         if total_bytes > memory_limit.0 {
@@ -183,16 +183,12 @@ impl RecoveryPlan {
             ..
         } = replay(log.dir())?;
 
-        // `replay` already filters to committed-transaction records only, but recovery's
-        // contract is specifically "Data records to apply" — Begin/Commit are framing,
-        // not operations, and nothing in this module ever needs to see them again. The
-        // `txn_id > watermark_txn_id` filter is a no-op for `from_empty` (watermark 0, and
-        // `txn_id` is a caller-assigned, always-nonnegative, D-23-enforced-nonzero-in-
-        // practice counter — nothing legitimately sits at or below 0 that this would drop
-        // beyond what `from_empty` already included before this method existed).
+        // Framing is not applied as an operation. An empty starting state has no
+        // watermark: transaction zero is a valid committed transaction too. Only
+        // checkpoint recovery excludes IDs at or below its actual watermark.
         let records: Vec<Record> = records
             .into_iter()
-            .filter(|r| r.kind == RecordKind::Data && r.txn_id > watermark_txn_id)
+            .filter(|r| r.kind == RecordKind::Data && watermark_txn_id.is_none_or(|id| r.txn_id > id))
             .collect();
 
         Ok(RecoveryPlan {
@@ -379,6 +375,36 @@ mod tests {
             ]
         );
         assert!(plan.records().iter().all(|r| r.kind == RecordKind::Data));
+    }
+
+    #[test]
+    fn transaction_zero_replays_from_empty_but_not_checkpoint_zero() {
+        let dir = temp_dir();
+        let mut log = Log::open(&dir, LogConfig { segment_size_threshold: 1 }).unwrap();
+        // Interleave across segment boundaries and commit in ID order.
+        for record in [
+            Record::begin(0), Record::begin(10),
+            Record::data(10, b"later".to_vec()), Record::data(0, b"zero".to_vec()),
+            Record::commit(0), Record::commit(10),
+        ] {
+            log.append(&record).unwrap();
+        }
+        drop(log);
+        let log = Log::open(&dir, LogConfig::default()).unwrap();
+        let from_empty = RecoveryPlan::from_empty(&log, MemoryLimit::default()).unwrap();
+        assert_eq!(from_empty.records(), &[
+            Record::data(0, b"zero".to_vec()), Record::data(10, b"later".to_vec()),
+        ]);
+        let checkpoint = RecoveryPlan::from_checkpoint(0, &log, MemoryLimit::default()).unwrap();
+        assert_eq!(checkpoint.records(), &[Record::data(10, b"later".to_vec())]);
+        let applied: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+        let recovery = Recovery::from_empty(&log, MemoryLimit::default(), RecoveryMode::ReadWrite).unwrap();
+        let outcome = recovery.run(|record| -> Result<(), ()> {
+            applied.borrow_mut().push(record.txn_id);
+            Ok(())
+        });
+        assert!(matches!(outcome, RecoveryOutcome::Complete { applied: 2 }));
+        assert_eq!(*applied.borrow(), vec![0, 10]);
     }
 
     #[test]
@@ -579,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_from_checkpoint_watermark_zero_matches_from_empty() {
+    fn plan_from_checkpoint_watermark_zero_matches_from_empty_when_ids_start_above_zero() {
         let dir = temp_dir();
         seeded_log(&dir);
         let log = Log::open(&dir, LogConfig::default()).unwrap();
