@@ -3,7 +3,7 @@
 # §29.5 gate (a): TSan / ASan over the unguarded hazard probes and the two
 # `nodus-core` concurrency tests, one test per process.
 #
-#   usage: ci/sanitizers.sh <thread|address> <on|off>
+#   usage: ci/sanitizers.sh <thread|address|undefined> <on|off>
 #
 # `GRAPHBLAS_SANITIZE` makes `graphblas-sys`'s build script pass `-fsanitize=<san>`
 # to the vendored GraphBLAS CMake build, so the C half is instrumented too (a run
@@ -18,8 +18,8 @@
 
 set -uo pipefail
 
-SAN="${1:?usage: ci/sanitizers.sh <thread|address> <on|off>}"
-OMP="${2:?usage: ci/sanitizers.sh <thread|address> <on|off>}"
+SAN="${1:?usage: ci/sanitizers.sh <thread|address|undefined> <on|off>}"
+OMP="${2:?usage: ci/sanitizers.sh <thread|address|undefined> <on|off>}"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT" || exit 1
@@ -49,6 +49,10 @@ export HAZARD_ROUNDS="${HAZARD_ROUNDS:-5000}"
 export RUST_BACKTRACE=1
 if [ "$SAN" = thread ]; then
   export TSAN_OPTIONS="${TSAN_OPTIONS:-halt_on_error=0 second_deadlock_stack=1}"
+elif [ "$SAN" = undefined ]; then
+  # Report-and-continue with stacks. Suppressions (vendored-C only) live in
+  # ci/ubsan.supp; empty/missing file is fine.
+  export UBSAN_OPTIONS="${UBSAN_OPTIONS:-print_stacktrace=1 halt_on_error=0 suppressions=$REPO_ROOT/ci/ubsan.supp}"
 else
   export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0 abort_on_error=0}"
 fi
@@ -86,6 +90,7 @@ if [ "$(uname -s)" = Darwin ]; then
   RT_DIR="$("$RUSTC_BIN" --print sysroot)/lib/rustlib/$HOST_TARGET/lib"
   case "$SAN" in
     thread)  RT="$(echo "$RT_DIR"/librustc-*_rt.tsan.dylib)" ;;
+    undefined) RT="" ;;  # C keeps Apple's own UBSan runtime; nothing to preload
     address) RT="$(echo "$(dirname "$(xcrun --find clang)")"/../lib/clang/*/lib/darwin/libclang_rt.asan_osx_dynamic.dylib)" ;;
   esac
   if [ -f "$RT" ]; then
@@ -119,7 +124,7 @@ run() { # run <label> <cargo test args...>
   "$CARGO" test $BUILD_STD --target "$HOST_TARGET" "$@" > "$OUT/$label.log" 2>&1
   local rc=$?
   local reports
-  reports=$(grep -c 'WARNING: ThreadSanitizer\|ERROR: AddressSanitizer' "$OUT/$label.log")
+  reports=$(grep -c 'WARNING: ThreadSanitizer\|ERROR: AddressSanitizer\|runtime error:' "$OUT/$label.log")
   printf 'rc=%-4s reports=%-3s %s\n' "$rc" "$reports" "$label" | tee -a "$OUT/summary.txt"
   # §36: `run` used to end on the `tee`, so its own exit status was always 0 and
   # `run build-only ... || exit 1` below could never fire. A `cargo test` that failed
@@ -151,7 +156,7 @@ OUR_FILES='openmp_hazard\.rs|matrix_ffi_roundtrip\.rs|container\.rs|level\.rs|re
 OURS=0
 for f in "$OUT"/*.log; do
   if grep -nE "^ +#[0-9]+ .*($OUR_FILES)" "$f" | grep -q .; then
-    if grep -qE 'WARNING: ThreadSanitizer|ERROR: AddressSanitizer' "$f"; then
+    if grep -qE 'WARNING: ThreadSanitizer|ERROR: AddressSanitizer|runtime error:' "$f"; then
       echo "report with our frames in: $f" | tee -a "$OUT/summary.txt"
       OURS=1
     fi
@@ -162,6 +167,12 @@ echo "--- $SAN / OpenMP=$OMP: reports whose stacks name our code: $([ $OURS -eq 
   | tee -a "$OUT/summary.txt"
 echo "--- $SAN / OpenMP=$OMP: test runs with a non-zero exit code: $FAILED" | tee -a "$OUT/summary.txt"
 [ "$OURS" -eq 0 ] || exit 1
+# UBSan: every unsuppressed `runtime error:` fails the gate, wherever it is rooted
+# (vendored findings must be justified in ci/ubsan.supp, not ignored by the classifier).
+if [ "$SAN" = undefined ] && grep -l 'runtime error:' "$OUT"/*.log 2>/dev/null | grep -q .; then
+  echo "UBSan runtime errors in: $(grep -l 'runtime error:' "$OUT"/*.log | tr '\n' ' ')" | tee -a "$OUT/summary.txt"
+  exit 1
+fi
 # §36: a sanitizer abort (or a plain test failure) is a gate failure even when the
 # classifier finds no frame of ours -- see the `run` comment above.
 [ "$FAILED" -eq 0 ] || exit 1
