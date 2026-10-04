@@ -92,8 +92,43 @@ impl Format {
     }
 }
 
-/// Load `path` in `format` (or sniffed, when `format` is `None`).
+/// Split an optional `#sample=N` suffix off a dataset path: `file.txt#sample=20000000` means
+/// "load `file.txt`, then keep each edge independently with probability `N / |E|`" (a
+/// Bernoulli edge sample, seed 1; the expected size is `N`, the vertex id space is
+/// unchanged so isolated vertices appear). Returns the bare path and the target size.
+pub fn split_sample(path: &Path) -> (std::path::PathBuf, Option<u64>) {
+    let s = path.to_string_lossy();
+    if let Some((base, n)) = s.rsplit_once("#sample=") {
+        if let Ok(n) = n.parse::<u64>() {
+            return (std::path::PathBuf::from(base), Some(n));
+        }
+    }
+    (path.to_path_buf(), None)
+}
+
+/// Load `path` in `format` (or sniffed, when `format` is `None`). A `#sample=N` suffix on the
+/// path subsamples the edges, see [`split_sample`].
 pub fn load(path: &Path, format: Option<Format>) -> Result<EdgeList, LoadError> {
+    let (path, sample) = split_sample(path);
+    let path = path.as_path();
+    let mut g = load_whole(path, format)?;
+    if let Some(n) = sample {
+        let total = g.edges.len() as u64;
+        if n < total {
+            let mut rng = crate::rng::Rng::new(1);
+            let mut kept = Vec::with_capacity(n as usize + n as usize / 50);
+            for &e in &g.edges {
+                if rng.below(total) < n {
+                    kept.push(e);
+                }
+            }
+            g.edges = kept; // order preserved: still sorted and distinct
+        }
+    }
+    Ok(g)
+}
+
+fn load_whole(path: &Path, format: Option<Format>) -> Result<EdgeList, LoadError> {
     let format = format
         .or_else(|| Format::sniff(path))
         .ok_or_else(|| LoadError::Format(format!("cannot tell the format of {}", path.display())))?;
@@ -378,6 +413,26 @@ mod tests {
         let h = load_hif(&p).unwrap();
         assert_eq!(h.n_vertices, 3);
         assert_eq!(h.edges, vec![vec![1, 2], vec![1]]);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn sample_suffix_keeps_a_sorted_subset_of_about_n_edges() {
+        let mut body = String::new();
+        for i in 0..2000u64 {
+            body.push_str(&format!("{} {}\n", i, (i * 7 + 1) % 2000));
+        }
+        let p = tmp("s.txt", &body);
+        let full = load(&p, None).unwrap();
+        let spec = std::path::PathBuf::from(format!("{}#sample=500", p.display()));
+        let (base, n) = split_sample(&spec);
+        assert_eq!((base, n), (p.clone(), Some(500)));
+        let g = load(&spec, None).unwrap();
+        assert_eq!(g.n_vertices, full.n_vertices);
+        assert!(g.edges.len() > 350 && g.edges.len() < 650, "{}", g.edges.len());
+        assert!(g.edges.windows(2).all(|w| w[0] < w[1]));
+        assert!(g.edges.iter().all(|e| full.edges.contains(e)));
+        assert_eq!(load(&spec, None).unwrap(), g, "deterministic");
         std::fs::remove_file(p).unwrap();
     }
 
