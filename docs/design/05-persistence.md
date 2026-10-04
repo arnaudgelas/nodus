@@ -262,6 +262,51 @@ never column or matrix images).
 | Bound | log ≤ 10 % of checkpoint size; **enforced**: exceeding it forces a checkpoint and the writer blocks (backpressure) until it completes |
 | Checkpoint I/O | runs off a read snapshot in a background thread, never on the commit path |
 
+### 3a. What the log tests demonstrate (lane `log-crash`) -- built
+
+The log's I/O points (directory creation, segment create, append, fsync, truncate, directory
+fsync) go through `log_io.rs`, a seam with the same fault model as the checkpoint writer's
+(`ckpt_io.rs`): in a normal build each is a direct call; in a test build a thread-local plan
+crashes the Nth step, tears the write there, and applies a power-loss model afterwards.
+
+- **Crash at every step** of a multi-record commit, a fresh log, a segment rollover, a group
+  commit (`Log::append_group`: one write, one fsync) and the truncation of a torn tail
+  (also inside a rolled segment), each under process crash, power loss with unfsynced bytes cut
+  to half, and power loss with unfsynced bytes lost / unsynced file creations vanished /
+  unsynced truncations undone, and with the write torn (half, empty) at every write step.
+  After each: only whole `Begin..Commit` transactions are visible, as a prefix of what was
+  attempted; every transaction whose append returned `Ok` (or that was in the baseline)
+  survives; an uncommitted transaction never appears; `Log::open` leaves no torn tail and the
+  last segment ends at a `Commit`; and a retry is visible.
+- **Crash during replay**: `Recovery::run` is failed at each applied record (original and
+  retry both failing): outcome `NeedsReopen { applied: k, failed_at: k }`, exactly one retry,
+  later records not applied; a single transient failure completes; re-running on the partially
+  applied state with an idempotent apply, or from empty state, converges to the same state;
+  re-planning after reopen gives the same plan; recovery never writes the log; read-only mode
+  never invokes the callback, also over a torn tail and behind a checkpoint watermark.
+- **Fuzzing** (`tests/log_fuzz.rs`): bit flips, splats, zeroing, truncation, duplicated
+  ranges/segments/whole files, deleted and swapped segments, corrupted length prefixes, garbage
+  tails. Properties: no panic; no returned record whose bytes are not verbatim on disk with a
+  valid CRC; whole transactions only; truncating the last segment at *every* offset exposes
+  exactly the committed prefix; every single-byte-position bit flip exposes exactly the
+  transactions before the damage; `open` errors or leaves the committed set unchanged and
+  later appends visible.
+
+Behaviour these tests forced (all were bugs): `Log::open` now truncates the last segment to its
+last `Commit` and fsyncs (before, records appended after a crash sat behind the torn bytes and
+replay never reached them); a new segment's directory entry is fsynced (before, power loss
+could drop a segment whose records were fsynced); an I/O error poisons the handle (before, it
+kept appending behind a partial record); a failed rollover no longer skips a segment index;
+`open` refuses to append behind a corrupt earlier segment.
+
+**Limits, stated plainly.** Crashes are simulated (an injected error plus a post-hoc mutation
+of the files), not `kill -9` of a real process and not a real power cut; a disk that lies about
+fsync is out of scope. The log has no segment header, sequence number or `txn_id` monotonicity
+check, so a *duplicated* or reordered segment is accepted as valid data (its transactions
+replay twice); detecting that is open work. A torn tail in an earlier segment makes `open`
+fail rather than repair. `RecoveryPlan::torn_segment` is only populated when damage appears
+after `open`, because `open` already truncated the tail.
+
 ## 4. v1: recovery (D-26) — v1 design
 
 ```
@@ -281,7 +326,7 @@ Failure handling:
   apply-time OOM cannot loop forever on replay. Both are built and tested (§1c).
 - **Orphan GC** as in v0.
 - Crash injection at every `fsync` and rename, plus loader fuzzing, are the WS5
-  verification items. **Loader fuzzing is done (§1c); checkpoint-save crash injection is done (format.md §12); log-side crash injection is not.**
+  verification items. **Loader fuzzing is done (§1c); checkpoint-save crash injection is done (format.md §12); log-side crash injection, crash-during-replay and log fuzzing are done (§3a).**
 
 ## 5. Options recorded, not adopted
 

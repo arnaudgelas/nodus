@@ -601,13 +601,15 @@ mod tests {
             log.append_transaction(1, &[b"first".to_vec()]).unwrap();
             log.append_transaction(2, &[b"second".to_vec()]).unwrap();
         }
+        // `Log::open` truncates a torn tail, so the log is opened first and damaged after (a
+        // torn segment that appears while the handle is open, e.g. bit rot).
+        let log = Log::open(&dir, LogConfig::default()).unwrap();
         let path = dir.join(segment_file_name(1));
         let mut bytes = std::fs::read(&path).unwrap();
         let corrupt_at = bytes.len() - 5;
         bytes[corrupt_at] ^= 0xFF;
         std::fs::write(&path, &bytes).unwrap();
 
-        let log = Log::open(&dir, LogConfig::default()).unwrap();
         let plan = RecoveryPlan::from_empty(&log, MemoryLimit::default()).unwrap();
         assert!(plan.torn_segment().is_some());
         assert_eq!(plan.records().len(), 1);
