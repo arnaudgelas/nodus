@@ -229,6 +229,7 @@ version = "0.0.0"
 dependencies = [
  "nodus-algo",
  "nodus-core",
+ "nodus-oracle",
  "nodus-store",
  "serde_json",
  "toml",

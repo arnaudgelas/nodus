@@ -87,6 +87,8 @@ pub mod io;
 pub mod query;
 pub mod snapshot;
 pub(crate) mod wal;
+#[cfg(test)]
+mod durable_tests;
 
 pub use analytics::{
     Bfs, DegreeStats, DegreeSummary, EdgeWeights, HyperClustering, HyperDegrees, LiveView, PageRank, PageRankOptions,

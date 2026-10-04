@@ -20,6 +20,7 @@ serde_json = "1"
 [dev-dependencies]
 # `tests/no_graphblas_in_api.rs` parses the manifest it is checking (MIT OR Apache-2.0).
 toml = "0.8"
+nodus-oracle = { path = "../nodus-oracle" }
 
 [lints]
 workspace = true

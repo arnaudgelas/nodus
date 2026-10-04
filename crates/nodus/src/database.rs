@@ -539,7 +539,7 @@ fn wal_has_segments(root: &Path) -> bool {
 #[cfg(test)]
 thread_local! {
     /// Test failpoint: how many upcoming snapshot-publish attempts on this thread fail.
-    static FAIL_PUBLISHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static FAIL_PUBLISHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn publish_attempt(
