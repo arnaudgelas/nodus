@@ -407,3 +407,167 @@ to be a large fraction of the base relation's size, since that is where wait cos
 weakly sub-linear like hypersparse), so the original "needs a larger-nnz sweep for sparse" ask is
 resolved; what remains open is only the exact shape of the near-`k`≈`nnz` jump (this sweep did not
 step `k` finely enough around that boundary to characterize it beyond "it exists and is 3–5x").
+
+## Value split (exit criterion 4)
+
+**Question:** docs/PLAN.md Part 0 §P-004 "Value split" / exit criterion 4: does
+"the value split shows ≥ 30% of prototype query/analytics time in `mxm`/masked/
+LAGraph work"? If not, the plan's own recommendation is a pure-Rust `vxm` kernel
+(WASM-able), not SuiteSparse, and the plan is rewritten (see also R5 row "M-1,
+core question").
+
+**SCOPING LIMITATION — read before the numbers below.** Real LAGraph (the C
+algorithm library) is **not exposed via python-graphblas** in this prototype —
+there is no way to separately attribute time to "LAGraph work" from Python. This
+experiment measures only what is actually measurable: wall-clock time spent
+inside literal GraphBLAS calls nodus_proto's operators issue, split by which
+primitive was called — `graphblas.Matrix.mxm` (matrix-matrix products) vs
+`graphblas.Vector.vxm`/`graphblas.Matrix.mxv` (vector-matrix products). **This is
+not a measurement of "LAGraph time"; do not read it as one.**
+
+A second, related scoping note found while building this: in this codebase's
+operators (`prototype/nodus_proto/operators.py`, `reach.py`), the **only** call
+site that ever issues a literal `Matrix.mxm` is `co_members_matrix` (the guarded
+co-membership / "guarded `H Hᵀ`" form). Every other operator — `expand`,
+`incident`, `members`, `hyper_expand`, `role_intersection`/`role_union`, and
+`Reach`'s per-hop frontier moves (bounded and unbounded) — is built exclusively
+from chained `vxm`/`mxv` calls, including genuinely multi-hop compositions
+(`hyper_expand` chains `incident`-then-`members`; k-hop `Reach` chains `vxm`
+across k iterations). We bucket by the literal primitive invoked, not by
+"conceptual hop count" — so multi-hop `vxm` chains land in the vxm/mxv bucket,
+mechanically and unambiguously, even though they are doing "multi-hop work" in
+the sense the plan's diagram (04-query-and-operators.md §"ExpandRows · hash joins
+· gather   co-membership · masked mxm · analytics") gestures at. This choice
+matters for reading the result honestly: the prototype's decision to implement
+`hyper_expand`/`Reach` as vector-frontier chains rather than as matrix-matrix
+products is itself evidence for the "mostly vxm" side of the argument at the
+implementation level, independent of what the timing split below shows.
+
+Full s-components (connected components over the guarded `H Hᵀ` matrix) is
+**not implemented** in nodus_proto — only the guarded matrix construction
+(`co_members_matrix` with `r1 == r2`) is, which the experiment includes as
+`guarded_HHt_selfpair_buyer_buyer`.
+
+**Method.** `prototype/experiments/value_split.py`. python-graphblas defers
+computation: `v.vxm(A, semiring)` returns a lazy `VectorExpression`/
+`MatrixExpression`; the actual `GrB_vxm`/`GrB_mxv`/`GrB_mxm` call happens inside
+`.new(...)`. Every expression object carries a `method_name` attribute
+("vxm", "mxv", "mxm", "ewise_mult", "reduce", ...) set by python-graphblas
+itself, so the harness monkeypatches the single, shared hook point
+`graphblas.core.base.BaseExpression.new` for the duration of the run only,
+timing each call and bucketing by `self.method_name`: `mxm` → **mxm bucket**;
+`vxm`/`mxv` → **vxm/mxv bucket**; anything else (`ewise_mult`, `ewise_add`,
+`reduce`, `apply`, ...) → **other bucket** (tracked for completeness, not part
+of either side of the plan's binary "mxm vs vxm" question). No changes were made
+to `nodus_proto/` — the 32-test suite (`python -m pytest prototype/tests -q`)
+still passes unchanged after the one file touched for this experiment,
+`prototype/data/synth.py` (added keyword-only size overrides to
+`build_dataset`, defaults unchanged, existing tests unaffected).
+
+**Instrumentation overhead:** measured by timing the cheapest single-hop query
+(`expand_knows_1hop`, 200 reps, 20 warm-up reps discarded first) with the
+monkeypatch installed vs not: **-4.5%** (i.e. within noise / not measurably
+slower) — the timing hook itself does not distort the measurement at a level
+that matters here.
+
+**Dataset:** `data/synth.py`'s existing generator (same generation logic/oracle
+used by `prototype/tests/`), scaled up via new keyword args — 20,000 `Person`
+vertices, 400 `Company` vertices, 100,000 `Knows` edges, 20,000 `WorksAt` edges,
+30,000 `Sale` hyperedges (|V|=20,400, |E|=156,616 after build) — large enough
+that per-call GraphBLAS time (microseconds-to-milliseconds) clearly dominates
+Python/CFFI call overhead, vs. the tests/ fixture (220 people / 700 edges /
+90 sales) which is sized for correctness checks, not timing.
+
+**Queries run:** every golden query already implemented and tested in
+`prototype/tests/test_operators.py` and `test_reach.py` — no new query semantics
+invented. 5 timed reps per query (plus 1 discarded warm-up rep) on the scaled
+dataset.
+
+| query | total (ms) | mxm (ms) | vxm/mxv (ms) | other (ms) | mxm calls | vxm/mxv calls |
+|---|---:|---:|---:|---:|---:|---:|
+| expand_knows_1hop | 0.017 | 0.000 | 0.006 | 0.000 | 0 | 1 |
+| expand_worksat_1hop | 0.018 | 0.000 | 0.006 | 0.000 | 0 | 1 |
+| label_scan_then_reverse_expand_worksat | 1.665 | 0.000 | 1.652 | 0.000 | 0 | 1 |
+| role_intersection_buyer_and_seller | 0.052 | 0.000 | 0.014 | 0.008 | 0 | 2 |
+| role_union_buyer_or_seller | 0.066 | 0.000 | 0.017 | 0.009 | 0 | 2 |
+| incident_then_members_roundtrip | 1.718 | 0.000 | 1.692 | 0.000 | 0 | 2 |
+| hyper_expand_buyer_to_item | 1.501 | 0.000 | 1.481 | 0.000 | 0 | 2 |
+| comembership_frontier_buyer_seller | 1.836 | 0.000 | 1.792 | 0.000 | 0 | 2 |
+| comembership_matrix_buyer_seller | 6.277 | 3.336 | 0.000 | 2.888 | 1 | 0 |
+| guarded_HHt_selfpair_buyer_buyer | 5.940 | 3.207 | 0.000 | 2.694 | 1 | 0 |
+| hyperdegree_buyer | 0.123 | 0.000 | 0.000 | 0.118 | 0 | 0 |
+| predicate_mask_hyperdegree_ge1 | 60.361 | 0.000 | 0.000 | 0.173 | 0 | 0 |
+| reach_bounded_1hop_knows | 0.055 | 0.000 | 0.009 | 0.000 | 0 | 1 |
+| reach_bounded_2hop_knows | 0.063 | 0.000 | 0.015 | 0.000 | 0 | 2 |
+| reach_bounded_3hop_knows | 0.080 | 0.000 | 0.019 | 0.000 | 0 | 3 |
+| reach_min_len2_knows | 0.119 | 0.000 | 0.012 | 0.000 | 0 | 2 |
+| reach_bounded_1hop_union_knows_worksat | 0.597 | 0.000 | 0.221 | 0.321 | 0 | 1 |
+| reach_unbounded_knows_closure | 2.722 | 0.000 | 1.536 | 0.000 | 0 | 11 |
+| **AGGREGATE** | **83.209** | **6.543** | **8.471** | **6.212** | **2** | **33** |
+
+(full per-rep detail in `results/value_split.csv`.)
+
+**Aggregate.** `mxm` fraction of `(mxm + vxm/mxv)` — the plan's own binary
+framing (mxm/masked/LAGraph-shaped work vs plain vxm work) — summed across all
+18 queries:
+
+- total `mxm` time: 6.543 ms (2 calls, both from the two guarded co-membership
+  queries — the only call site of `Matrix.mxm` in this codebase)
+- total `vxm`/`mxv` time: 8.471 ms (33 calls, spread across every other query)
+- **mxm fraction of (mxm + vxm/mxv): 43.6%**
+- vxm/mxv fraction of (mxm + vxm/mxv): 56.4%
+
+A secondary, more conservative denominator — `mxm` time as a fraction of *total
+measured wall time* across all queries (i.e. including the "other" bucket and
+all unattributed Python/CFFI overhead) — gives **7.9%**. This conservative
+number is dominated by one outlier, `predicate_mask_hyperdegree_ge1`
+(60.4 ms of the 83.2 ms total wall time), whose cost is a pure-Python per-element
+loop (`operators.predicate_mask` does `to_coo()` then a Python `for`/`if` over
+every nonzero) with **zero** GraphBLAS matmul calls at all — it inflates the
+total-wall-time denominator without being genuine "vxm work" either, so we do
+not treat 7.9% as the headline number; it is reported in the CSV
+(`mxm_fraction_of_total_wall`) for transparency only.
+
+**Result vs the 30% threshold: the primary metric (43.6%) CLEARS exit criterion
+4's ≥ 30% bar.** Two of eighteen queries — both guarded co-membership /
+"guarded `H Hᵀ`" forms — account for all measured `mxm` time, but they are
+individually expensive enough (≈3.2–3.3 ms of real `GrB_mxm` time each, on
+20,400×20,400-ish sparse operands) relative to the many cheap single-hop
+`vxm`/`mxv` calls that the aggregate still clears 30% comfortably.
+
+**Honesty caveats on this number (per the task's request, stated plainly):**
+
+1. **This is a Python prototype's operator mix, not proof of a real Rust/C
+   workload's mix.** A pure-Rust engine would not pay python-graphblas's
+   per-call Python/CFFI dispatch cost at all, and — more importantly — the
+   *relative* balance between cheap, numerous single-hop `vxm` calls and
+   expensive, rare `mxm` calls could shift substantially once both sides run at
+   native speed: if `vxm` calls are individually cheap in Python largely
+   *because* Python overhead is a small fraction of each call already (they are
+   real GraphBLAS calls, not synthetic no-ops), removing that overhead in Rust
+   would shrink `vxm` time too, not just `mxm` time — so this ratio does not
+   simply extrapolate.
+2. **The result is sensitive to how heavily the golden-query mix leans on
+   co-membership/guarded-matrix operations relative to plain traversal.**
+   This experiment ran every golden query in `prototype/tests/` once each (equal
+   weight per query, not weighted by any real user's actual query frequency —
+   P-005's user interviews, not yet run at time of writing, are the intended
+   source of real query-mix weights per docs/PLAN.md). A workload with
+   relatively more plain k-hop/reachability traversal and relatively less
+   co-membership/analytics would show a lower `mxm` fraction; P-005 evidence
+   should be used to re-weight this table once available, per the plan's own
+   sequencing (P-004 before P-005, but P-006's go/no-go should sanity-check
+   this weighting assumption against real usage).
+3. Per the scoping limitation above, **no LAGraph time is measured at all** —
+   the "masked/LAGraph work" half of exit criterion 4's wording is answered here
+   only by proxy (guarded `mxm`, which is the LAGraph-adjacent primitive
+   actually reachable from Python-graphblas), not by measuring LAGraph itself.
+
+**Recommendation:** on this measurement, exit criterion 4 is **met** (43.6% ≥
+30%), supporting continuing to recommend SuiteSparse/GraphBLAS over a pure-Rust
+`vxm`-only kernel for v0 — but given caveats 1–2 above, this should be treated as
+one supporting data point for the go/no-go in P-006, not a closed question; it
+would be strengthened by (a) re-running with query weights from P-005's actual
+user interviews once available, and (b) if the actual Rust/C relative-overhead
+argument in caveat 1 matters to the decision, a comparison against a native
+(non-Python) `vxm`-only microbenchmark rather than an in-Python one.

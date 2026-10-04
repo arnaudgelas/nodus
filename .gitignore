@@ -25,3 +25,6 @@ target-ci-*/
 target-san-*/
 target-off/
 data/real/
+
+# Local agent worktrees and settings
+.claude/

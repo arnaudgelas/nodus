@@ -24,6 +24,9 @@ Python first.
 - **`phase-p-prototype`** (branched from `main`) — the actual Phase P code: the Python
   prototype (`prototype/`) and the T-015-P C harness (`harness/`). Explicitly throwaway
   per the plan's own framing; don't build on it expecting it to become v0.
+- **`v0-engine`** (branched from `main`) — the real (not throwaway) Rust engine scaffold.
+  Started before Phase P's exit criteria were fully met, per explicit owner override —
+  see `docs/V0-SCAFFOLD-STATUS.md` on that branch before assuming the gate was satisfied.
 
 ## Start here
 
