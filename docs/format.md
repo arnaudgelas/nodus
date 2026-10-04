@@ -492,6 +492,14 @@ survives power loss) holds once step 5's directory fsync returns.
 Checkpoints are therefore **not** retained: a store holds exactly one, and `save` destroys the
 previous one as soon as its own rename lands.
 
+**The D-23 log** is a separate on-disk structure (`0000000001.log`, ... segments of
+length/CRC32C/kind records; `crates/nodus-store/src/{record,segment,log}.rs`) and is not part
+of the checkpoint format. Its durability protocol, as built and crash-tested
+([`05-persistence.md`](design/05-persistence.md) §3a): every append is `write` then fsync
+(`F_FULLFSYNC` on macOS); group commit is one write and one fsync; a new segment's directory
+entry is fsynced before it is used; `Log::open` truncates the last segment to its last
+`Commit` record and fsyncs. Same limits as above: simulated crashes only.
+
 ## 13. Compatibility rules
 
 A conforming reader:

@@ -33,9 +33,13 @@ pub(crate) mod ckpt_io;
 pub mod crc32c;
 pub mod fsync;
 pub mod log;
+pub(crate) mod log_io;
 pub mod record;
 pub mod recovery;
 pub mod segment;
+
+#[cfg(test)]
+mod log_crash_tests;
 
 pub use checkpoint::{CheckpointError, CheckpointStore, LoadedCheckpoint, FORMAT_VERSION};
 pub use log::{Log, LogConfig, ReplayResult, TornSegment};
