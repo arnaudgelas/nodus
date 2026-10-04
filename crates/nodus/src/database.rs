@@ -60,6 +60,16 @@ struct Inner {
     ctx: Context,
 }
 
+impl Inner {
+    fn check_fork(&self) -> Result<()> {
+        let current = (self.pid_source)();
+        if current == self.owner_pid {
+            return Ok(());
+        }
+        fork_check(self.owner_pid, current, std::env::var("NODUS_ALLOW_FORK").ok().as_deref())
+    }
+}
+
 /// An embedded hypergraph database: one current, immutable, shareable [`Snapshot`], a single
 /// writer, and checkpoint save/load. Cheap to clone (a handle over shared state); every clone
 /// sees the same database.
@@ -130,13 +140,21 @@ impl Database {
         Ok(store.save(snap.core(), 0)?)
     }
 
-    /// The compaction policy every commit applies.
+    /// The compaction policy every commit applies. Panics on inherited child use
+    /// as described in [`Database::check_fork`].
     pub fn policy(&self) -> CompactionPolicy {
+        if let Err(e) = self.check_fork() {
+            panic!("{e}");
+        }
         *self.inner.policy.lock().expect("policy lock poisoned")
     }
 
-    /// Change the compaction policy for subsequent commits.
+    /// Change the compaction policy for subsequent commits. Panics on inherited child
+    /// use as described in [`Database::check_fork`].
     pub fn set_policy(&self, policy: CompactionPolicy) {
+        if let Err(e) = self.check_fork() {
+            panic!("{e}");
+        }
         *self.inner.policy.lock().expect("policy lock poisoned") = policy;
     }
 
@@ -145,14 +163,12 @@ impl Database {
     /// `true`/`yes`. Opening a database in the child is fine and records the child's pid.
     /// Checked by [`Database::save`], [`Database::try_write`], [`Database::try_snapshot`]
     /// and (as a panic, since they cannot return an error) [`Database::write`],
-    /// [`Database::snapshot`] and [`Database::commit`] via `write`. A read-only handle
+    /// [`Database::snapshot`], [`Database::policy`], [`Database::set_policy`] and
+    /// [`Database::commit`] via `write`. Transactions acquired before a fork also check
+    /// before mutation, schema construction, and commit. A read-only handle
     /// obtained before the fork (a [`Snapshot`]) is not itself guarded.
     pub fn check_fork(&self) -> Result<()> {
-        let current = (self.inner.pid_source)();
-        if current == self.inner.owner_pid {
-            return Ok(());
-        }
-        fork_check(self.inner.owner_pid, current, std::env::var("NODUS_ALLOW_FORK").ok().as_deref())
+        self.inner.check_fork()
     }
 
     /// Like [`Database::snapshot`] but returns [`Error::ForkUnsafe`] instead of panicking
@@ -259,7 +275,10 @@ pub enum RelationKind {
 
 /// One write transaction: a private working copy of the database that becomes the new
 /// current snapshot on [`WriteTxn::commit`] and is discarded on drop/[`WriteTxn::abort`].
-/// Reads inside the transaction see its own uncommitted writes.
+/// Reads inside the transaction see its own uncommitted writes. An inherited transaction
+/// refuses mutation/schema/commit after a fork, unless `NODUS_ALLOW_FORK` opts out. Dropping
+/// a refused inherited transaction intentionally leaks its working state and a database
+/// reference in the child until exit, avoiding inherited locks and GraphBLAS destruction.
 ///
 /// Ids: vertices are minted by [`WriteTxn::add_vertex`]; binary identified edges and
 /// hyperedges share one `EdgeId` space (D-12). Every id stays valid until the entity it
@@ -276,6 +295,16 @@ pub struct WriteTxn {
 
 impl Drop for WriteTxn {
     fn drop(&mut self) {
+        if self.db.check_fork().is_err() {
+            // Child-only leak: inherited locks and GraphBLAS destruction may deadlock.
+            // Leave working state and one Inner Arc alive until process exit, without
+            // touching the writer mutex. This changes nothing in the owner's process.
+            if let Some(working) = self.working.take() {
+                std::mem::forget(working);
+            }
+            std::mem::forget(Arc::clone(&self.db));
+            return;
+        }
         if self.working.take().is_some() {
             self.release_writer();
         }
@@ -299,21 +328,27 @@ fn with_allocators<T>(
 
 impl WriteTxn {
     fn release_writer(&self) {
+        if self.db.check_fork().is_err() {
+            return;
+        }
         *self.db.writer_busy.lock().expect("writer lock poisoned") = false;
         self.db.writer_cv.notify_one();
     }
 
     fn w(&mut self) -> Result<&mut WorkingSnapshot> {
+        self.db.check_fork()?;
         self.working.as_mut().ok_or(Error::TransactionFinished)
     }
 
     fn w_ref(&self) -> Result<&WorkingSnapshot> {
+        self.db.check_fork()?;
         self.working.as_ref().ok_or(Error::TransactionFinished)
     }
 
     /// Publishes this transaction's changes as the database's new current snapshot. Returns
     /// where the commit's time went (informational).
     pub fn commit(mut self) -> Result<CommitStats> {
+        self.db.check_fork()?;
         let working = self.working.take().ok_or(Error::TransactionFinished)?;
         let policy = *self.db.policy.lock().expect("policy lock poisoned");
         let mut stats = CommitStats::default();
@@ -353,6 +388,7 @@ impl WriteTxn {
 
     /// Declares a structural (boolean, no edge identity) relation.
     pub fn declare_relation(&mut self, name: &str) -> Result<()> {
+        self.db.check_fork()?;
         let ctx = &self.db.ctx;
         let rel = StructuralRelation::new(ctx)?;
         self.w()?.insert_structural(name, rel)?;
@@ -362,6 +398,7 @@ impl WriteTxn {
 
     /// Declares an identified relation (every edge has its own `EdgeId`; parallel edges).
     pub fn declare_identified_relation(&mut self, name: &str) -> Result<()> {
+        self.db.check_fork()?;
         let ctx = &self.db.ctx;
         let rel = IdentifiedRelation::new(ctx)?;
         self.w()?.insert_identified(name, rel)?;
@@ -371,6 +408,7 @@ impl WriteTxn {
 
     /// Declares a hyper-relation type with the given roles (at least one, no duplicates).
     pub fn declare_hyper_relation(&mut self, name: &str, roles: &[&str]) -> Result<()> {
+        self.db.check_fork()?;
         let ctx = &self.db.ctx;
         let rel = HyperRelation::new(ctx, roles)?;
         self.w()?.insert_hyper(name, rel)?;
@@ -437,6 +475,7 @@ impl WriteTxn {
 
     /// Removes `label` from `v` (a no-op if it does not have it).
     pub fn remove_label(&mut self, v: VertexId, label: &str) -> Result<()> {
+        self.db.check_fork()?;
         let col = label_column(label);
         if !self.columns.contains(&col) {
             return Ok(());
@@ -640,6 +679,7 @@ impl WriteTxn {
     }
 
     fn expect_kind(&self, name: &str, expected: RelationKind) -> Result<()> {
+        self.db.check_fork()?;
         match self.relation_kind(name) {
             Some(k) if k == expected => Ok(()),
             Some(_) => Err(Error::WrongRelationKind {
@@ -668,6 +708,90 @@ mod fork_guard_tests {
         for v in ["1", "on", "true", "yes", " 1 "] {
             assert!(fork_check(7, 8, Some(v)).is_ok(), "{v:?}");
         }
+    }
+
+    thread_local! {
+        static PRETEND_CHILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn switching_pid() -> u32 {
+        std::process::id().wrapping_add(PRETEND_CHILD.with(|child| u32::from(child.get())))
+    }
+
+    #[test]
+    fn inherited_transaction_refuses_before_locks_and_drops_without_blocking() {
+        if std::env::var_os("NODUS_ALLOW_FORK").is_some() { return; }
+        // A dedicated thread gives the injected PID its own state. A channel deadline
+        // makes an accidental inherited-mutex acquisition a failing test, not a hang.
+        let (done, received) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            for refuse_commit in [false, true] {
+                let mut db = Database::open_in_memory();
+                pretend_pid(&mut db, switching_pid);
+                db.commit(|t| t.declare_relation("existing")).unwrap();
+                let mut txn = db.try_write().unwrap();
+                let v = txn.add_vertex().unwrap();
+                assert!(txn.contains_vertex(v));
+                PRETEND_CHILD.with(|child| child.set(true));
+
+                assert!(matches!(txn.add_vertex(), Err(Error::ForkUnsafe { .. })));
+                assert!(!txn.contains_vertex(v));
+                assert!(matches!(txn.get_property(v, "missing"), Err(Error::ForkUnsafe { .. })));
+                assert!(matches!(txn.remove_label(v, "missing"), Err(Error::ForkUnsafe { .. })));
+                assert!(matches!(txn.add_edge("missing", v, v), Err(Error::ForkUnsafe { .. })));
+                assert!(matches!(txn.declare_relation("s"), Err(Error::ForkUnsafe { .. })));
+                assert!(matches!(txn.declare_identified_relation("i"), Err(Error::ForkUnsafe { .. })));
+                // Invalid roles normally fail constructor validation: fork refusal must
+                // precede even that, and any constructor's GraphBLAS calls.
+                assert!(matches!(txn.declare_hyper_relation("h", &[]), Err(Error::ForkUnsafe { .. })));
+                assert!(matches!(txn.declare_column("c"), Err(Error::ForkUnsafe { .. })));
+
+                let inner = Arc::clone(&db.inner);
+                let busy = inner.writer_busy.lock().unwrap();
+                let policy = inner.policy.lock().unwrap();
+                let current = inner.current.lock().unwrap();
+                assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.policy())).is_err());
+                assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.set_policy(CompactionPolicy::EveryCommit))).is_err());
+                if refuse_commit {
+                    assert!(matches!(txn.commit(), Err(Error::ForkUnsafe { .. })));
+                } else {
+                    txn.abort();
+                }
+                // Refused child drop must neither acquire nor alter the parent's lock.
+                assert!(*busy);
+                drop(current);
+                drop(policy);
+                drop(busy);
+                PRETEND_CHILD.with(|child| child.set(false));
+            }
+            done.send(()).unwrap();
+        });
+        received.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("inherited transaction refusal/drop blocked or failed");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires NODUS_ALLOW_FORK=1 in an isolated test process"]
+    fn inherited_transaction_opt_out_preserves_mutation_commit_and_abort() {
+        assert!(fork_check(1, 2, std::env::var("NODUS_ALLOW_FORK").ok().as_deref()).is_ok());
+        let mut db = Database::open_in_memory();
+        pretend_pid(&mut db, switching_pid);
+        let mut txn = db.try_write().unwrap();
+        PRETEND_CHILD.with(|child| child.set(true));
+        txn.declare_relation("r").unwrap();
+        txn.declare_identified_relation("i").unwrap();
+        txn.declare_hyper_relation("h", &["member"]).unwrap();
+        let a = txn.add_vertex().unwrap();
+        let b = txn.add_vertex().unwrap();
+        txn.add_edge("r", a, b).unwrap();
+        txn.commit().unwrap();
+        db.set_policy(CompactionPolicy::EveryCommit);
+        assert_eq!(db.policy(), CompactionPolicy::EveryCommit);
+        db.try_write().unwrap().abort();
+        assert!(!*db.inner.writer_busy.lock().unwrap());
+        assert!(db.snapshot().contains_vertex(a));
+        PRETEND_CHILD.with(|child| child.set(false));
     }
 
     // A real fork needs `libc` (or `unsafe`), which this crate forbids; the pid source is
