@@ -3,7 +3,7 @@
 //! Most callers need only the built-in predefined descriptors (transpose
 //! one or both inputs, `GrB_REPLACE`, mask complement/structural) --
 //! GraphBLAS ships those as ready-made global `GrB_Descriptor` handles, so
-//! [`Descriptor::predefined`] exposes them directly rather than
+//! `Descriptor::predefined` exposes them directly rather than
 //! constructing an equivalent descriptor by hand every time. [`Descriptor`]
 //! itself wraps an *owned*, freshly created `GrB_Descriptor` for callers
 //! that need a combination the predefined set doesn't cover.

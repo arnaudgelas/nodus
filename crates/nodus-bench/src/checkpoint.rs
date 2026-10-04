@@ -24,7 +24,7 @@
 //! [`crate::meter`]'s counting allocator sees every Rust allocation and *not* the GraphBLAS
 //! arena (see that module). A checkpoint writer that genuinely streamed from the published
 //! container arrays would allocate O(1) Rust heap per relation; one that materialises the
-//! entry set first allocates O(entries). [`peak_live_delta`] over the save window therefore
+//! entry set first allocates O(entries). `peak_live_delta` over the save window therefore
 //! answers the streaming question in bytes, independently of RSS's coarse page accounting.
 
 use std::fs;

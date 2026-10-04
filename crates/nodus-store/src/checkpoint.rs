@@ -43,7 +43,7 @@
 //!   `(row, col)` pairs (`PublishedStructuralRelation::entries` / `PublishedHyperRelation::
 //!   role_entries`, read directly off the levels' `PublishedMatrix::arena()` arrays in Rust,
 //!   per D-24's "streamed from the read-only container arrays" requirement), and
-//!   [`build_csr`] re-derives a fresh, dense `Ap`/`Ai` pair from those pairs -- the on-disk
+//!   `build_csr` re-derives a fresh, dense `Ap`/`Ai` pair from those pairs -- the on-disk
 //!   format is always dense CSR (`Ap` has exactly `nrows + 1` entries), never hypersparse,
 //!   regardless of what format the live `PublishedMatrix` happened to be in. This avoids needing to persist or
 //!   reconstruct GraphBLAS's own hypersparse/iso/jumbled bookkeeping (`CsrArena`'s private
@@ -75,7 +75,7 @@
 //!
 //! `docs/V0-SCAFFOLD-STATUS.md` §9/§18 already note `nodus-core` has no real catalog type
 //! (labels/relation-types/roles/columns with inferred types, per `docs/design/02-data-
-//! model.md` §6's eventual schema layer). [`Catalog`] here is **not** that -- it is the
+//! model.md` §6's eventual schema layer). `Catalog` here is **not** that -- it is the
 //! minimal stand-in the design doc's own §1 anticipates needing before a real catalog
 //! exists: just the set of relation/hyper-relation/column **names**, their **kind**
 //! (structural/identified/hyper, plus a hyper-relation's declared role names), and the
@@ -104,7 +104,7 @@
 //! (mismatch is [`CheckpointError::ChecksumMismatch`]). [`FORMAT_VERSION`] is the only version this module
 //! knows how to read; an unrecognized magic or a version other than
 //! [`FORMAT_VERSION`] is a [`CheckpointError`] (`BadMagic`/`UnsupportedVersion`), never a
-//! guess -- see [`wire::read_header`] and its call sites.
+//! guess -- see `wire::read_header` and its call sites.
 //!
 //! ## Durability: `MANIFEST` by atomic rename
 //!
@@ -122,7 +122,7 @@
 //! `snap/<N>` directory not referenced by the current `MANIFEST` -- exactly the crash
 //! scenario D-24 names: a checkpoint's `snap/<N>/*` files were written, but the process died
 //! before `MANIFEST` was renamed to point at them. See
-//! [`checkpoint_open_deletes_an_orphaned_checkpoint_dir`] for the crash simulated for real
+//! `checkpoint_open_deletes_an_orphaned_checkpoint_dir` for the crash simulated for real
 //! (a `snap/<N>` directory written, with no corresponding `MANIFEST` update).
 
 use std::fmt;

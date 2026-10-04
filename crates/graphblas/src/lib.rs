@@ -344,9 +344,9 @@ macro_rules! impl_graphblas_type {
                 idx: u64,
             ) -> (ffi::GrB_Info, Self) {
                 let mut out: Self = Default::default();
-                // SAFETY: forwarded to the caller's contract on `vector`;
-                // `out` is a valid out-pointer.
                 let info =
+                    // SAFETY: forwarded to the caller's contract on `vector`;
+                    // `out` is a valid out-pointer.
                     unsafe { paste_vec_extractelement!($suffix)(&mut out, vector, idx) };
                 (info, out)
             }

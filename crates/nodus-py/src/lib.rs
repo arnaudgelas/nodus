@@ -4,18 +4,18 @@
 //! Python-facing conventions:
 //! - Vertex and edge ids are Python `int`s (the packed `gen << 40 | slot` raw id).
 //! - Property values map `None`/`bool`/`int`/`float`/`str`/`bytes` to the engine's
-//!   `Null`/`Bool`/`I64`/`F64`/`String`/`Bytes`, plus [`Timestamp`] (milliseconds since the
+//!   `Null`/`Bool`/`I64`/`F64`/`String`/`Bytes`, plus `Timestamp` (milliseconds since the
 //!   Unix epoch), which both reads back and writes as a `nodus.Timestamp` -- `int` already
 //!   means `Value::I64`, so the instant type needs a wrapper to be expressible at all.
 //! - Directions are `"out"` (forward) / `"in"` (reverse); `max_hops=None` is unbounded.
 //! - `Database.write()` is a context manager: commit on normal exit, abort on exception.
-//! - The query builder ([`Query`]) is immutable: each method returns a new `Query` carrying an
+//! - The query builder (`Query`) is immutable: each method returns a new `Query` carrying an
 //!   owned `nodus::QuerySpec`; terminals (`vertices()`, `rows()`, `count()`, `plan()`) run it
 //!   through the facade, which replays it through the same typed builder Rust callers use, so
 //!   `plan()` is the engine's own IR.
-//! - [`CsrMatrix`] exposes `indptr`/`indices` as read-only NumPy `uint64` arrays whose memory
+//! - `CsrMatrix` exposes `indptr`/`indices` as read-only NumPy `uint64` arrays whose memory
 //!   is the engine's (see `nodus::CsrView` for when that is zero-copy and when a merge ran).
-//! - Analytics ([`LiveView`], and the one-shot methods on [`Snapshot`]) return **dicts of
+//! - Analytics (`LiveView`, and the one-shot methods on `Snapshot`) return **dicts of
 //!   NumPy arrays**: a `vertices`/`hyperedges` `uint64` array in slot order plus one array
 //!   per result column (`uint64` for levels/degrees/components, `float64` for ranks and
 //!   coefficients). Unlike `CsrMatrix`, these arrays are **copies**: the kernels return owned
@@ -26,6 +26,10 @@
 //!   `export_csv`, `import_hif` / `export_hif`. Every reader validates in stages and raises
 //!   `FormatError` (or `HifError`) with the offending line number; nothing is written to the
 //!   database unless validation passed.
+
+// pyo3's `#[pyclass(from_py_object)]` expansion calls `.clone()` on `PyTimestamp`, which is `Copy`;
+// the lint fires at the attribute and cannot be allowed on the item.
+#![allow(clippy::clone_on_copy)]
 
 use std::collections::BTreeMap;
 

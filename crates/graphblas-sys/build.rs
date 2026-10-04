@@ -39,7 +39,7 @@
 
 //! # Sanitizers (`GRAPHBLAS_SANITIZE`, §32)
 //!
-//! `GRAPHBLAS_SANITIZE=thread|address` builds the *vendored C* with the matching
+//! `GRAPHBLAS_SANITIZE=thread|address|undefined` builds the *vendored C* with the matching
 //! `-fsanitize=` flag (and `-fno-omit-frame-pointer`, `-g`), so that a Rust-side
 //! `-Zsanitizer=thread`/`address` run actually instruments GraphBLAS's own code
 //! rather than treating the dylib as an opaque, uninstrumented blob. Anything
@@ -57,8 +57,9 @@ fn resolve_sanitizer() -> Option<String> {
         "" | "off" | "none" => None,
         "thread" | "tsan" => Some("thread".to_string()),
         "address" | "asan" => Some("address".to_string()),
+        "undefined" | "ubsan" => Some("undefined".to_string()),
         other => panic!(
-            "GRAPHBLAS_SANITIZE={other:?} is not understood; use `thread`, `address`, or leave it unset"
+            "GRAPHBLAS_SANITIZE={other:?} is not understood; use `thread`, `address`, `undefined`, or leave it unset"
         ),
     }
 }
@@ -191,7 +192,7 @@ fn link_system() -> PathBuf {
 }
 
 /// Build the vendored submodule via CMake and link the resulting library.
-fn link_vendored(manifest_dir: &PathBuf, _out_dir: &PathBuf) -> PathBuf {
+fn link_vendored(manifest_dir: &Path, _out_dir: &Path) -> PathBuf {
     // The submodule lives at the workspace root, two levels up from this
     // crate (crates/graphblas-sys -> workspace root -> vendor/GraphBLAS).
     let workspace_root = manifest_dir
@@ -304,6 +305,8 @@ fn link_vendored(manifest_dir: &PathBuf, _out_dir: &PathBuf) -> PathBuf {
             let l = format!("{c} -Wl,-undefined,dynamic_lookup");
             (c, l)
         } else {
+            // `address` and `undefined`: the C keeps Apple's own runtime (UBSan has no
+            // rustc runtime to share, and the Rust side is left uninstrumented).
             let c = format!("-fsanitize={san} -fno-omit-frame-pointer -g");
             (c.clone(), c)
         };
@@ -376,7 +379,7 @@ fn link_vendored(manifest_dir: &PathBuf, _out_dir: &PathBuf) -> PathBuf {
     src_dir.join("Include")
 }
 
-fn generate_bindings(header_dir: &PathBuf, manifest_dir: &PathBuf, out_dir: &PathBuf) {
+fn generate_bindings(header_dir: &Path, manifest_dir: &Path, out_dir: &Path) {
     let wrapper = manifest_dir.join("wrapper.h");
     println!("cargo:rerun-if-changed={}", wrapper.display());
 

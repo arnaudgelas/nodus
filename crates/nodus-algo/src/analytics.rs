@@ -229,7 +229,7 @@ pub(crate) fn cc_on_symmetric<X: graphblas::GraphBlasType>(view: &LiveView, s: &
 /// **Connected components** of the view treated as undirected (`A ∨ Aᵀ`; direction and
 /// self-loops are irrelevant to connectivity). Returns `(vertex slot, component label)` for
 /// every live vertex, ascending by slot, where the label is the **smallest vertex slot in
-/// the component** (isolated vertices are their own component). See [`cc_on_symmetric`].
+/// the component** (isolated vertices are their own component). See `cc_on_symmetric`.
 pub fn connected_components(view: &LiveView) -> Result<Vec<(u64, u64)>> {
     let n = require_square(view)?;
     let s = symmetrize(view)?;
