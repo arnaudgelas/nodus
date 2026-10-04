@@ -54,6 +54,8 @@ const fn build_tables() -> [[u32; 256]; 8] {
 /// Folds `data` into the running (pre-inversion) CRC state `crc`.
 #[inline]
 fn update(mut crc: u32, data: &[u8]) -> u32 {
+    // `as_chunks` would silence this lint but is newer than the workspace MSRV.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     let mut chunks = data.chunks_exact(8);
     for c in &mut chunks {
         let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;

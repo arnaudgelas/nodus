@@ -1849,6 +1849,7 @@ mod tests {
 
     /// Crashes a save at every injectable step (and tears/empties the write at every write
     /// step, and applies both power-loss models), then checks the invariants.
+    #[allow(clippy::needless_range_loop)]
     fn crash_matrix(with_baseline: bool) {
         let (db, _ids) = build_sample_database();
         let old_snap = db.read();
