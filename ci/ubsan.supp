@@ -1,0 +1,2 @@
+# UBSan suppressions (UBSAN_OPTIONS=suppressions=ci/ubsan.supp). Vendored-C reports only, each justified
+# in docs/lane-notes/ubsan-clippy.md. Currently empty: the gate found no reports.
