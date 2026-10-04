@@ -103,17 +103,68 @@ Darwin)
   fi
   ;;
 Linux)
-  EXT="$(ls -1 "${TMP}"/nodus/nodus.abi3.so)"
+  EXT="${TMP}/nodus/nodus.abi3.so"
+  if [ ! -f "${EXT}" ]; then
+    echo "NOT SELF-CONTAINED: extension ${EXT} missing from the wheel" >&2; fail=1
+  fi
   echo "==> auditwheel show"
+  # Informational: the platform tag the repair step arrived at (manylinux_2_28_* in CI).
   auditwheel show "${WHEEL}" || true
   echo "==> ldd ${EXT}"
   ldd "${EXT}" || true
-  if ! ls "${TMP}"/nodus.libs/libgraphblas*.so* >/dev/null 2>&1; then
+
+  # Every DT_NEEDED of the extension and of the bundled libgraphblas must be either a
+  # manylinux-allowed system library or a file inside the wheel's nodus.libs/. Checked
+  # from the ELF headers (readelf) rather than ldd, which resolves against the BUILD
+  # machine's libraries and so cannot tell "bundled" from "happens to be installed here".
+  # Allowed system set = the manylinux policy's core libraries.
+  is_system_lib() {
+    case "$1" in
+      libc.so.6|libm.so.6|libdl.so.2|librt.so.1|libpthread.so.0|libutil.so.1|\
+      libgcc_s.so.1|libstdc++.so.6|ld-linux-*.so.*|linux-vdso.so.1) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  check_needed() { # check_needed <elf> <label>
+    local elf="$1" label="$2" lib
+    while read -r lib; do
+      [ -n "${lib}" ] || continue
+      if is_system_lib "${lib}"; then continue; fi
+      if [ -e "${TMP}/nodus.libs/${lib}" ]; then continue; fi
+      echo "NOT SELF-CONTAINED: ${label} needs ${lib}, neither a system library nor bundled" >&2
+      fail=1
+    done < <(readelf -d "${elf}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+  }
+  GB="$(ls -1 "${TMP}"/nodus.libs/libgraphblas*.so* 2>/dev/null | head -1 || true)"
+  if [ -z "${GB}" ]; then
     echo "NOT SELF-CONTAINED: no libgraphblas in nodus.libs/" >&2; fail=1
+  else
+    echo "==> readelf -d ${GB} (NEEDED/RPATH/RUNPATH)"
+    readelf -d "${GB}" | grep -E 'NEEDED|RPATH|RUNPATH' || true
+    check_needed "${GB}" "libgraphblas"
   fi
-  if [ "${GRAPHBLAS_OPENMP}" = "on" ] \
-     && ! ls "${TMP}"/nodus.libs/libgomp*.so* "${TMP}"/nodus.libs/libomp*.so* >/dev/null 2>&1; then
-    echo "D-03 VIOLATION: GRAPHBLAS_OPENMP=on but no OpenMP runtime in nodus.libs/" >&2
+  if [ -f "${EXT}" ]; then
+    echo "==> readelf -d ${EXT} (NEEDED/RPATH/RUNPATH)"
+    readelf -d "${EXT}" | grep -E 'NEEDED|RPATH|RUNPATH' || true
+    check_needed "${EXT}" "extension"
+    # A leftover build-tree RPATH is exactly the failure mode T-017 exists for.
+    if readelf -d "${EXT}" | grep -E 'R(UN)?PATH' | grep -q 'target/'; then
+      echo "NOT SELF-CONTAINED: extension keeps a Cargo build-tree RPATH" >&2; fail=1
+    fi
+  fi
+
+  OMP_BUNDLED="$(ls -1 "${TMP}"/nodus.libs/libgomp*.so* "${TMP}"/nodus.libs/libomp*.so* 2>/dev/null || true)"
+  if [ "${GRAPHBLAS_OPENMP}" = "on" ]; then
+    if [ -z "${OMP_BUNDLED}" ]; then
+      echo "D-03 VIOLATION: GRAPHBLAS_OPENMP=on but no OpenMP runtime in nodus.libs/" >&2
+      fail=1
+    else
+      echo "==> bundled OpenMP runtime: ${OMP_BUNDLED}"
+    fi
+  elif [ "${GRAPHBLAS_OPENMP}" = "off" ] && [ -n "${OMP_BUNDLED}" ]; then
+    # The OFF wheel is the default artefact precisely because it carries no OpenMP
+    # runtime (D-03 / 07 sec. 3.2); a bundled one means the knob did not take effect.
+    echo "D-03 VIOLATION: GRAPHBLAS_OPENMP=off but an OpenMP runtime was bundled: ${OMP_BUNDLED}" >&2
     fail=1
   fi
   ;;
