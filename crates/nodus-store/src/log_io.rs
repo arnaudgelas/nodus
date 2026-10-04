@@ -81,6 +81,13 @@ pub(crate) fn fsync_path(path: &Path) -> io::Result<()> {
     fsync(&f, path)
 }
 
+/// Removes the file at `path`. Not durable until [`sync_dir`] on the parent.
+pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    fault::point(fault::Op::Remove, path)?;
+    fs::remove_file(path)
+}
+
 /// Makes the directory entries of `dir` (creations) durable.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
@@ -114,6 +121,7 @@ pub(crate) mod fault {
         Fsync,
         SyncDir,
         Truncate,
+        Remove,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

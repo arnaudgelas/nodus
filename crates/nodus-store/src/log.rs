@@ -48,6 +48,10 @@ pub struct Log {
     /// appends; reopening truncates the tail back to the last commit.
     poisoned: bool,
     transactions: TransactionState,
+    /// Bytes of committed log across every segment (earlier segments plus the kept prefix
+    /// of the current one), maintained incrementally so a caller can enforce a log bound
+    /// without a directory scan per commit.
+    total_bytes: u64,
 }
 
 impl Log {
@@ -82,6 +86,12 @@ impl Log {
                 }
             }
         }
+        let mut earlier_bytes = 0u64;
+        if let Some((_, earlier)) = existing.split_last() {
+            for (_, path) in earlier {
+                earlier_bytes += std::fs::metadata(path)?.len();
+            }
+        }
         let current_index = existing.last().map(|(index, _)| *index).unwrap_or(1);
         let (current_file, current_path) = open_segment_with_path(&dir, current_index)?;
         let len = current_file.metadata()?.len();
@@ -114,7 +124,57 @@ impl Log {
             current_size: keep.min(len),
             poisoned: false,
             transactions,
+            total_bytes: earlier_bytes + keep.min(len),
         })
+    }
+
+    /// Bytes of log currently on disk across all segments (committed prefix only).
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// `true` once an I/O error has poisoned this handle; every later append fails until
+    /// the log is reopened.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Discards the whole log and restarts at segment 1 with fresh framing state.
+    ///
+    /// **Caller contract:** every committed transaction in this log must already be
+    /// reflected in a durably published checkpoint whose watermark is at least the last
+    /// committed transaction ID; transaction IDs appended afterwards must keep increasing
+    /// past that watermark. Segments are removed newest first with a directory fsync after
+    /// each removal, so a crash or power loss at any point leaves a valid prefix of the
+    /// old sequence (whose records the watermark filters out on replay), never a gap.
+    /// On any I/O error the handle is poisoned; reopening heals it.
+    pub fn reset(&mut self) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "log handle poisoned by an earlier I/O error; reopen the log",
+            ));
+        }
+        let result = self.reset_inner();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn reset_inner(&mut self) -> io::Result<()> {
+        let segments = list_segments(&self.dir)?;
+        for (_, path) in segments.iter().rev() {
+            log_io::remove_file(path)?;
+            log_io::sync_dir(&self.dir)?;
+        }
+        let (file, path) = open_segment_with_path(&self.dir, 1)?;
+        self.current_index = 1;
+        self.current_file = file;
+        self.current_path = path;
+        self.current_size = 0;
+        self.total_bytes = 0;
+        self.transactions = TransactionState::default();
+        Ok(())
     }
 
     /// The segment index currently being appended to.
@@ -204,6 +264,7 @@ impl Log {
         log_io::append(&mut self.current_file, &self.current_path, encoded)?;
         log_io::fsync(&self.current_file, &self.current_path)?;
         self.current_size += encoded.len() as u64;
+        self.total_bytes += encoded.len() as u64;
         Ok(())
     }
 
