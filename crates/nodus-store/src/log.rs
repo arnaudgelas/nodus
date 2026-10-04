@@ -4,12 +4,12 @@
 //!
 //! No matrix of any kind is touched by this crate.
 
-use crate::fsync::durable_flush;
+use crate::log_io;
 use crate::record::{Record, RecordKind};
-use crate::segment::{list_segments, open_segment_for_append, scan_file, ScanResult};
+use crate::segment::{list_segments, open_segment_with_path, scan_file, ScanResult};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Configuration for a [`Log`].
@@ -40,24 +40,57 @@ pub struct Log {
     config: LogConfig,
     current_index: u64,
     current_file: File,
+    current_path: PathBuf,
     current_size: u64,
+    /// Set by the first I/O error of an append. After a failed write or fsync the on-disk
+    /// state of the tail is unknown (a partial record may be there, and a later append
+    /// would land behind it where replay never looks), so the handle refuses further
+    /// appends; reopening truncates the tail back to the last commit.
+    poisoned: bool,
 }
 
 impl Log {
     /// Opens (creating if necessary) the log in `dir`, resuming at the last existing
     /// segment (or starting segment `1` if the directory is empty/new).
+    ///
+    /// **Torn-tail truncation (D-23).** The last segment is scanned and cut back to the end
+    /// of its last `Commit` record, then fsynced: a torn record, or a transaction that
+    /// never committed, is removed from disk so that new appends follow a clean tail. (A
+    /// handle that only replayed and then appended would put the new records behind the
+    /// torn bytes, where replay stops, and lose them.) The truncation is idempotent, so a
+    /// crash during it is repaired by the next `open`. Earlier segments are never modified;
+    /// if one of them is itself torn, `open` fails with `InvalidData` instead of appending
+    /// behind a corruption it cannot repair.
     pub fn open(dir: impl AsRef<Path>, config: LogConfig) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         let existing = list_segments(&dir)?;
+        if let Some((_, earlier)) = existing.split_last() {
+            for (index, path) in earlier {
+                if scan_file(path)?.torn.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("log segment {index} is corrupt but is not the last segment"),
+                    ));
+                }
+            }
+        }
         let current_index = existing.last().map(|(index, _)| *index).unwrap_or(1);
-        let current_file = open_segment_for_append(&dir, current_index)?;
-        let current_size = current_file.metadata()?.len();
+        let (current_file, current_path) = open_segment_with_path(&dir, current_index)?;
+        let len = current_file.metadata()?.len();
+        let scan = scan_file(&current_path)?;
+        let keep = scan.last_commit_end as u64;
+        if keep < len {
+            log_io::truncate(&current_path, keep)?;
+            log_io::fsync_path(&current_path)?;
+        }
         Ok(Log {
             dir,
             config,
             current_index,
             current_file,
-            current_size,
+            current_path,
+            current_size: keep.min(len),
+            poisoned: false,
         })
     }
 
@@ -78,15 +111,11 @@ impl Log {
     ///
     /// A record is never split across two segment files: rollover is checked *before*
     /// writing, based on the current segment's size so far, not the size it would become.
+    ///
+    /// On any I/O error the handle is poisoned (see [`Log::open`]) and every later append
+    /// fails until the log is reopened.
     pub fn append(&mut self, record: &Record) -> io::Result<()> {
-        if self.current_size >= self.config.segment_size_threshold {
-            self.roll()?;
-        }
-        let encoded = record.encode();
-        self.current_file.write_all(&encoded)?;
-        durable_flush(&self.current_file)?;
-        self.current_size += encoded.len() as u64;
-        Ok(())
+        self.append_bytes(&record.encode())
     }
 
     /// Convenience for appending a whole transaction (`Begin`, then one `Data` record per
@@ -100,9 +129,56 @@ impl Log {
         Ok(())
     }
 
+    /// Group commit (D-23: "`fsync` per commit **or group commit**"): appends every
+    /// transaction in `txns` (each `Begin`, its `Data` records, `Commit`) with **one**
+    /// write and **one** fsync, never splitting the group across segments. Returns once the
+    /// whole group is durable. A crash mid-group can leave any prefix of the group's
+    /// records on disk; replay exposes only the transactions whose `Commit` survived, so the
+    /// visible transactions are always a prefix of `txns`, and none is visible unless it is
+    /// whole.
+    pub fn append_group(&mut self, txns: &[(u64, Vec<Vec<u8>>)]) -> io::Result<()> {
+        let mut buf = Vec::new();
+        for (txn_id, payloads) in txns {
+            buf.extend_from_slice(&Record::begin(*txn_id).encode());
+            for payload in payloads {
+                buf.extend_from_slice(&Record::data(*txn_id, payload.clone()).encode());
+            }
+            buf.extend_from_slice(&Record::commit(*txn_id).encode());
+        }
+        self.append_bytes(&buf)
+    }
+
+    fn append_bytes(&mut self, encoded: &[u8]) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io::Error::other(
+                "log handle poisoned by an earlier I/O error; reopen the log",
+            ));
+        }
+        let result = self.append_bytes_inner(encoded);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn append_bytes_inner(&mut self, encoded: &[u8]) -> io::Result<()> {
+        if self.current_size >= self.config.segment_size_threshold {
+            self.roll()?;
+        }
+        log_io::append(&mut self.current_file, &self.current_path, encoded)?;
+        log_io::fsync(&self.current_file, &self.current_path)?;
+        self.current_size += encoded.len() as u64;
+        Ok(())
+    }
+
     fn roll(&mut self) -> io::Result<()> {
-        self.current_index += 1;
-        self.current_file = open_segment_for_append(&self.dir, self.current_index)?;
+        // Nothing on `self` changes until the new segment exists and is durable in its
+        // directory, so a failed roll leaves a consistent (poisoned) handle.
+        let next = self.current_index + 1;
+        let (file, path) = open_segment_with_path(&self.dir, next)?;
+        self.current_index = next;
+        self.current_file = file;
+        self.current_path = path;
         self.current_size = 0;
         Ok(())
     }
@@ -160,13 +236,14 @@ pub fn replay(dir: &Path) -> io::Result<ReplayResult> {
             torn,
             ..
         } = scan_file(path)?;
-        raw_valid_record_count += records.len();
+        let in_segment = records.len();
+        raw_valid_record_count += in_segment;
         raw_records.extend(records);
         if let Some(reason) = torn {
             torn_segment = Some(TornSegment {
                 path: path.clone(),
                 reason,
-                valid_records_in_segment: raw_valid_record_count,
+                valid_records_in_segment: in_segment,
             });
             break;
         }

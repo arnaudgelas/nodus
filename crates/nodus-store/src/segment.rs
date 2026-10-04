@@ -7,7 +7,8 @@
 //! scheme (e.g. `0000000001.log`, ...) is fine", without pinning the width or extension).
 
 use crate::record::{decode_one, DecodeOutcome, Record, TornReason};
-use std::fs::{self, File, OpenOptions};
+use crate::log_io;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -56,10 +57,29 @@ pub fn list_segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
 }
 
 /// Opens (creating if necessary) the segment file for `index` in append mode.
+///
+/// The segment's directory entry (and, if `dir` itself was just created, `dir`'s entry in
+/// its parent) is made durable before returning: without that, a power loss could drop a
+/// segment whose records were individually fsynced. The directory is synced on every open,
+/// not only on creation, so a segment created by a run that died before its own directory
+/// fsync is still made durable by the next run.
 pub fn open_segment_for_append(dir: &Path, index: u64) -> io::Result<File> {
-    fs::create_dir_all(dir)?;
+    open_segment_with_path(dir, index).map(|(f, _)| f)
+}
+
+/// [`open_segment_for_append`], also returning the segment's path.
+pub(crate) fn open_segment_with_path(dir: &Path, index: u64) -> io::Result<(File, PathBuf)> {
+    let dir_existed = dir.exists();
+    log_io::create_dir_all(dir)?;
     let path = dir.join(segment_file_name(index));
-    OpenOptions::new().create(true).append(true).open(path)
+    let (file, _created) = log_io::open_append(&path)?;
+    log_io::sync_dir(dir)?;
+    if !dir_existed {
+        if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            log_io::sync_dir(parent)?;
+        }
+    }
+    Ok((file, path))
 }
 
 /// The result of scanning a segment file's bytes for valid records.
@@ -73,6 +93,9 @@ pub struct ScanResult {
     /// Why scanning stopped: `None` if it reached end-of-file cleanly (every byte belongs
     /// to some valid record), `Some(reason)` if a torn/corrupt record was found.
     pub torn: Option<TornReason>,
+    /// Byte offset just past the last valid `Commit` record (0 if there is none): the
+    /// point a torn or uncommitted tail is truncated back to (D-23).
+    pub last_commit_end: usize,
 }
 
 /// Scans a whole segment's bytes, decoding records until end-of-file or a torn record.
@@ -84,24 +107,30 @@ pub struct ScanResult {
 pub fn scan_bytes(bytes: &[u8]) -> ScanResult {
     let mut records = Vec::new();
     let mut offset = 0usize;
+    let mut last_commit_end = 0usize;
     loop {
         if offset == bytes.len() {
             return ScanResult {
                 records,
                 valid_bytes: offset,
                 torn: None,
+                last_commit_end,
             };
         }
         match decode_one(&bytes[offset..]) {
             DecodeOutcome::Valid { record, consumed } => {
-                records.push(record);
                 offset += consumed;
+                if record.kind == crate::record::RecordKind::Commit {
+                    last_commit_end = offset;
+                }
+                records.push(record);
             }
             DecodeOutcome::Torn(reason) => {
                 return ScanResult {
                     records,
                     valid_bytes: offset,
                     torn: Some(reason),
+                    last_commit_end,
                 };
             }
         }
