@@ -204,17 +204,16 @@ meantime; revisit when a licence exception is actually wanted, or if `ahash` lea
 # The checkpoint format (D-24)
 
 Normative from here on. A reader implemented from §6–§14 alone reads what
-`nodus_store::checkpoint::CheckpointStore::save` writes at `FORMAT_VERSION = 1`. Where the
+`nodus_store::checkpoint::CheckpointStore::save` writes at `FORMAT_VERSION = 2`. Where the
 prose and `crates/nodus-store/src/checkpoint.rs` disagree, the code is the bug.
 
 Two things the design doc ([`05-persistence.md`](design/05-persistence.md) §1) names are
 **not in this format**, and are called out here rather than left for a reader to discover:
 
-- **There is no CRC anywhere in a checkpoint.** `nodus-store` does have a CRC32C
-  (`src/crc32c.rs`), but it belongs to the D-23 write-ahead log's record framing, not to the
-  checkpoint. A corrupt checkpoint file is detected only where the structure makes it
-  detectable (magic, version, `Ap` length, value tags, a short read); a flipped bit inside an
-  `Ai` array is read back as data.
+- **The design doc's per-array checksums are one CRC32C per file.** Since format version 2
+  every checkpoint file, `MANIFEST` included, ends in a 4-byte CRC32C trailer (§8), verified
+  before any field is parsed (D-24 gap (b), closed). Format version 1 had none; a flipped bit
+  inside an `Ai` array or a column's `i64` was read back as data.
 - **There is no compression and no zstd framing.** Every array is written as plain
   little-endian fixed-width integers. §15 measures what zstd *would* buy.
 
@@ -264,8 +263,9 @@ All integers are **little-endian**, fixed width, unaligned, with no padding betw
 
 There is no self-delimiting record framing and no length prefix on a file as a whole: every
 file is read strictly sequentially, and each field's length is implied by the one before it.
-A truncated file therefore fails as a short read (`Io`, `UnexpectedEof`), never as a
-mis-parse.
+Every file ends in a 4-byte CRC32C trailer (§8), which the loader verifies before it parses
+anything, so a truncated or bit-flipped file fails as `ChecksumMismatch` (or, if truncated
+below the 12-byte minimum, `Corrupt`) before any field is decoded.
 
 ## 8. File header
 
@@ -273,8 +273,25 @@ Every file, `MANIFEST` included, begins with the same 8 bytes:
 
 ```text
 offset 0  [4] magic      a file-kind tag, ASCII
-offset 4  [4] version    u32; FORMAT_VERSION = 1
+offset 4  [4] version    u32; FORMAT_VERSION = 2
 ```
+
+and ends with the same 4:
+
+```text
+offset len-4  [4] crc    u32 LE; CRC32C (Castagnoli, init/xorout 0xFFFFFFFF, reflected --
+                         the same function as the D-23 log's records, `crc32c.rs`) over
+                         bytes [0, len-4) of the file, header included
+```
+
+The trailer is **not** part of any file's field list in §9-§11: those tables describe the
+bytes between the header and the trailer. Every file is therefore at least 12 bytes. The
+loader's order of checks for each file is: size against the `MemoryLimit` (`TooLarge`);
+magic (`BadMagic`); version (`UnsupportedVersion`); minimum length; **CRC
+(`ChecksumMismatch { what, stored, computed }`)**; and only then field parsing, so a corrupted
+length field can never reach an allocation unless its file's checksum also matches. Magic and
+version are checked first deliberately: an older (v1, trailer-less) or foreign file gets a
+versioned or magic error, not a misleading checksum one.
 
 | Magic | ASCII | File |
 |---|---|---|
@@ -287,20 +304,23 @@ offset 4  [4] version    u32; FORMAT_VERSION = 1
 
 A magic that is not the one expected **for that file's role** is `BadMagic { expected, found }`
 — the check is per call site, so a `catalog` whose bytes happen to be a valid `generations`
-file is still rejected. A version field other than `1` is
-`UnsupportedVersion { found, max_known: 1 }`.
+file is still rejected. A version field other than `2` is
+`UnsupportedVersion { found, max_known: 2 }`.
 
-## 9. `MANIFEST` (24 bytes, fixed)
+## 9. `MANIFEST` (28 bytes, fixed)
 
 ```text
 [8]  header                    NDCM, version
 [8]  snapshot_id       u64     the N of the current snap/<N>
 [8]  watermark_txn_id  u64     every D-23 log transaction with txn_id <= this is already
                                reflected in the checkpoint; 0 when no log is in use
+[4]  crc32c            u32     trailer (§8), over the preceding 24 bytes
 ```
 
-`MANIFEST` is read whole into memory and decoded from the slice, so trailing bytes past
-offset 24 are **ignored**.
+`MANIFEST` is read whole into memory (it is capped at 4096 bytes), its checksum verified, and
+decoded from the slice; trailing bytes between offset 24 and the trailer are **ignored**, but
+since the trailer is the *last* 4 bytes of the file, an extended `MANIFEST` can only pass the
+checksum if its writer computed one over the extension.
 
 ## 10. `catalog`
 
@@ -426,7 +446,7 @@ from colliding with a freed one.
 1. `N := (MANIFEST's snapshot_id) + 1`, or `0` when there is no `MANIFEST`.
 2. `mkdir -p snap/N/{rel,inc,col}`.
 3. Write every object file, then `catalog`, then `generations`. Each goes directly to its
-   final name through a `BufWriter` and is flushed. **None of them is fsynced**, and the
+   final name, built in memory with its CRC32C trailer appended and written in one call. **None of them is fsynced**, and the
    directory is not fsynced either: durability against a *power* loss is not provided, only
    against a process crash. (The D-23 log's `fsync.rs`, including macOS `F_FULLFSYNC`, exists
    and is not used here.)
@@ -456,24 +476,33 @@ A conforming reader:
 - **must reject** any `version` other than one it implements — the field is an exact match,
   not a floor. There is no minor/feature-flag split, no "unknown fields may be skipped", and
   no per-object version: one `u32` per file, all written equal to `FORMAT_VERSION`. A v2
-  reader that wants to read v1 must implement v1;
+  reader that wants to read v1 must implement v1. **This implementation does not: v1
+  checkpoints (no CRC trailer) are rejected with `UnsupportedVersion { found: 1, max_known: 2 }`.**
+  No v1 checkpoint was ever deployed outside development, so there is no migration path; a
+  development checkpoint must be regenerated from the log or the source data;
+- **must reject** a file whose CRC32C trailer does not match its contents
+  (`ChecksumMismatch`), before parsing any field of it. This detects every single-bit error,
+  every burst up to 32 bits, and a random corruption with probability 1 - 2^-32; it is an
+  integrity check against accidental corruption, not a MAC (an adversary can recompute it);
 - **must reject** a `.grbmat` whose `Ap` length is not `nrows + 1`;
 - **must reject** an unknown value tag in a `.col`;
 - **must reject** a non-UTF-8 `str`;
 - **must treat** a short read anywhere as a failure of the whole load, leaving the target
   database untouched (the loader builds an entire `WorkingSnapshot` and publishes it only at
   the end, so a mid-file failure cannot produce a partial database);
-- **may ignore** bytes after offset 24 of `MANIFEST` (this implementation does);
+- **may ignore** bytes between offset 24 and the trailer of `MANIFEST` (this implementation
+  does);
 - **may ignore** files in `rel/`, `inc/` or `col/` that the catalog does not name — the
   catalog drives the load, and a stray file is never opened;
 - **must not** infer object existence, order, or role order from a directory listing.
 
 A writer must not assume any of the "may"s.
 
-**What a format change would require.** Adding a CRC, zstd framing, per-level (rather than
+**What a format change would require.** Adding zstd framing, per-level (rather than
 merged) relations, a `labels/` directory, an `Ax` for a non-BOOL matrix, or a real typed
-catalog all change the byte stream and all need `FORMAT_VERSION = 2`; none can be introduced
-as an ignorable addition, because no file has an extension point.
+catalog all change the byte stream and all need `FORMAT_VERSION = 3`; none can be introduced
+as an ignorable addition, because no file has an extension point. (The CRC trailer was the
+v1 -> v2 change, D-24 gap (b).)
 
 ## 14. A worked example: a whole tiny checkpoint, byte by byte
 
@@ -483,25 +512,26 @@ columns, no hyper-relations, no identified relations; `watermark_txn_id = 0`. Pr
 (release, macOS arm64) and dumped with `xxd`.
 
 ```text
-=== MANIFEST  (24 bytes)
-00000000: 4e44 434d 0100 0000 0000 0000 0000 0000  NDCM............
-00000010: 0000 0000 0000 0000                      ........
+=== MANIFEST  (28 bytes)
+00000000: 4e44 434d 0200 0000 0000 0000 0000 0000  NDCM............
+00000010: 0000 0000 0000 0000 2dab c5da            ........-...
 ```
 
-`NDCM` · version 1 · `snapshot_id = 0` · `watermark_txn_id = 0`.
+`NDCM` · version 2 · `snapshot_id = 0` · `watermark_txn_id = 0` · CRC32C `0xdac5ab2d`
+(offsets 24–27, stored little-endian as `2d ab c5 da`, over bytes 0–23).
 
 ```text
-=== snap/0/catalog  (57 bytes)
-00000000: 4e44 4354 0100 0000 0100 0000 0000 0000  NDCT............
+=== snap/0/catalog  (61 bytes)
+00000000: 4e44 4354 0200 0000 0100 0000 0000 0000  NDCT............
 00000010: 0100 0000 0000 0000 7210 0000 0000 0000  ........r.......
 00000020: 0000 0000 0000 0000 0000 0000 0000 0000  ................
-00000030: 0000 0000 0000 0000 00                   .........
+00000030: 0000 0000 0000 0000 00df 280b 55         ..........(.U
 ```
 
 | Offset | Bytes | Meaning |
 |---|---|---|
 | 0 | `4e44 4354` | magic `NDCT` |
-| 4 | `0100 0000` | version 1 |
+| 4 | `0200 0000` | version 2 |
 | 8 | `0100 0000 0000 0000` | `n_structural = 1` |
 | 16 | `0100 0000 0000 0000` | name length 1 |
 | 24 | `72` | name `"r"` |
@@ -509,23 +539,25 @@ columns, no hyper-relations, no identified relations; `watermark_txn_id = 0`. Pr
 | 33 | `0000 0000 0000 0000` | `n_identified = 0` |
 | 41 | `0000 0000 0000 0000` | `n_hyper = 0` |
 | 49 | `0000 0000 0000 0000` | `n_columns = 0` |
+| 57 | `df28 0b55` | CRC32C trailer `0x550b28df` over bytes 0–56 |
 
 ```text
-=== snap/0/generations  (56 bytes)
-00000000: 4e44 474e 0100 0000 0400 0000 0000 0000  NDGN............
+=== snap/0/generations  (60 bytes)
+00000000: 4e44 474e 0200 0000 0400 0000 0000 0000  NDGN............
 00000010: 0000 0000 0000 0000 0000 0000 0000 0000  ................
 00000020: 0000 0000 0000 0000 0000 0000 0000 0000  ................
-00000030: 0000 0000 0000 0000                      ........
+00000030: 0000 0000 0000 0000 e9ed 1350            ...........P
 ```
 
-`NDGN` · version 1 · `vertex_generations` count 4 followed by four `u32` zeros (offsets
+`NDGN` · version 2 · `vertex_generations` count 4 followed by four `u32` zeros (offsets
 16–31: four never-freed slots, all at generation 0) · `vertex_free_list` count 0 (offset 32)
-· `edge_generations` count 0 (offset 40) · `edge_free_list` count 0 (offset 48). A structural
-relation mints no `EdgeId`s, which is why both edge vectors are empty.
+· `edge_generations` count 0 (offset 40) · `edge_free_list` count 0 (offset 48) · CRC32C
+`0x5013ede9` (offsets 56–59). A structural relation mints no `EdgeId`s, which is why both edge
+vectors are empty.
 
 ```text
-=== snap/0/rel/r.grbmat  (184 bytes)
-00000000: 4e44 4d58 0100 0000 1000 0000 0000 0000  NDMX............
+=== snap/0/rel/r.grbmat  (188 bytes)
+00000000: 4e44 4d58 0200 0000 1000 0000 0000 0000  NDMX............
 00000010: 1100 0000 0000 0000 0000 0000 0000 0000  ................
 00000020: 0100 0000 0000 0000 0100 0000 0000 0000  ................
 00000030: 0100 0000 0000 0000 0200 0000 0000 0000  ................
@@ -536,27 +568,29 @@ relation mints no `EdgeId`s, which is why both edge vectors are empty.
 00000080: 0200 0000 0000 0000 0200 0000 0000 0000  ................
 00000090: 0200 0000 0000 0000 0200 0000 0000 0000  ................
 000000a0: 0200 0000 0000 0000 0200 0000 0000 0000  ................
-000000b0: 0200 0000 0000 0000                      ........
+000000b0: 0200 0000 0000 0000 ca33 21b4            .........3!.
 ```
 
 | Offset | Bytes | Meaning |
 |---|---|---|
 | 0 | `4e44 4d58` | magic `NDMX` |
-| 4 | `0100 0000` | version 1 |
+| 4 | `0200 0000` | version 2 |
 | 8 | `1000 0000 0000 0000` | `nrows = 16` (= the catalog capacity) |
 | 16 | `1100 0000 0000 0000` | `Ap` count 17 (= `nrows + 1`) |
 | 24 | 17 × `u64` | `Ap = [0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]` |
 | 160 | `0200 0000 0000 0000` | `Ai` count 2 (= `Ap[16]`) |
 | 168 | `0200 0000 0000 0000` | `Ai[0] = 2` — row 0's only column: the edge `0 → 2` |
 | 176 | `0200 0000 0000 0000` | `Ai[1] = 2` — row 3's only column: the edge `3 → 2` |
+| 184 | `ca33 21b4` | CRC32C trailer `0xb42133ca` over bytes 0–183 |
 
 Read the rows off `Ap`: row 0 owns `Ai[0..1]`; rows 1 and 2 own nothing (`Ap[1] == Ap[2] ==
 Ap[3] == 1`); row 3 owns `Ai[1..2]`; rows 4–15 own nothing. Total
-`8 + 8 + 8 + 17·8 + 8 + 2·8 = 184` bytes — of which **136 are the dense `Ap`** for a matrix
-with two entries. That is the dense-CSR tradeoff of §11, priced: at this size the padding
-*is* the file.
+`8 + 8 + 8 + 17·8 + 8 + 2·8 + 4 = 188` bytes — of which **136 are the dense `Ap`** for a
+matrix with two entries. That is the dense-CSR tradeoff of §11, priced: at this size the
+padding *is* the file.
 
-The whole checkpoint is **321 bytes** for a 4-vertex, 2-edge database.
+The whole checkpoint is **337 bytes** for a 4-vertex, 2-edge database (321 in format
+version 1; the four 4-byte trailers are the difference).
 
 ## 15. Measured cost (T-051/T-052; `docs/V0-SCAFFOLD-STATUS.md` §39)
 
@@ -574,3 +608,24 @@ to price the option, gives **3.55×** at level 3 and **4.29×** at level 19 for 
 4.38×** for `Hyper`. The dense `Ap` runs and the high zero bytes of every `u64` are what
 compress. Adding it needs a `deny.toml` allow-list entry for a compression crate (D-01 has
 none), which is a licence decision rather than an engineering one.
+
+### CRC cost (D-24 gap (b), format version 2)
+
+The CRC32C in `crc32c.rs` is a byte-at-a-time table lookup, measured at **478 MB/s** (64 MiB
+buffer, release, macOS arm64). It is paid once per file on save and once per file on load,
+over bytes already in memory (the save path now assembles each file in memory, then writes it
+in one call; the load path already read each file whole). At 10⁶ edges on 10⁵ vertices, with
+the checkpoint bench (`nodus-bench checkpoint --kind K --edges 1000000 --vertices 100000`):
+
+| Kind | File | CRC time (file / 478 MB/s), each way | Save, total | Load, total | CRC share of save / load |
+|---|---|---|---|---|---|
+| `structural` | 9.4 MB | ~20 ms | 36 ms | 348 ms | ~55 % / ~6 % |
+| `identified` | 28.4 MB | ~59 ms | 229 ms | 5 755 ms | ~26 % / ~1 % |
+
+The CRC time is computed from the measured throughput, not separately timed in the bench.
+Load is dominated by the Rust-side rebuild (`from_entries`/`from_edges`) and `check()`, so
+the checksum is noise there; **save of a structural checkpoint is where it shows**, because
+that save is otherwise only a sort, a CSR build and a write. A slice-by-8 or hardware
+(`crc32c` instruction) implementation would cut it by an order of magnitude and is a local
+change to `crc32c.rs`; not done here. Disk size grew by 4 bytes per file (negligible against
+the B/entry figures above).
