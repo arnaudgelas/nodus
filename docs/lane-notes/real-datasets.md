@@ -160,4 +160,3 @@ would take ~9 min to load. Load RSS is not isolated in this single-process mode
 - BFS split uses 25 probes (8 in `readpath`) spread over slot space; on skewed graphs this is
   noisy (seen once on Epinions). Timings are single runs, no repeats except the Epinions rerun.
 - Dataset dirs/archives are ~3 GB under `data/real/` (ignored); not committed.
-- LJ load time includes only harness parsing separately (not in engine figures).
