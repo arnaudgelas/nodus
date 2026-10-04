@@ -29,7 +29,7 @@ pub use id::{
 pub use maintenance::{CompactionPlan, CompactionReport, Compactor, CompactorStats, SnapshotRegistry};
 pub use level::{CompactionPolicy, Level, LevelCsr, LevelValue, WorkingLevels};
 pub use relation::{
-    CommitStats, EdgeIdRaw, IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation,
+    CommitStats, EdgeIdRaw, IdentifiedRelation, IdentifiedRestore, PublishedIdentifiedRelation, PublishedStructuralRelation,
     RelationError, StructuralRelation, WorkingIdentifiedRelation, WorkingStructuralRelation,
 };
 pub use snapshot::{Database, Snapshot, SnapshotError, WorkingSnapshot};

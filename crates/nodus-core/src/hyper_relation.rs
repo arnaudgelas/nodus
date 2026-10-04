@@ -690,6 +690,69 @@ impl PublishedHyperRelation {
         Ok(idx.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
     }
 
+    /// **Slot-level frontier expansion** (`hyper_expand` / frontier co-membership): the
+    /// distinct vertices playing `to_role` in any hyperedge in which some vertex of `frontier`
+    /// plays `from_role`, as ids in ascending slot order.
+    ///
+    /// Works on raw slots end to end: incident hyperedge slots are gathered from
+    /// [`levels_row`], deduplicated by sorting, their member slots gathered from
+    /// [`levels_col`] and deduplicated the same way, and ids are minted only for the final
+    /// distinct vertices. No `HashSet`, no `EdgeId` per incident edge, no id re-resolution
+    /// per hyperedge. Every frontier vertex must resolve (stale ids are an error, as for
+    /// [`Self::incident`]); hyperedge slots come from the levels themselves, which the
+    /// invariant checker guarantees name live slots.
+    pub fn expand_frontier(
+        &self,
+        verts: &VertexSlotAllocator,
+        frontier: impl IntoIterator<Item = VertexId>,
+        from_role: &str,
+        to_role: &str,
+    ) -> Result<Vec<VertexId>> {
+        let from = self.levels(from_role)?;
+        let to = self.levels(to_role)?;
+        let mut edge_slots: Vec<u64> = Vec::new();
+        for v in frontier {
+            let v_idx = resolve_vertex(verts, v)?;
+            if v_idx < self.vertex_capacity {
+                edge_slots.extend(levels_row(from, v_idx));
+            }
+        }
+        edge_slots.sort_unstable();
+        edge_slots.dedup();
+        let mut member_slots: Vec<u64> = Vec::new();
+        for e in edge_slots {
+            if e < self.edge_capacity {
+                member_slots.extend(levels_col(to, e)?);
+            }
+        }
+        member_slots.sort_unstable();
+        member_slots.dedup();
+        Ok(member_slots.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
+    }
+
+    /// The distinct vertices playing `role` across `hyperedges`, ascending by slot -- the
+    /// slot-level form of unioning [`Self::members`] over a set of hyperedges (see
+    /// [`Self::expand_frontier`]). Every hyperedge id must resolve.
+    pub fn members_union(
+        &self,
+        verts: &VertexSlotAllocator,
+        edges: &EdgeSlotAllocator,
+        hyperedges: impl IntoIterator<Item = EdgeId>,
+        role: &str,
+    ) -> Result<Vec<VertexId>> {
+        let levels = self.levels(role)?;
+        let mut member_slots: Vec<u64> = Vec::new();
+        for e in hyperedges {
+            let e_idx = resolve_edge(edges, e)?;
+            if e_idx < self.edge_capacity {
+                member_slots.extend(levels_col(levels, e_idx)?);
+            }
+        }
+        member_slots.sort_unstable();
+        member_slots.dedup();
+        Ok(member_slots.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
+    }
+
     /// Rebuild the writer's working form for the next commit: **O(#roles · #levels) `Arc`
     /// clones, no GraphBLAS call, no copy** (what replaced T-034's per-role O(nnz)
     /// `dup_to_owned`).
@@ -847,6 +910,14 @@ impl WorkingHyperRelation {
         Ok(())
     }
 
+    /// [`Self::restore_role_csr`] for an arena decoded in place: adopted without a copy.
+    pub fn restore_role_arena(&mut self, role: &str, arena: graphblas::container::CsrArena<bool>, epoch: u64) -> Result<()> {
+        self.role(role)?;
+        let level = Arc::new(Level::<bool>::from_bool_arena(self.vertex_capacity, self.edge_capacity, arena, epoch)?);
+        self.roles.insert(role.to_owned(), WorkingLevels::from_base(vec![level], self.vertex_capacity, self.edge_capacity));
+        Ok(())
+    }
+
     /// This type's declared role names, in declaration order.
     pub fn roles(&self) -> impl Iterator<Item = &str> {
         self.role_order.iter().map(String::as_str)
@@ -922,6 +993,19 @@ impl WorkingHyperRelation {
         }
         levels.record_add(v_idx, e_idx, true);
         Ok(true)
+    }
+
+    /// **Direct sorted-COO membership import** for one role: `pairs` are `(vertex slot,
+    /// hyperedge slot)`, already resolved, sorted and deduplicated. Capacities grow once for
+    /// the whole batch and the memberships the role lacks become one immutable level through
+    /// [`WorkingLevels::import_sorted_adds`] -- no per-membership write-set entry. Returns how
+    /// many were not already present.
+    pub fn import_role_memberships(&mut self, role: &str, pairs: &[(u64, u64)]) -> Result<usize> {
+        self.role(role)?;
+        let Some(max_v) = pairs.iter().map(|&(v, _)| v).max() else { return Ok(0) };
+        let max_e = pairs.iter().map(|&(_, e)| e).max().unwrap_or(0);
+        self.ensure_capacities(max_v + 1, max_e + 1);
+        Ok(self.role_mut(role)?.import_sorted_adds(pairs)?)
     }
 
     /// Removes `vertex`'s membership in `role` of `hyperedge`, if present. Returns `true` if
@@ -1310,5 +1394,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The direct COO import and the slot-level frontier path are checked against the
+    /// per-membership API: same published memberships, and `expand_frontier` /
+    /// `members_union` equal to the `HashSet` composition of `incident` and `members`.
+    #[test]
+    fn direct_import_and_slot_level_frontier_match_the_per_membership_api() {
+        let (verts, ids) = alloc_vertices(300);
+        let mut edges = EdgeSlotAllocator::new();
+        let mut oracle_edges = EdgeSlotAllocator::new();
+        let roles = ["from", "to"];
+        let mut direct = WorkingHyperRelation::new_empty(&roles, 16, 16).unwrap();
+        let mut oracle = WorkingHyperRelation::new_empty(&roles, 16, 16).unwrap();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut batches: StdHashMap<&str, Vec<(u64, u64)>> = StdHashMap::new();
+        let mut hyperedges = Vec::new();
+        for _ in 0..400 {
+            let e = direct.create_hyperedge(&mut edges).unwrap();
+            assert_eq!(oracle.create_hyperedge(&mut oracle_edges).unwrap(), e);
+            for role in roles {
+                for _ in 0..(1 + next() % 5) {
+                    let v = ids[(next() % 300) as usize];
+                    oracle.add_member(&verts, &edges, e, role, v).unwrap();
+                    batches.entry(role).or_default().push((verts.resolve(v).unwrap().index(), e.slot()));
+                }
+            }
+            hyperedges.push(e);
+        }
+        for role in roles {
+            let mut pairs = batches.remove(role).unwrap();
+            pairs.sort_unstable();
+            pairs.dedup();
+            let added = direct.import_role_memberships(role, &pairs).unwrap();
+            assert_eq!(added, pairs.len());
+        }
+        let mut stats = CommitStats::default();
+        let direct = direct.publish(2, &mut stats, CompactionPolicy::EveryCommit).unwrap();
+        let oracle = oracle.publish(2, &mut stats, CompactionPolicy::EveryCommit).unwrap();
+        for role in roles {
+            assert_eq!(direct.role_entries(role), oracle.role_entries(role), "role {role}");
+        }
+        for frontier_size in [1usize, 3, 40] {
+            for start in [0usize, 7, 100, 250] {
+                let frontier: Vec<VertexId> = (0..frontier_size).map(|i| ids[(start + i * 3) % 300]).collect();
+                let mut want: HashSet<VertexId> = HashSet::new();
+                let mut inc: HashSet<EdgeId> = HashSet::new();
+                for &v in &frontier {
+                    inc.extend(oracle.incident(&verts, &edges, v, "from").unwrap());
+                }
+                for &e in &inc {
+                    want.extend(oracle.members(&verts, &edges, e, "to").unwrap());
+                }
+                let got = direct.expand_frontier(&verts, frontier.iter().copied(), "from", "to").unwrap();
+                assert_eq!(got.iter().copied().collect::<HashSet<_>>(), want);
+                assert_eq!(got.len(), want.len(), "result is already deduplicated");
+                let union = direct.members_union(&verts, &edges, inc.iter().copied(), "to").unwrap();
+                assert_eq!(union, got);
+            }
+        }
+        assert!(matches!(
+            direct.expand_frontier(&verts, [ids[0]], "nope", "to"),
+            Err(HyperRelationError::UnknownRole(_))
+        ));
     }
 }

@@ -462,6 +462,15 @@ impl WorkingSnapshot {
         Ok(())
     }
 
+    /// Declares a named identified relation from an already-restored working form (see
+    /// [`crate::relation::IdentifiedRestore`]); same name rule as [`Self::insert_identified`].
+    pub fn insert_working_identified(&mut self, name: impl Into<String>, rel: WorkingIdentifiedRelation) -> Result<()> {
+        let name = name.into();
+        self.check_name_free(&name)?;
+        self.identified.insert(name, rel);
+        Ok(())
+    }
+
     /// Looks up a hyper-relation by name (its D-15' working form).
     pub fn hyper(&self, name: &str) -> Option<&WorkingHyperRelation> {
         self.hyper.get(name)

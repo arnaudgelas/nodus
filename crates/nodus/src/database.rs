@@ -1150,7 +1150,7 @@ impl WriteTxn {
         }
         pairs.sort_unstable();
         pairs.dedup();
-        let added = w.structural_mut(relation).expect("declared").add_edges_sorted_slots(&pairs);
+        let added = w.structural_mut(relation).expect("declared").add_edges_sorted_slots(&pairs)?;
         if self.recording {
             let edges = edges.iter().map(|&(s, t)| (s.to_raw(), t.to_raw())).collect();
             self.ops.push(WalOp::AddEdgesBatch { relation: relation.to_string(), edges });
@@ -1170,16 +1170,34 @@ impl WriteTxn {
         let r = with_allocators(w, |w, verts, edges| {
             let rel = w.hyper_mut(hyper).expect("declared");
             let mut out = Vec::with_capacity(hyperedges.len());
+            // Memberships are gathered per role as resolved `(vertex slot, hyperedge slot)`
+            // pairs and imported once per role, sorted: a direct COO import, not one write-set
+            // entry per membership. The new hyperedges are fresh, so there is nothing to
+            // collide with except a duplicate member within one hyperedge (deduplicated).
+            let mut per_role: Vec<(&str, Vec<(u64, u64)>)> = Vec::new();
+            // Member steps are logged only once the role imports below succeed, so the log
+            // never records memberships the working state does not hold.
+            let mut member_steps: Vec<WalOp> = Vec::new();
             for members in hyperedges {
                 let e = rel.create_hyperedge(edges).map_err(|e| Error::from(e).with_hyper(hyper))?;
                 if recording {
                     steps.push(WalOp::CreateHyperedge { hyper: hyper.to_string(), expected: e.to_raw() });
                 }
                 for (role, vs) in members.iter() {
+                    if vs.is_empty() {
+                        continue;
+                    }
+                    let pairs = match per_role.iter().position(|(r, _)| r == role) {
+                        Some(i) => &mut per_role[i].1,
+                        None => {
+                            per_role.push((role, Vec::new()));
+                            &mut per_role.last_mut().expect("just pushed").1
+                        }
+                    };
                     for &v in vs.iter() {
-                        rel.add_member(verts, edges, e, role, v).map_err(|e| Error::from(e).with_hyper(hyper))?;
+                        pairs.push((verts.resolve(v)?.index(), e.slot()));
                         if recording {
-                            steps.push(WalOp::AddMember {
+                            member_steps.push(WalOp::AddMember {
                                 hyper: hyper.to_string(),
                                 e: e.to_raw(),
                                 role: role.to_string(),
@@ -1190,6 +1208,12 @@ impl WriteTxn {
                 }
                 out.push(e);
             }
+            for (role, mut pairs) in per_role {
+                pairs.sort_unstable();
+                pairs.dedup();
+                rel.import_role_memberships(role, &pairs).map_err(|e| Error::from(e).with_hyper(hyper))?;
+            }
+            steps.extend(member_steps);
             Ok(out)
         });
         // Steps that succeeded are logged even when a later one failed: the working state

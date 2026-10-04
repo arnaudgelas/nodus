@@ -31,7 +31,7 @@ system library and arena validation. Raw records: `checkpoint-direct-load-result
 Rust transient heap falls about 77% for structural and 76% for hyper; load time falls
 about 95% in these synthetic runs. This is not a new large-real-dataset measurement.
 
-This is **not fully streaming load**: each file is still buffered for CRC verification,
+(Superseded: see `streaming-load.md`.) This was **not fully streaming load**: each file is still buffered for CRC verification,
 then decoded into Rust CSR vectors and copied into the arena. The invariant checker also
 materializes a pair vector when visiting an arena. Dense `Ap` remains proportional to row
 capacity. Identified reconstruction and removing these remaining buffers are deferred.
