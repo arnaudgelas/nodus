@@ -356,6 +356,7 @@ fn regression_failed_append_poisons_the_handle() {
     let cfg = LogConfig::default();
     let mut log = Log::open(&dir, cfg).unwrap();
     log.append_transaction(1, &[b"a".to_vec()]).unwrap();
+    log.append(&Record::begin(2)).unwrap();
     fault::install(Some(Plan { crash_at: 0, tear: Tear::Half }));
     assert!(log.append(&Record::data(2, vec![5; 30])).is_err());
     fault::install(None);

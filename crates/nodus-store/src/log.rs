@@ -7,7 +7,7 @@
 use crate::log_io;
 use crate::record::{Record, RecordKind};
 use crate::segment::{list_segments, open_segment_with_path, scan_file, ScanResult};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,6 +47,7 @@ pub struct Log {
     /// would land behind it where replay never looks), so the handle refuses further
     /// appends; reopening truncates the tail back to the last commit.
     poisoned: bool,
+    transactions: TransactionState,
 }
 
 impl Log {
@@ -64,9 +65,16 @@ impl Log {
     pub fn open(dir: impl AsRef<Path>, config: LogConfig) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         let existing = list_segments(&dir)?;
+        validate_segment_sequence(&existing)?;
+        // Validate one segment at a time; opening must not materialize the entire log.
+        let mut transactions = TransactionState::default();
         if let Some((_, earlier)) = existing.split_last() {
             for (index, path) in earlier {
-                if scan_file(path)?.torn.is_some() {
+                let scan = scan_file(path)?;
+                for record in &scan.records {
+                    transactions.accept(record)?;
+                }
+                if scan.torn.is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("log segment {index} is corrupt but is not the last segment"),
@@ -79,9 +87,23 @@ impl Log {
         let len = current_file.metadata()?.len();
         let scan = scan_file(&current_path)?;
         let keep = scan.last_commit_end as u64;
+        // Reject logical corruption before repairing the tail. EOF may still leave an
+        // incomplete transaction, as with an interrupted append.
+        let mut validated = transactions.clone();
+        for record in &scan.records {
+            validated.accept(record)?;
+        }
         if keep < len {
             log_io::truncate(&current_path, keep)?;
             log_io::fsync_path(&current_path)?;
+        }
+        let mut offset = 0u64;
+        for record in &scan.records {
+            offset += record.encode().len() as u64;
+            if offset > keep {
+                break;
+            }
+            transactions.accept(record)?;
         }
         Ok(Log {
             dir,
@@ -91,6 +113,7 @@ impl Log {
             current_path,
             current_size: keep.min(len),
             poisoned: false,
+            transactions,
         })
     }
 
@@ -112,10 +135,18 @@ impl Log {
     /// A record is never split across two segment files: rollover is checked *before*
     /// writing, based on the current segment's size so far, not the size it would become.
     ///
+    /// Begin IDs and Commit IDs must each strictly increase; gaps and interleaving are
+    /// supported. The latest uncommitted Begin may restart after a crash. Data/Commit
+    /// must reference an open Begin. Invalid framing returns
+    /// `InvalidData` before writing and leaves the handle usable.
     /// On any I/O error the handle is poisoned (see [`Log::open`]) and every later append
     /// fails until the log is reopened.
     pub fn append(&mut self, record: &Record) -> io::Result<()> {
-        self.append_bytes(&record.encode())
+        let mut next = self.transactions.clone();
+        next.accept(record)?;
+        self.append_bytes(&record.encode())?;
+        self.transactions = next;
+        Ok(())
     }
 
     /// Convenience for appending a whole transaction (`Begin`, then one `Data` record per
@@ -137,15 +168,20 @@ impl Log {
     /// visible transactions are always a prefix of `txns`, and none is visible unless it is
     /// whole.
     pub fn append_group(&mut self, txns: &[(u64, Vec<Vec<u8>>)]) -> io::Result<()> {
+        let mut next = self.transactions.clone();
         let mut buf = Vec::new();
         for (txn_id, payloads) in txns {
+            next.accept(&Record::begin(*txn_id))?;
             buf.extend_from_slice(&Record::begin(*txn_id).encode());
             for payload in payloads {
                 buf.extend_from_slice(&Record::data(*txn_id, payload.clone()).encode());
             }
+            next.accept(&Record::commit(*txn_id))?;
             buf.extend_from_slice(&Record::commit(*txn_id).encode());
         }
-        self.append_bytes(&buf)
+        self.append_bytes(&buf)?;
+        self.transactions = next;
+        Ok(())
     }
 
     fn append_bytes(&mut self, encoded: &[u8]) -> io::Result<()> {
@@ -226,16 +262,13 @@ pub struct ReplayResult {
 /// written, and those records are dropped here, not handed to the caller.
 pub fn replay(dir: &Path) -> io::Result<ReplayResult> {
     let segments = list_segments(dir)?;
+    validate_segment_sequence(&segments)?;
     let mut raw_records = Vec::new();
     let mut raw_valid_record_count = 0;
     let mut torn_segment = None;
 
     for (_, path) in &segments {
-        let ScanResult {
-            records,
-            torn,
-            ..
-        } = scan_file(path)?;
+        let ScanResult { records, torn, .. } = scan_file(path)?;
         let in_segment = records.len();
         raw_valid_record_count += in_segment;
         raw_records.extend(records);
@@ -249,7 +282,7 @@ pub fn replay(dir: &Path) -> io::Result<ReplayResult> {
         }
     }
 
-    let records = truncate_to_last_commit(raw_records);
+    let records = truncate_to_last_commit(raw_records)?;
 
     Ok(ReplayResult {
         records,
@@ -258,40 +291,89 @@ pub fn replay(dir: &Path) -> io::Result<ReplayResult> {
     })
 }
 
-/// Drops any records belonging to a transaction that never reached a `Commit` record.
-///
-/// Transactions may interleave in principle (the format has no rule against it), so this
-/// tracks each open transaction's buffered records by `txn_id` independently and only
-/// moves a transaction's records into the committed output once its `Commit` is seen.
-/// `Data`/`Commit` records with no matching open `Begin` are dropped as malformed rather
-/// than guessed at — `05-persistence.md` §3 already guarantees "constraints are validated
-/// before logging", so a well-behaved writer never produces one; seeing one only happens
-/// via a torn `Begin` that still coincidentally passed its own CRC, which
-/// [`crate::segment::scan_bytes`] would in practice have already caught upstream.
-fn truncate_to_last_commit(records: Vec<Record>) -> Vec<Record> {
-    let mut open: HashMap<u64, Vec<Record>> = HashMap::new();
-    let mut committed: Vec<Record> = Vec::new();
+/// Existing logs start at segment 1 and have no pruning protocol. Missing leading or
+/// interior segments therefore indicate corruption; a missing final segment cannot be
+/// detected without a separately durable manifest.
+fn validate_segment_sequence(segments: &[(u64, PathBuf)]) -> io::Result<()> {
+    for (offset, (index, _)) in segments.iter().enumerate() {
+        if *index != offset as u64 + 1 {
+            return Err(invalid_log("missing or out-of-order log segment"));
+        }
+    }
+    Ok(())
+}
 
+fn invalid_log(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// IDs may have gaps and transactions may interleave, but both Begin and Commit IDs
+/// must increase (except a restart of the latest uncommitted Begin). This also makes
+/// the checkpoint transaction watermark safe.
+/// A dangling transaction at EOF is allowed; malformed framing is not a torn write.
+#[derive(Clone, Default)]
+struct TransactionState {
+    last_begin: Option<u64>,
+    last_commit: Option<u64>,
+    open: HashSet<u64>,
+}
+
+impl TransactionState {
+    fn accept(&mut self, record: &Record) -> io::Result<()> {
+        match record.kind {
+            RecordKind::Begin => {
+                let retry = self.last_begin == Some(record.txn_id)
+                    && self.open.contains(&record.txn_id)
+                    && self.last_commit.is_none_or(|id| record.txn_id > id);
+                if self.last_begin.is_some_and(|id| record.txn_id <= id) && !retry {
+                    return Err(invalid_log("transaction Begin IDs must increase unless retrying the latest uncommitted transaction"));
+                }
+                self.last_begin = Some(record.txn_id);
+                self.open.insert(record.txn_id);
+                Ok(())
+            }
+            RecordKind::Data => {
+                if !self.open.contains(&record.txn_id) {
+                    return Err(invalid_log("Data without an open transaction"));
+                }
+                Ok(())
+            }
+            RecordKind::Commit => {
+                if self.last_commit.is_some_and(|id| record.txn_id <= id) {
+                    return Err(invalid_log("transaction Commit IDs must strictly increase"));
+                }
+                if !self.open.remove(&record.txn_id) {
+                    return Err(invalid_log("Commit without an open transaction"));
+                }
+                self.last_commit = Some(record.txn_id);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Returns only whole transactions; rejects duplicate/reordered IDs and invalid framing.
+fn truncate_to_last_commit(records: Vec<Record>) -> io::Result<Vec<Record>> {
+    let mut state = TransactionState::default();
+    let mut committed = Vec::new();
+    let mut open: HashMap<u64, Vec<Record>> = HashMap::new();
     for record in records {
+        state.accept(&record)?;
         match record.kind {
             RecordKind::Begin => {
                 open.insert(record.txn_id, vec![record]);
             }
             RecordKind::Data => {
-                if let Some(buf) = open.get_mut(&record.txn_id) {
-                    buf.push(record);
-                }
+                open.get_mut(&record.txn_id).unwrap().push(record);
             }
             RecordKind::Commit => {
-                if let Some(mut buf) = open.remove(&record.txn_id) {
-                    buf.push(record);
-                    committed.extend(buf);
-                }
+                let mut buf = open.remove(&record.txn_id).unwrap();
+                buf.push(record);
+                committed.extend(buf);
             }
         }
     }
-
-    committed
+    Ok(committed)
 }
 
 #[cfg(test)]
@@ -319,7 +401,10 @@ mod tests {
             .filter(|r| r.kind == RecordKind::Data)
             .map(|r| r.body.as_slice())
             .collect();
-        assert_eq!(bodies, vec![b"a".as_slice(), b"b".as_slice(), b"c".as_slice()]);
+        assert_eq!(
+            bodies,
+            vec![b"a".as_slice(), b"b".as_slice(), b"c".as_slice()]
+        );
     }
 
     #[test]
@@ -355,7 +440,10 @@ mod tests {
             segments.len() > 1,
             "expected rollover to produce multiple segments, got {segments:?}"
         );
-        assert_eq!(segments[0].1.file_name().unwrap(), segment_file_name(1).as_str());
+        assert_eq!(
+            segments[0].1.file_name().unwrap(),
+            segment_file_name(1).as_str()
+        );
 
         // And nothing was lost or duplicated across the rollover.
         let result = replay(&dir).unwrap();
@@ -368,8 +456,7 @@ mod tests {
         let dir = temp_dir();
         {
             let mut log = Log::open(&dir, LogConfig::default()).unwrap();
-            log.append_transaction(1, &[b"committed".to_vec()])
-                .unwrap();
+            log.append_transaction(1, &[b"committed".to_vec()]).unwrap();
             // Simulate a crash mid-transaction: Begin + Data written and fsync'd, but the
             // process dies before the Commit record is appended.
             log.append(&Record::begin(2)).unwrap();
@@ -378,13 +465,13 @@ mod tests {
         }
 
         let result = replay(&dir).unwrap();
-        assert!(result.torn_segment.is_none(), "records were individually valid");
+        assert!(
+            result.torn_segment.is_none(),
+            "records were individually valid"
+        );
         // Only txn 1's begin+data+commit should survive; txn 2's begin+data are dropped.
         assert_eq!(result.records.len(), 3);
-        assert!(result
-            .records
-            .iter()
-            .all(|r| r.txn_id == 1));
+        assert!(result.records.iter().all(|r| r.txn_id == 1));
     }
 
     #[test]
@@ -407,10 +494,7 @@ mod tests {
         let result = replay(&dir).unwrap();
         assert!(result.torn_segment.is_some());
         let torn = result.torn_segment.unwrap();
-        assert_eq!(
-            torn.reason,
-            crate::record::TornReason::ChecksumMismatch
-        );
+        assert_eq!(torn.reason, crate::record::TornReason::ChecksumMismatch);
         // The first transaction, written entirely before the corruption, must still come
         // back intact -- corruption must not discard everything.
         assert_eq!(result.records.len(), 3);
@@ -437,6 +521,140 @@ mod tests {
         assert!(result.torn_segment.is_some());
         assert_eq!(result.records.len(), 3);
         assert_eq!(result.records[0].txn_id, 1);
+    }
+
+    fn assert_corrupt_directory(dir: &Path) {
+        let before: Vec<_> = list_segments(dir)
+            .unwrap()
+            .iter()
+            .map(|(_, path)| std::fs::read(path).unwrap())
+            .collect();
+        assert_eq!(replay(dir).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            Log::open(dir, LogConfig::default()).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let after: Vec<_> = list_segments(dir)
+            .unwrap()
+            .iter()
+            .map(|(_, path)| std::fs::read(path).unwrap())
+            .collect();
+        assert_eq!(before, after, "open must not repair logical corruption");
+    }
+
+    #[test]
+    fn duplicate_deleted_and_swapped_segments_are_rejected() {
+        for mutation in 0..5 {
+            let dir = temp_dir();
+            let mut log = Log::open(
+                &dir,
+                LogConfig {
+                    segment_size_threshold: 40,
+                },
+            )
+            .unwrap();
+            for id in 1..=3 {
+                log.append_group(&[(id, vec![vec![id as u8]])]).unwrap();
+            }
+            drop(log);
+            let segments = list_segments(&dir).unwrap();
+            match mutation {
+                0 => {
+                    std::fs::copy(&segments[0].1, dir.join(segment_file_name(4))).unwrap();
+                }
+                1 => {
+                    std::fs::remove_file(&segments[1].1).unwrap();
+                }
+                2 => {
+                    std::fs::remove_file(&segments[0].1).unwrap();
+                }
+                3 => {
+                    let first = std::fs::read(&segments[0].1).unwrap();
+                    let last = std::fs::read(&segments[2].1).unwrap();
+                    std::fs::write(&segments[0].1, last).unwrap();
+                    std::fs::write(&segments[2].1, first).unwrap();
+                }
+                _ => {
+                    let mut bytes = std::fs::read(&segments[2].1).unwrap();
+                    bytes.extend_from_within(..);
+                    std::fs::write(&segments[2].1, bytes).unwrap();
+                }
+            }
+            assert_corrupt_directory(&dir);
+        }
+    }
+
+    #[test]
+    fn malformed_framing_and_nonmonotonic_ids_are_rejected() {
+        let cases = [
+            vec![Record::begin(1), Record::commit(1), Record::begin(1)],
+            vec![Record::begin(2), Record::commit(2), Record::begin(1)],
+            vec![Record::data(1, vec![])],
+            vec![Record::commit(1)],
+            vec![
+                Record::begin(1),
+                Record::begin(2),
+                Record::commit(2),
+                Record::commit(1),
+            ],
+        ];
+        for records in cases {
+            let dir = temp_dir();
+            let bytes: Vec<_> = records.iter().flat_map(Record::encode).collect();
+            std::fs::write(dir.join(segment_file_name(1)), bytes).unwrap();
+            assert_corrupt_directory(&dir);
+        }
+    }
+
+    #[test]
+    fn interleaved_transactions_and_id_gaps_remain_supported() {
+        let dir = temp_dir();
+        let mut log = Log::open(
+            &dir,
+            LogConfig {
+                segment_size_threshold: 1,
+            },
+        )
+        .unwrap();
+        for record in [
+            Record::begin(0),
+            Record::begin(10),
+            Record::data(10, vec![10]),
+            Record::data(0, vec![0]),
+            Record::commit(0),
+            Record::commit(10),
+        ] {
+            log.append(&record).unwrap();
+        }
+        drop(log);
+        assert_eq!(replay(&dir).unwrap().records.len(), 6);
+        let mut log = Log::open(&dir, LogConfig::default()).unwrap();
+        let before = std::fs::metadata(list_segments(&dir).unwrap().last().unwrap().1.clone())
+            .unwrap()
+            .len();
+        assert_eq!(
+            log.append_transaction(10, &[]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            std::fs::metadata(list_segments(&dir).unwrap().last().unwrap().1.clone())
+                .unwrap()
+                .len(),
+            before
+        );
+        assert_eq!(
+            log.append_group(&[(20, vec![]), (20, vec![])])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            replay(&dir).unwrap().records.len(),
+            6,
+            "invalid groups write no prefix"
+        );
+        log.append_group(&[(20, vec![]), (30, vec![])]).unwrap();
+        assert_eq!(replay(&dir).unwrap().records.len(), 10);
     }
 
     // ---- property-style test: many records across multiple segments, fixed-seed LCG ----

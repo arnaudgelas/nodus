@@ -19,6 +19,7 @@ Branch `lane/log-crash` (from `lane/durability`). Scope: `crates/nodus-store`, `
 `RecoveryPlan::torn_segment` is None when the log came through `Log::open` (it already truncated). One existing recovery test was adjusted to damage the log after open.
 
 ## Open
-- No segment header/sequence/txn_id-monotonic check: a duplicated segment replays twice (fuzz accepts it; documented).
+- A missing final segment remains undetectable without a durable segment manifest; there is no segment pruning protocol.
+- Logical corruption is now rejected: gaps in segment filenames, repeated/decreasing committed IDs, invalid Begin ordering (with restart of the latest uncommitted transaction preserved), and orphan Data/Commit. Interleaving and ID gaps remain supported. Group mutation fuzz now explicitly requires duplicate, reordered and missing leading/interior group segments to fail. Writer validation rejects invalid input before writing.
 - Torn earlier segment makes `open` fail (no repair path).
 - Simulated crashes only; the crash matrices take ~40 s in debug on a loaded box (real F_FULLFSYNC per step).

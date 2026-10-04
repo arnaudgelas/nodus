@@ -301,10 +301,17 @@ kept appending behind a partial record); a failed rollover no longer skips a seg
 
 **Limits, stated plainly.** Crashes are simulated (an injected error plus a post-hoc mutation
 of the files), not `kill -9` of a real process and not a real power cut; a disk that lies about
-fsync is out of scope. The log has no segment header, sequence number or `txn_id` monotonicity
-check, so a *duplicated* or reordered segment is accepted as valid data (its transactions
-replay twice); detecting that is open work. A torn tail in an earlier segment makes `open`
-fail rather than repair. `RecoveryPlan::torn_segment` is only populated when damage appears
+fsync is out of scope. Replay and open reject missing leading/interior segment filenames,
+invalid transaction framing, and repeated/decreasing Begin or Commit transaction IDs with
+`InvalidData`; open validates before truncating. IDs may have gaps (including a first ID of
+zero), and transactions may interleave provided Begin and Commit IDs each increase. The
+latest still-uncommitted Begin may repeat to restart after a crash across a segment boundary;
+its old uncommitted buffer is discarded. Append
+also validates this contract before writing; group append validates the entire group first.
+No format change or segment header is required. Without a durable segment manifest, deleting
+the final segment or duplicating a data-only uncommitted tail cannot always be distinguished
+from a shorter valid log or an ordinary uncommitted tail. A torn tail in an earlier segment
+makes `open` fail rather than repair. `RecoveryPlan::torn_segment` is only populated when damage appears
 after `open`, because `open` already truncated the tail.
 
 ## 4. v1: recovery (D-26) — v1 design

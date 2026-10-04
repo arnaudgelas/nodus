@@ -65,7 +65,9 @@ fn temp_dir() -> PathBuf {
 }
 
 fn payloads(seed: u8, n: usize) -> Vec<Vec<u8>> {
-    (0..n).map(|i| vec![seed.wrapping_add(i as u8); 3 + i * 2]).collect()
+    (0..n)
+        .map(|i| vec![seed.wrapping_add(i as u8); 3 + i * 2])
+        .collect()
 }
 
 /// A corpus: segment bytes by index, the ground-truth transactions, and for each the
@@ -79,7 +81,13 @@ struct Corpus {
 
 fn build(name: &'static str, threshold: u64, group: bool, dangling: bool) -> Corpus {
     let dir = temp_dir();
-    let mut log = Log::open(&dir, LogConfig { segment_size_threshold: threshold }).unwrap();
+    let mut log = Log::open(
+        &dir,
+        LogConfig {
+            segment_size_threshold: threshold,
+        },
+    )
+    .unwrap();
     let mut txns = Vec::new();
     let mut commit_end = Vec::new();
     let last = |dir: &Path| {
@@ -88,7 +96,9 @@ fn build(name: &'static str, threshold: u64, group: bool, dangling: bool) -> Cor
     };
     if group {
         for g in 0..4u64 {
-            let batch: Vec<Txn> = (0..3).map(|j| (g * 3 + j + 1, payloads((g * 3 + j) as u8, 2))).collect();
+            let batch: Vec<Txn> = (0..3)
+                .map(|j| (g * 3 + j + 1, payloads((g * 3 + j) as u8, 2)))
+                .collect();
             log.append_group(&batch).unwrap();
             // all txns of a group commit inside the same fsync; offsets of each commit inside
             // the group are recovered below by scanning.
@@ -104,7 +114,8 @@ fn build(name: &'static str, threshold: u64, group: bool, dangling: bool) -> Cor
     }
     if dangling {
         log.append(&Record::begin(500)).unwrap();
-        log.append(&Record::data(500, b"uncommitted".to_vec())).unwrap();
+        log.append(&Record::data(500, b"uncommitted".to_vec()))
+            .unwrap();
     }
     drop(log);
     let mut segs = BTreeMap::new();
@@ -142,7 +153,12 @@ fn build(name: &'static str, threshold: u64, group: bool, dangling: bool) -> Cor
         }
     }
     let _ = fs::remove_dir_all(&dir);
-    Corpus { name, segs, txns, commit_end }
+    Corpus {
+        name,
+        segs,
+        txns,
+        commit_end,
+    }
 }
 
 fn corpora() -> Vec<Corpus> {
@@ -217,7 +233,12 @@ fn check_dir(segs: &BTreeMap<u64, Vec<u8>>, dir: &Path, tag: &str, full: bool) -
     if !full {
         return vis;
     }
-    match Log::open(dir, LogConfig { segment_size_threshold: 70 }) {
+    match Log::open(
+        dir,
+        LogConfig {
+            segment_size_threshold: 70,
+        },
+    ) {
         Err(_) => {}
         Ok(mut log) => {
             let r = nodus_store::log::replay(dir).expect("replay after a successful open");
@@ -240,10 +261,17 @@ fn check_dir(segs: &BTreeMap<u64, Vec<u8>>, dir: &Path, tag: &str, full: bool) -
             log.append_transaction(new.0, &new.1).unwrap();
             let again = parse(&nodus_store::log::replay(dir).unwrap().records);
             assert_eq!(again.last(), Some(&new), "{tag}: appended txn not visible");
-            assert_eq!(&again[..again.len() - 1], &after[..], "{tag}: append disturbed prior txns");
+            assert_eq!(
+                &again[..again.len() - 1],
+                &after[..],
+                "{tag}: append disturbed prior txns"
+            );
         }
     }
-    assert!(started.elapsed() < Duration::from_secs(5), "{tag}: too slow");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{tag}: too slow"
+    );
     vis
 }
 
@@ -414,7 +442,17 @@ fn mutate(c: &Corpus, kind: usize, rng: &mut Rng) -> (BTreeMap<u64, Vec<u8>>, &'
             }
             let at = offs[rng.below(offs.len())];
             if at + 4 <= b.len() {
-                let v = [0u32, 1, 4, 5, 13, 0xFFFF_FFFF, 0x7FFF_FFFF, 1 << 31, 1 << 20][rng.below(9)];
+                let v = [
+                    0u32,
+                    1,
+                    4,
+                    5,
+                    13,
+                    0xFFFF_FFFF,
+                    0x7FFF_FFFF,
+                    1 << 31,
+                    1 << 20,
+                ][rng.below(9)];
                 b[at..at + 4].copy_from_slice(&v.to_le_bytes());
             }
             (segs, "length-field")
@@ -456,6 +494,34 @@ fn seeded_mutation_sweep() {
 }
 
 #[test]
+fn duplicated_reordered_and_missing_group_segments_are_corruption() {
+    let c = build("group-integrity", 150, true, false);
+    assert!(c.segs.len() > 2);
+    for kind in [4, 5, 10] {
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let (segs, name) = mutate(&c, kind, &mut rng);
+            let tag = format!("{} {name} seed={seed}", c.name);
+            assert!(
+                run_case(&c, segs, &tag, true).is_none(),
+                "{tag}: corruption accepted"
+            );
+        }
+    }
+    // Removing the last segment is indistinguishable from a shorter valid log without a
+    // durable segment manifest. Missing leading/interior segments must be detected.
+    for &index in c.segs.keys().take(c.segs.len() - 1) {
+        let mut segs = c.segs.clone();
+        segs.remove(&index);
+        let tag = format!("{} missing={index}", c.name);
+        assert!(
+            run_case(&c, segs, &tag, true).is_none(),
+            "{tag}: missing segment accepted"
+        );
+    }
+}
+
+#[test]
 fn second_open_after_truncation_is_a_no_op() {
     // Truncate-then-reopen is idempotent: opening twice leaves identical bytes.
     for c in corpora() {
@@ -467,7 +533,11 @@ fn second_open_after_truncation_is_a_no_op() {
             guarded(&tag, || {
                 if Log::open(&dir, LogConfig::default()).is_ok() {
                     let snap = |d: &Path| -> Vec<Vec<u8>> {
-                        list_segments(d).unwrap().into_iter().map(|(_, p)| fs::read(p).unwrap()).collect()
+                        list_segments(d)
+                            .unwrap()
+                            .into_iter()
+                            .map(|(_, p)| fs::read(p).unwrap())
+                            .collect()
                     };
                     let a = snap(&dir);
                     drop(Log::open(&dir, LogConfig::default()).unwrap());
