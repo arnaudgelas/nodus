@@ -1,0 +1,33 @@
+onehop source=erdos_renyi vertices=100000 edges=600000 calls=400 old_us=0.55 new_us=0.10 new_fresh_us=0.31 reset_only_us=0.20 ratio_old_over_new=5.35 mean_result=6.0
+onehop-deeper kind=3_hop calls=50 old_us=23.8 new_us=2.8 ratio_old_over_new=8.57 mean_result=259
+onehop-deeper kind=unbounded calls=8 old_us=31430.1 new_us=4796.6 ratio_old_over_new=6.55 mean_result=99775
+onehop source=erdos_renyi vertices=300000 edges=1800000 calls=400 old_us=0.62 new_us=0.11 new_fresh_us=0.29 reset_only_us=0.42 ratio_old_over_new=5.57 mean_result=6.1
+onehop-deeper kind=3_hop calls=50 old_us=24.5 new_us=2.7 ratio_old_over_new=8.98 mean_result=263
+onehop-deeper kind=unbounded calls=8 old_us=122100.2 new_us=19816.5 ratio_old_over_new=6.16 mean_result=299232
+onehop source=erdos_renyi vertices=1000000 edges=6000000 calls=400 old_us=0.53 new_us=0.09 new_fresh_us=0.26 reset_only_us=0.91 ratio_old_over_new=5.72 mean_result=5.9
+onehop-deeper kind=3_hop calls=50 old_us=24.7 new_us=2.8 ratio_old_over_new=8.88 mean_result=276
+onehop-deeper kind=unbounded calls=8 old_us=550151.2 new_us=125535.3 ratio_old_over_new=4.38 mean_result=997405
+onehop source=erdos_renyi vertices=3000000 edges=18000000 calls=400 old_us=0.57 new_us=0.10 new_fresh_us=0.30 reset_only_us=3.03 ratio_old_over_new=5.50 mean_result=6.0
+onehop-deeper kind=3_hop calls=50 old_us=23.7 new_us=2.6 ratio_old_over_new=9.15 mean_result=250
+onehop-deeper kind=unbounded calls=8 old_us=2110960.2 new_us=489014.6 ratio_old_over_new=4.32 mean_result=2992536
+onehop source=erdos_renyi vertices=5000000 edges=30000000 calls=400 old_us=0.53 new_us=0.09 new_fresh_us=0.30 reset_only_us=4.69 ratio_old_over_new=5.66 mean_result=6.0
+onehop-deeper kind=3_hop calls=50 old_us=25.7 new_us=2.9 ratio_old_over_new=8.90 mean_result=265
+onehop-deeper kind=unbounded calls=8 old_us=3980065.9 new_us=850374.5 ratio_old_over_new=4.68 mean_result=4987545
+onehop source=erdos_renyi vertices=875713 edges=5105039 calls=400 old_us=0.54 new_us=0.10 new_fresh_us=0.30 reset_only_us=0.80 ratio_old_over_new=5.54 mean_result=5.8
+onehop-deeper kind=3_hop calls=50 old_us=24.4 new_us=2.6 ratio_old_over_new=9.52 mean_result=258
+onehop-deeper kind=unbounded calls=8 old_us=442104.9 new_us=102324.1 ratio_old_over_new=4.32 mean_result=873000
+onehop source=file:/Users/arnaud/dev/nodus/.claude/worktrees/lane-bench/data/real/ca-GrQc.txt vertices=5242 edges=28968 calls=400 old_us=0.57 new_us=0.11 new_fresh_us=0.26 reset_only_us=0.01 ratio_old_over_new=5.16 mean_result=5.5
+onehop-deeper kind=3_hop calls=50 old_us=15.4 new_us=1.7 ratio_old_over_new=9.21 mean_result=125
+onehop-deeper kind=unbounded calls=8 old_us=946.4 new_us=136.4 ratio_old_over_new=6.94 mean_result=3638
+onehop source=file:/Users/arnaud/dev/nodus/.claude/worktrees/lane-bench/data/real/soc-Epinions1.txt vertices=75879 edges=508837 calls=400 old_us=0.65 new_us=0.11 new_fresh_us=0.30 reset_only_us=0.16 ratio_old_over_new=5.96 mean_result=7.9
+onehop-deeper kind=3_hop calls=50 old_us=594.0 new_us=58.9 ratio_old_over_new=10.08 mean_result=4139
+onehop-deeper kind=unbounded calls=8 old_us=11507.8 new_us=1650.8 ratio_old_over_new=6.97 mean_result=41716
+onehop source=file:/Users/arnaud/dev/nodus/.claude/worktrees/lane-bench/data/real/web-Google.txt vertices=875713 edges=5105039 calls=400 old_us=0.66 new_us=0.10 new_fresh_us=0.26 reset_only_us=0.80 ratio_old_over_new=6.61 mean_result=5.7
+onehop-deeper kind=3_hop calls=50 old_us=18.0 new_us=2.1 ratio_old_over_new=8.44 mean_result=154
+onehop-deeper kind=unbounded calls=8 old_us=191070.8 new_us=30650.2 ratio_old_over_new=6.23 mean_result=525435
+onehop source=file:/Users/arnaud/dev/nodus/.claude/worktrees/lane-bench/data/real/roadNet-CA/roadNet-CA.mtx vertices=1971281 edges=5533214 calls=400 old_us=0.36 new_us=0.09 new_fresh_us=0.22 reset_only_us=1.97 ratio_old_over_new=3.95 mean_result=2.8
+onehop-deeper kind=3_hop calls=50 old_us=2.2 new_us=0.6 ratio_old_over_new=3.77 mean_result=16
+onehop-deeper kind=unbounded calls=8 old_us=574142.3 new_us=83732.9 ratio_old_over_new=6.86 mean_result=1957026
+onehop source=file:/Users/arnaud/dev/nodus/.claude/worktrees/lane-bench/data/real/soc-LiveJournal1.txt vertices=4847571 edges=68475391 calls=400 old_us=1.08 new_us=0.16 new_fresh_us=0.39 reset_only_us=4.49 ratio_old_over_new=6.95 mean_result=14.8
+onehop-deeper kind=3_hop calls=50 old_us=3826.8 new_us=484.7 ratio_old_over_new=7.89 mean_result=28830
+onehop-deeper kind=unbounded calls=8 old_us=3120297.1 new_us=441847.6 ratio_old_over_new=7.06 mean_result=3300260

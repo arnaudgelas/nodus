@@ -148,6 +148,64 @@ pub fn traversal(snap: &Snapshot, calls: u32, depth: Depth) -> Pair {
     }
 }
 
+/// Result of [`one_hop_probe`], all in microseconds per call.
+#[derive(Debug, Clone, Copy)]
+pub struct OneHopProbe {
+    /// `nodus_core::k_hop(.., 1)`.
+    pub old_us: f64,
+    /// `frontier::k_hop_slots(.., 1)` with a reused `Scratch`, ids materialised.
+    pub new_us: f64,
+    /// Same with a fresh `Scratch` per call (what `Query::expand` does).
+    pub fresh_us: f64,
+    /// A bare zero-fill of two `cap/64`-word vectors (the per-call mask reset's size).
+    pub reset_us: f64,
+    /// Mean result size.
+    pub size: f64,
+}
+
+/// Times the 1-hop path both ways at one scale; see `docs/lane-notes/one-hop-regression.md`.
+pub fn one_hop_probe(snap: &Snapshot, calls: u32) -> OneHopProbe {
+    let rel = snap.structural(REL).expect("structural relation");
+    let verts = snap.vertex_allocator();
+    let n = verts.gens().len() as u64;
+    let ps = probes(n, calls);
+    let exp = Expander::structural(rel, Direction::Forward, snap.guard()).expect("expander");
+    let exps = std::slice::from_ref(&exp);
+    let mut scratch = Scratch::new();
+    let old = |p: u64| nodus_core::k_hop(rel, verts, &[verts.id_from_index(p)], 1, Direction::Forward).expect("k_hop").len();
+    let new = |p: u64, sc: &mut Scratch| {
+        frontier::ids_of(verts, &frontier::k_hop_slots(exps, verts, &[p], 1, sc).expect("k_hop_slots")).len()
+    };
+    for &p in &ps {
+        std::hint::black_box(old(p));
+        std::hint::black_box(new(p, &mut scratch));
+    }
+    let time = |f: &mut dyn FnMut(u64) -> usize| {
+        let t = Instant::now();
+        let mut sz = 0usize;
+        for &p in &ps {
+            sz += std::hint::black_box(f(p));
+        }
+        (t.elapsed().as_secs_f64() * 1e6 / ps.len() as f64, sz as f64 / ps.len() as f64)
+    };
+    let (old_us, size) = time(&mut |p| old(p));
+    let (new_us, _) = time(&mut |p| new(p, &mut scratch));
+    let (fresh_us, _) = time(&mut |p| new(p, &mut Scratch::new()));
+    let words = (n as usize).div_ceil(64);
+    let mut a = vec![0u64; words];
+    let mut b = vec![0u64; words];
+    let (reset_us, _) = time(&mut |p| {
+        a.clear();
+        a.resize(words, 0);
+        b.clear();
+        b.resize(words, 0);
+        std::hint::black_box(&a);
+        std::hint::black_box(&b);
+        usize::from(p == u64::MAX)
+    });
+    OneHopProbe { old_us, new_us, fresh_us, reset_us, size }
+}
+
 /// T-085 §7's split, re-measured for the **new** traversal path.
 ///
 /// **Which topology baseline** is the whole question here, and the answer changed. §7's
