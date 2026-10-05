@@ -26,7 +26,7 @@ pub use id::{
     EdgeId, EdgeKind, EdgeSlotAllocator, Id, IdError, Slot, SlotAllocator, SlotReusePolicy, StaleId, VertexId,
     VertexKind, VertexSlotAllocator, MAX_GEN, MAX_SLOT,
 };
-pub use maintenance::{CompactionPlan, CompactionReport, Compactor, CompactorStats, SnapshotRegistry};
+pub use maintenance::{CompactionPlan, CompactionReport, Compactor, CompactorStats, CompactorWaker, SnapshotRegistry};
 pub use level::{CompactionPolicy, Level, LevelCsr, LevelValue, WorkingLevels};
 pub use relation::{
     CommitStats, EdgeIdRaw, IdentifiedRelation, IdentifiedRestore, PublishedIdentifiedRelation, PublishedStructuralRelation,

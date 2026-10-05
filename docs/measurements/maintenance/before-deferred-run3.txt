@@ -1,0 +1,6 @@
+maintenance: 1000000 edges / 100000 vertices, 400 commits x 1 edge(s), 20000 one-hop probes
+(main at 641fff0; recorded from the console, p50/p99/max us, total ms, 1hop ns, bg runs/applied/stale)
+every-commit (default)                  7731.0 17671.3 50676.9 3240.2  1 1 113.7  0/0/0
+tiered:4:4 (foreground)                  228.3 4427.8 6451.0 363.6  5 10 389.0  0/0/0
+deferred:8 + background full             219.6 24451.0 25036.1 1268.8  1 8 118.0  74/31/35
+deferred:8 + background tiered:4:2       220.7 24638.8 25194.5 1273.0  1 8 118.7  843/95/0
