@@ -1,0 +1,14 @@
+maintenance: 1000000 edges / 100000 vertices, 400 commits x 1 edge(s), 20000 one-hop probes
+configuration                           p50 us    p99 us     max us   total ms   lvls    max    1hop ns  bg(runs/applied/stale) fg-merge-commits
+every-commit (default)                  7890.8    8354.6     8880.9     3163.3      1      1      107.0  0/0/0  400
+tiered:4:4 (foreground)                  213.1     896.9     1113.7      121.8      5     10      347.8  0/0/0  113
+deferred:8 + background full             225.5     726.8      795.6      123.1      7      9      402.6  9/9/0  148
+deferred:8 + background tiered:4:2       215.8     718.6      767.2      110.0      8      9      410.4  51/65/0  76
+deferred:8 + bg full, 50 ms timer        207.0     750.0      870.4      114.1      7      8      379.5  1/1/0  77
+deferred:8 + bg full, 50 ms + wake       251.8     577.0      632.5      123.7      3      8      316.6  9/9/0  192
+
+slot churn: 10000 live vertices, 50 rounds x (1000 freed + 1000 minted); slots minted while pinned / after release / pending after
+immediate, no pin                   10000    10000        0
+immediate, reader pinned            10000    10000        0
+epoch-retired, no pin               11000    11000        0
+epoch-retired, reader pinned        60000    60000        0
