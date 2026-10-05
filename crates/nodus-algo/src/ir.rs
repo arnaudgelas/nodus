@@ -20,9 +20,11 @@ use nodus_core::traversal::{Direction, MaxHops};
 pub use nodus_core::columns::Value;
 
 /// A minimal predicate language for the "mask filter" operator (D-21's equality-mask case).
-/// Deliberately not a full expression language -- ordering/range comparisons, boolean
+/// Deliberately not a full expression language -- boolean
 /// combinators beyond what `.filter_mask` chaining already gives you, and anything
 /// resembling a text/query language are explicitly out of v0's scope (D-27, D-31 is v2).
+/// Ordered comparisons (`Lt/Le/Gt/Ge`) were added for the v2 text language; a range is two
+/// chained `filter_mask` calls.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Predicate {
     /// The column's value at this slot equals the given value.
@@ -34,6 +36,58 @@ pub enum Predicate {
     IsNull,
     /// The column has some value at this slot.
     IsNotNull,
+    /// Ordered `<`: the column's value is comparable with the target (see [`order_values`])
+    /// and strictly less. Null and incomparable pairs never match. Additive (GQL lane).
+    Lt(Value),
+    /// Ordered `<=`; see [`Predicate::Lt`].
+    Le(Value),
+    /// Ordered `>`; see [`Predicate::Lt`].
+    Gt(Value),
+    /// Ordered `>=`; see [`Predicate::Lt`].
+    Ge(Value),
+}
+
+/// Order of two non-null values: numbers (`I64`/`F64`, compared as numbers) against numbers,
+/// strings bytewise, timestamps against timestamps, booleans (`false < true`); everything
+/// else (mixed kinds, NaN, bytes, null) is incomparable (`None`).
+pub fn order_values(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::I64(x), Value::I64(y)) => Some(x.cmp(y)),
+        (Value::F64(x), Value::F64(y)) => x.partial_cmp(y),
+        (Value::I64(x), Value::F64(y)) => (*x as f64).partial_cmp(y),
+        (Value::F64(x), Value::I64(y)) => x.partial_cmp(&(*y as f64)),
+        (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
+        (Value::Timestamp(x), Value::Timestamp(y)) => Some(x.cmp(y)),
+        (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
+        _ => None,
+    }
+}
+
+/// Which ordered comparison a compiled predicate performs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+}
+
+impl CmpOp {
+    /// Whether an ordering of `value` relative to the target satisfies the operator.
+    #[inline]
+    pub fn accepts(self, o: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering::*;
+        match self {
+            CmpOp::Lt => o == Less,
+            CmpOp::Le => o != Greater,
+            CmpOp::Gt => o == Greater,
+            CmpOp::Ge => o != Less,
+        }
+    }
 }
 
 impl Predicate {
@@ -45,8 +99,16 @@ impl Predicate {
             Predicate::Ne(want) => value.is_some() && value != Some(want),
             Predicate::IsNull => value.is_none(),
             Predicate::IsNotNull => value.is_some(),
+            Predicate::Lt(t) => ord_matches(CmpOp::Lt, value, t),
+            Predicate::Le(t) => ord_matches(CmpOp::Le, value, t),
+            Predicate::Gt(t) => ord_matches(CmpOp::Gt, value, t),
+            Predicate::Ge(t) => ord_matches(CmpOp::Ge, value, t),
         }
     }
+}
+
+fn ord_matches(op: CmpOp, value: Option<&Value>, target: &Value) -> bool {
+    value.and_then(|v| order_values(v, target)).is_some_and(|o| op.accepts(o))
 }
 
 /// Which of D-13''s two co-membership forms to run.

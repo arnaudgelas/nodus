@@ -43,7 +43,7 @@ use nodus_core::id::{Slot, VertexId, VertexSlotAllocator};
 use nodus_core::snapshot::Snapshot;
 
 use crate::error::{QueryError, Result};
-use crate::ir::Predicate;
+use crate::ir::{CmpOp, Predicate};
 use crate::query::Row;
 
 /// A column-major batch of gathered property values: `columns[j]` holds one entry per
@@ -185,6 +185,13 @@ pub enum CompiledPredicate {
     IsNull,
     /// Not null.
     IsNotNull,
+    /// Ordered comparison against an `i64` target (integer entries compare as integers, float
+    /// entries as numbers; anything else never matches).
+    OrdI64(CmpOp, i64),
+    /// Ordered comparison against an `f64` target.
+    OrdF64(CmpOp, f64),
+    /// Ordered comparison against a string target (bytewise).
+    OrdStr(CmpOp, String),
     /// Anything else (`Bytes`/`Timestamp`/`Null` targets): fall back to `Predicate::matches`,
     /// which is still correct, just not specialised.
     General(Predicate),
@@ -203,6 +210,10 @@ impl CompiledPredicate {
                 Value::String(s) => CompiledPredicate::EqStr(s.clone()),
                 _ => CompiledPredicate::General(p.clone()),
             },
+            Predicate::Lt(v) => Self::compile_ord(CmpOp::Lt, v, p),
+            Predicate::Le(v) => Self::compile_ord(CmpOp::Le, v, p),
+            Predicate::Gt(v) => Self::compile_ord(CmpOp::Gt, v, p),
+            Predicate::Ge(v) => Self::compile_ord(CmpOp::Ge, v, p),
             Predicate::Ne(v) => match v {
                 Value::I64(x) => CompiledPredicate::NeI64(*x),
                 Value::Bool(x) => CompiledPredicate::NeBool(*x),
@@ -210,6 +221,15 @@ impl CompiledPredicate {
                 Value::String(s) => CompiledPredicate::NeStr(s.clone()),
                 _ => CompiledPredicate::General(p.clone()),
             },
+        }
+    }
+
+    fn compile_ord(op: CmpOp, target: &Value, p: &Predicate) -> Self {
+        match target {
+            Value::I64(x) => CompiledPredicate::OrdI64(op, *x),
+            Value::F64(x) => CompiledPredicate::OrdF64(op, *x),
+            Value::String(s) => CompiledPredicate::OrdStr(op, s.clone()),
+            _ => CompiledPredicate::General(p.clone()),
         }
     }
 
@@ -244,6 +264,20 @@ impl CompiledPredicate {
                 None => false,
                 Some(Value::String(v)) => v != s,
                 Some(_) => true,
+            },
+            CompiledPredicate::OrdI64(op, x) => match value {
+                Some(Value::I64(v)) => op.accepts(v.cmp(x)),
+                Some(Value::F64(v)) => (*v).partial_cmp(&(*x as f64)).is_some_and(|o| op.accepts(o)),
+                _ => false,
+            },
+            CompiledPredicate::OrdF64(op, x) => match value {
+                Some(Value::F64(v)) => v.partial_cmp(x).is_some_and(|o| op.accepts(o)),
+                Some(Value::I64(v)) => (*v as f64).partial_cmp(x).is_some_and(|o| op.accepts(o)),
+                _ => false,
+            },
+            CompiledPredicate::OrdStr(op, s) => match value {
+                Some(Value::String(v)) => op.accepts(v.as_str().cmp(s.as_str())),
+                _ => false,
             },
             CompiledPredicate::General(p) => p.matches(value),
         }

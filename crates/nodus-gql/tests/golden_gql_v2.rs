@@ -329,7 +329,7 @@ fn ordered_predicates() {
         .steps
         .iter()
         .map(|s| match s {
-            nodus::QueryStep::Intersect { .. } => "ordered-filter",
+            nodus::QueryStep::FilterMask { .. } => "ordered-filter",
             nodus::QueryStep::Expand { .. } => "expand",
             other => panic!("{other:?}"),
         })

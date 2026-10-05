@@ -178,3 +178,87 @@ pub fn verts(fx: &Fx, text: &str) -> Vec<&'static str> {
     }
 }
 
+
+// --------------------------------------------------------------------------------------
+// Kernel oracles (CALL): independent naive definitions over the constants.
+// --------------------------------------------------------------------------------------
+
+pub fn age_of(n: &str) -> Option<f64> {
+    PEOPLE.iter().find(|p| p.0 == n).map(|p| p.1 as f64)
+}
+
+/// Naive Bellman-Ford over `KNOWS`, weight of `u -> v` = `age(v)` (`target`) or `age(u)`
+/// (`source`). Unreachable vertices are absent.
+pub fn naive_sssp(src: &str, target_side: bool) -> std::collections::BTreeMap<&'static str, f64> {
+    let mut dist: std::collections::BTreeMap<&'static str, f64> = std::collections::BTreeMap::new();
+    let start = PEOPLE.iter().find(|p| p.0 == src).unwrap().0;
+    dist.insert(start, 0.0);
+    for _ in 0..PEOPLE.len() + 1 {
+        for (u, v) in KNOWS {
+            if let Some(&du) = dist.get(u) {
+                let w = age_of(if target_side { v } else { u }).unwrap();
+                let cand = du + w;
+                if dist.get(v).is_none_or(|&old| cand < old) {
+                    dist.insert(v, cand);
+                }
+            }
+        }
+    }
+    dist
+}
+
+/// Members (organizer plus attendees) of each `MEETINGS` hyperedge.
+pub fn meeting_members() -> Vec<BTreeSet<&'static str>> {
+    MEETINGS.iter().map(|(o, a)| std::iter::once(*o).chain(a.iter().copied()).collect()).collect()
+}
+
+/// Partition of `items` (indices) into components under `linked`, as a sorted list of sorted
+/// index lists.
+pub fn components(n: usize, linked: impl Fn(usize, usize) -> bool) -> Vec<Vec<usize>> {
+    let mut comp: Vec<usize> = (0..n).collect();
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            for j in 0..n {
+                if linked(i, j) && comp[i] != comp[j] {
+                    let m = comp[i].min(comp[j]);
+                    comp[i] = m;
+                    comp[j] = m;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for c in 0..n {
+        let g: Vec<usize> = (0..n).filter(|&i| comp[i] == c).collect();
+        if !g.is_empty() {
+            out.push(g);
+        }
+    }
+    out
+}
+
+/// 2-section clustering coefficient of `v`: connected neighbour pairs over all neighbour
+/// pairs (`None` below two neighbours). Two vertices are adjacent iff they share a hyperedge.
+pub fn naive_clustering(v: &str) -> Option<f64> {
+    let ms = meeting_members();
+    let adj = |a: &str, b: &str| a != b && ms.iter().any(|m| m.contains(a) && m.contains(b));
+    let all: BTreeSet<&str> = ms.iter().flatten().copied().collect();
+    let nb: Vec<&str> = all.iter().copied().filter(|x| adj(v, x)).collect();
+    if nb.len() < 2 {
+        return None;
+    }
+    let mut linked = 0;
+    for i in 0..nb.len() {
+        for j in i + 1..nb.len() {
+            if adj(nb[i], nb[j]) {
+                linked += 1;
+            }
+        }
+    }
+    Some(linked as f64 / (nb.len() * (nb.len() - 1) / 2) as f64)
+}
