@@ -5,6 +5,9 @@ use crate::ast::*;
 use crate::error::{syntax, GqlError, Result};
 use crate::lexer::{lex, Token};
 
+mod staged;
+pub(crate) use staged::{furthest, parse_staged};
+
 struct Parser {
     toks: Vec<(Token, usize)>,
     i: usize,

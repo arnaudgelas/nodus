@@ -526,31 +526,38 @@ pub(crate) fn explain(prog: &JoinProgram, snap: &Snapshot) -> Result<String> {
     let plans = plan_all(&ctx)?;
     let mut out = String::new();
     for (ci, p) in plans.iter().enumerate() {
-        let c = &prog.clauses[ci];
-        out.push_str(&format!("{} clause {ci}\n", if c.optional { "optional" } else { "match" }));
-        for (s, est) in &p.steps {
-            let line = match s {
-                StepKind::Scan { var } => format!("scan {} (candidates {})", prog.names[*var], ctx.size(ci, *var)),
-                StepKind::Extend { hop, forward, target } => {
-                    let h = &c.hops[*hop];
-                    let src = if *forward { h.from } else { h.to };
-                    format!(
-                        "extend {} -> {} via {}{}",
-                        prog.names[src],
-                        prog.names[*target],
-                        describe(&h.kind),
-                        if *forward { "" } else { " (reversed)" }
-                    )
-                }
-                StepKind::Verify { hop } => {
-                    let h = &c.hops[*hop];
-                    format!("verify {} - {} via {}", prog.names[h.from], prog.names[h.to], describe(&h.kind))
-                }
-            };
-            out.push_str(&format!("  {line}  est rows {est:.1}\n"));
-        }
+        out.push_str(&explain_clause_plan(&ctx, ci, p));
     }
     Ok(out)
+}
+
+fn explain_clause_plan(ctx: &Ctx<'_>, ci: usize, p: &ClausePlan) -> String {
+    let prog = ctx.prog;
+    let c = &prog.clauses[ci];
+    let mut out = String::new();
+    out.push_str(&format!("{} clause {ci}\n", if c.optional { "optional" } else { "match" }));
+    for (s, est) in &p.steps {
+        let line = match s {
+            StepKind::Scan { var } => format!("scan {} (candidates {})", prog.names[*var], ctx.size(ci, *var)),
+            StepKind::Extend { hop, forward, target } => {
+                let h = &c.hops[*hop];
+                let src = if *forward { h.from } else { h.to };
+                format!(
+                    "extend {} -> {} via {}{}",
+                    prog.names[src],
+                    prog.names[*target],
+                    describe(&h.kind),
+                    if *forward { "" } else { " (reversed)" }
+                )
+            }
+            StepKind::Verify { hop } => {
+                let h = &c.hops[*hop];
+                format!("verify {} - {} via {}", prog.names[h.from], prog.names[h.to], describe(&h.kind))
+            }
+        };
+        out.push_str(&format!("  {line}  est rows {est:.1}\n"));
+    }
+    out
 }
 
 fn describe(k: &HopKind) -> String {
@@ -573,16 +580,18 @@ fn describe(k: &HopKind) -> String {
 // --------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Bind {
+pub(crate) enum Bind {
     Unbound,
     Null,
     V(VertexId),
     E(EdgeId),
+    /// An interned scalar (a `WITH` alias); only the staged pipeline binds it.
+    S(usize),
 }
 
-type Row = Vec<Bind>;
+pub(crate) type Row = Vec<Bind>;
 
-fn budget(len: usize) -> Result<()> {
+pub(crate) fn budget(len: usize) -> Result<()> {
     if len > JOIN_ROW_BUDGET {
         Err(GqlError::Eval(format!(
             "join intermediate result exceeds {JOIN_ROW_BUDGET} rows: constrain a variable with a label or WHERE"
@@ -726,8 +735,19 @@ impl Ctx<'_> {
     }
 
     fn run_clause(&self, ci: usize, plan: &ClausePlan, input: Vec<Row>) -> Result<Vec<Row>> {
+        self.run_clause_in(ci, plan, input, &bound_before(self.prog, ci))
+    }
+
+    /// [`Ctx::run_clause`] with an explicit set of already-bound variables (the staged
+    /// pipeline drops variables at a `WITH`, so "bound" is not "bound by an earlier clause").
+    fn run_clause_in(
+        &self,
+        ci: usize,
+        plan: &ClausePlan,
+        input: Vec<Row>,
+        bound: &BTreeSet<usize>,
+    ) -> Result<Vec<Row>> {
         let c = &self.prog.clauses[ci];
-        let bound = bound_before(self.prog, ci);
         let steps: Vec<&StepKind> = plan.steps.iter().map(|(s, _)| s).collect();
         // A bound variable must satisfy this clause's own constraints on it.
         let outer_ok = |r: &Row| {
@@ -779,7 +799,7 @@ impl Ctx<'_> {
 
 /// A total order over cells, for sorting and grouping.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Key {
+pub(crate) enum Key {
     Null,
     V(VertexId),
     E(EdgeId),
@@ -796,7 +816,7 @@ fn float_key(x: f64) -> i64 {
     b ^ ((((b >> 63) as u64) >> 1) as i64)
 }
 
-fn key(c: &Cell) -> Key {
+pub(crate) fn key(c: &Cell) -> Key {
     match c {
         Cell::Null => Key::Null,
         Cell::Vertex(v) => Key::V(*v),
@@ -811,7 +831,7 @@ fn key(c: &Cell) -> Key {
     }
 }
 
-fn aggregate(f: AggFn, vals: &[Value]) -> Result<Cell> {
+pub(crate) fn aggregate(f: AggFn, vals: &[Value]) -> Result<Cell> {
     let nums = |vals: &[Value]| -> Result<Vec<f64>> {
         vals.iter()
             .map(|v| match v {
@@ -1019,4 +1039,101 @@ fn finish(prog: &JoinProgram, snap: &Snapshot, rows: Vec<Row>) -> Result<Output>
         out.truncate(n);
     }
     Ok(Output::Table { columns: prog.columns.clone(), rows: out })
+}
+
+// --------------------------------------------------------------------------------------
+// Hooks for the staged pipeline (`crate::pipeline`): lower clauses against an explicit scope
+// and run them with an explicit bound set. Appended here so the evaluator above stays as is.
+// --------------------------------------------------------------------------------------
+
+/// What lowering one clause bound.
+pub(crate) struct ClauseInfo {
+    /// The clause's index in the finished [`JoinProgram`].
+    pub(crate) index: usize,
+    /// Variables the clause introduced: `(name, id, is_edge)`; anonymous ones are omitted.
+    pub(crate) new_vars: Vec<(String, usize, bool)>,
+}
+
+/// Incrementally builds the clause list of a staged query.
+pub(crate) struct StageBuilder {
+    reg: Registry,
+    clauses: Vec<ClauseDef>,
+}
+
+impl StageBuilder {
+    pub(crate) fn new() -> Self {
+        StageBuilder {
+            reg: Registry { names: Vec::new(), is_edge: Vec::new(), index: HashMap::new(), anon: 0 },
+            clauses: Vec::new(),
+        }
+    }
+
+    /// A fresh variable slot (a `WITH` output, or a carried copy).
+    pub(crate) fn add_var(&mut self, name: &str, is_edge: bool) -> usize {
+        self.reg.add(name.to_string(), is_edge)
+    }
+
+    pub(crate) fn var_count(&self) -> usize {
+        self.reg.names.len()
+    }
+
+    /// Lower one `MATCH` / `OPTIONAL MATCH` clause. `visible` maps the names of node and edge
+    /// variables in scope to their slots; `preds` must be on variables of `patterns`.
+    pub(crate) fn clause(
+        &mut self,
+        visible: &BTreeMap<String, usize>,
+        patterns: &[Pattern],
+        preds: &[Predicate],
+        optional: bool,
+    ) -> Result<ClauseInfo> {
+        self.reg.index = visible.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let earlier: BTreeSet<usize> = visible.values().copied().collect();
+        let c = lower_clause(&mut self.reg, patterns, preds, optional, &earlier)?;
+        let new_vars = self
+            .reg
+            .index
+            .iter()
+            .filter(|(k, _)| !visible.contains_key(*k) && !k.starts_with("_anon"))
+            .map(|(k, v)| (k.clone(), *v, self.reg.is_edge[*v]))
+            .collect();
+        self.clauses.push(c);
+        Ok(ClauseInfo { index: self.clauses.len() - 1, new_vars })
+    }
+
+    pub(crate) fn finish(self) -> JoinProgram {
+        JoinProgram {
+            names: self.reg.names,
+            is_edge: self.reg.is_edge,
+            clauses: self.clauses,
+            ret: Vec::new(),
+            columns: Vec::new(),
+            limit: None,
+        }
+    }
+}
+
+/// A prepared evaluation context over a staged program.
+pub(crate) struct Staged<'s> {
+    ctx: Ctx<'s>,
+}
+
+impl<'s> Staged<'s> {
+    pub(crate) fn new(snap: &'s Snapshot, prog: &'s JoinProgram) -> Result<Self> {
+        Ok(Staged { ctx: Ctx::new(snap, prog)? })
+    }
+
+    /// Plan (cost-based, scope-verified) and run clause `ci` over `rows` with `bound` already
+    /// bound.
+    pub(crate) fn run_clause(&self, ci: usize, bound: &BTreeSet<usize>, rows: Vec<Row>) -> Result<Vec<Row>> {
+        let plan = plan_clause(&self.ctx, ci, bound)?;
+        self.ctx.run_clause_in(ci, &plan, rows, bound)
+    }
+
+    pub(crate) fn plan_origins(&self, ci: usize, bound: &BTreeSet<usize>) -> Result<Vec<Origin>> {
+        Ok(plan_clause(&self.ctx, ci, bound)?.origins)
+    }
+
+    pub(crate) fn explain_clause(&self, ci: usize, bound: &BTreeSet<usize>) -> Result<String> {
+        Ok(explain_clause_plan(&self.ctx, ci, &plan_clause(&self.ctx, ci, bound)?))
+    }
 }

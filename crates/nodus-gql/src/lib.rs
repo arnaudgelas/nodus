@@ -60,6 +60,7 @@ pub mod join;
 pub mod error;
 pub mod lexer;
 pub mod parser;
+pub mod pipeline;
 pub mod value;
 
 pub use binder::{lower, verify_scopes, Cell, Compiled, Origin, Output};
@@ -67,8 +68,18 @@ pub use error::{GqlError, Result};
 pub use parser::parse;
 
 /// Parse and bind `text`.
+///
+/// The classic binder gets the first try; a query it refuses (a syntax error or an
+/// [`GqlError::Unsupported`]) is offered to the staged pipeline ([`pipeline`]): general `WITH`,
+/// repeated `MATCH`, `UNION [ALL]` over joins. Binding errors are never retried.
 pub fn compile(text: &str) -> Result<Compiled> {
-    lower(&parse(text)?)
+    match parse(text).and_then(|q| lower(&q)) {
+        Ok(c) => Ok(c),
+        Err(e @ (GqlError::Syntax { .. } | GqlError::Unsupported(_))) => {
+            pipeline::compile_staged(text).map_err(|pe| parser::furthest(e, pe))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Parse, bind and run `text` against `snap`.
