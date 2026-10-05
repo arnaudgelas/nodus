@@ -304,6 +304,9 @@ pub(crate) fn read_rows(p: &Prepared, stmt: &WriteStatement, snap: &Snapshot) ->
                     }
                 }
                 Cell::Value(_) => return Err(GqlError::Eval("a variable produced a property value".into())),
+                Cell::Path(_) | Cell::List(_) | Cell::Step(_) => {
+                    return Err(GqlError::Eval("a variable produced a path value".into()))
+                }
             };
             env.insert(c.clone(), b);
         }

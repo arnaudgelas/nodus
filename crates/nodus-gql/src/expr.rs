@@ -717,6 +717,9 @@ fn kind(c: &Cell) -> &'static str {
         Cell::Value(Value::String(_)) => "string",
         Cell::Value(Value::Bytes(_)) => "bytes",
         Cell::Value(Value::Timestamp(_)) => "timestamp",
+        Cell::Path(_) => "path",
+        Cell::List(_) => "list",
+        Cell::Step(_) => "path step",
     }
 }
 

@@ -3,6 +3,7 @@
 
 pub mod shape_oracle;
 pub mod staged;
+pub mod paths_oracle;
 
 use std::collections::BTreeSet;
 

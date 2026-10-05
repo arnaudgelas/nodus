@@ -62,6 +62,60 @@ pub struct Pattern {
     pub start: NodePattern,
     /// The hops, in order.
     pub hops: Vec<Hop>,
+    /// `p = [selector] [restrictor] (..)..`: the path variable and path mode, if declared.
+    pub path: Option<PathBinding>,
+}
+
+/// Which paths of a partition (same start and end vertex) are returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSelector {
+    /// No selector: every path the restrictor admits.
+    All,
+    /// `ANY SHORTEST`: one shortest path per partition.
+    AnyShortest,
+    /// `ALL SHORTEST`: every shortest path per partition.
+    AllShortest,
+    /// `ANY k`: `k` paths per partition (the canonical-smallest `k`).
+    Any(usize),
+    /// `SHORTEST k`: the `k` shortest paths per partition.
+    Shortest(usize),
+}
+
+/// Which paths are admitted at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathRestrictor {
+    /// `WALK`: vertices and edges may repeat (the default).
+    Walk,
+    /// `TRAIL`: no edge repeats.
+    Trail,
+    /// `ACYCLIC`: no vertex repeats.
+    Acyclic,
+    /// `SIMPLE`: no vertex repeats, except that the first may equal the last.
+    Simple,
+}
+
+/// `p = [selector] [restrictor]` in front of a pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathBinding {
+    /// The path variable.
+    pub var: String,
+    /// The selector.
+    pub selector: PathSelector,
+    /// The restrictor.
+    pub restrictor: PathRestrictor,
+    /// Byte offset, for diagnostics.
+    pub pos: usize,
+}
+
+/// A path function in `RETURN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathFn {
+    /// `length(p)`: the number of edges.
+    Length,
+    /// `nodes(p)`: the ordered vertices.
+    Nodes,
+    /// `edges(p)`: the ordered edges.
+    Edges,
 }
 
 /// `(var:Label)`.
@@ -233,4 +287,6 @@ pub enum ReturnItem {
     Count(String),
     /// `SUM(var.col)`, `AVG`, `MIN`, `MAX`.
     Agg(AggFn, String, String),
+    /// `length(p)`, `nodes(p)`, `edges(p)` over a path variable.
+    PathFn(PathFn, String),
 }

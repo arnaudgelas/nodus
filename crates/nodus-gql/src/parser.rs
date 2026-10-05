@@ -312,6 +312,7 @@ impl Parser {
     }
 
     fn pattern(&mut self) -> Result<Pattern> {
+        let path = self.path_binding()?;
         let start = self.node()?;
         let mut hops = Vec::new();
         loop {
@@ -345,7 +346,7 @@ impl Parser {
                 _ => break,
             }
         }
-        Ok(Pattern { start, hops })
+        Ok(Pattern { start, hops, path })
     }
 
     #[allow(clippy::type_complexity)]
@@ -428,6 +429,68 @@ impl Parser {
             Token::Ident(s) if !neg && s.eq_ignore_ascii_case("false") => Ok(Literal::Bool(false)),
             t => syntax(pos, format!("expected a literal, found {t:?}")),
         }
+    }
+}
+
+impl Parser {
+    /// `var = [ANY SHORTEST | ALL SHORTEST | ANY k | SHORTEST k] [WALK | TRAIL | ACYCLIC | SIMPLE]`
+    /// in front of a pattern (`None` when the pattern starts at its first node).
+    fn path_binding(&mut self) -> Result<Option<PathBinding>> {
+        let pos = self.pos();
+        if let Token::Ident(v) = self.peek().clone() {
+            if self.peek_at(1) != &Token::Eq {
+                let modes = ["ANY", "ALL", "SHORTEST", "WALK", "TRAIL", "ACYCLIC", "SIMPLE"];
+                if modes.iter().any(|m| v.eq_ignore_ascii_case(m)) {
+                    return syntax(
+                        pos,
+                        format!("path mode `{v}` needs a path variable: write `p = {v} (a)-[:r*]->(b)`"),
+                    );
+                }
+                return Ok(None);
+            }
+            self.bump();
+            self.bump();
+            let selector = if self.eat_kw("ANY") {
+                if self.eat_kw("SHORTEST") {
+                    PathSelector::AnyShortest
+                } else {
+                    PathSelector::Any(self.positive("a path count after ANY")?)
+                }
+            } else if self.eat_kw("ALL") {
+                self.expect_kw("SHORTEST")?;
+                PathSelector::AllShortest
+            } else if self.eat_kw("SHORTEST") {
+                let k = self.positive("a path count after SHORTEST")?;
+                if self.is_kw("GROUP") || self.is_kw("GROUPS") {
+                    return Err(GqlError::Unsupported("SHORTEST k GROUP is not supported (use SHORTEST k)".into()));
+                }
+                PathSelector::Shortest(k)
+            } else {
+                PathSelector::All
+            };
+            let restrictor = if self.eat_kw("WALK") {
+                PathRestrictor::Walk
+            } else if self.eat_kw("TRAIL") {
+                PathRestrictor::Trail
+            } else if self.eat_kw("ACYCLIC") {
+                PathRestrictor::Acyclic
+            } else if self.eat_kw("SIMPLE") {
+                PathRestrictor::Simple
+            } else {
+                PathRestrictor::Walk
+            };
+            return Ok(Some(PathBinding { var: v, selector, restrictor, pos }));
+        }
+        Ok(None)
+    }
+
+    fn positive(&mut self, what: &str) -> Result<usize> {
+        let pos = self.pos();
+        let n = self.uint(what)?;
+        if n == 0 {
+            return syntax(pos, format!("{what} must be at least 1"));
+        }
+        Ok(n)
     }
 }
 

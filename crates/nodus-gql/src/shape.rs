@@ -61,7 +61,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nodus::{Snapshot, Value};
 
-use crate::ast::{AggFn, Hop, Pattern, Query, ReturnItem};
+use crate::ast::{AggFn, Hop, Pattern, PathFn, Query, ReturnItem};
 use crate::binder::{lower, Cell, Compiled, Output};
 use crate::error::{syntax, GqlError, Result};
 use crate::expr::{self, AggKind, Expr, Scope};
@@ -148,6 +148,9 @@ fn uint(toks: &[(Token, usize)], i: &mut usize, what: &str) -> Result<usize> {
 /// Parse everything after the `RETURN` keyword: items, `ORDER BY`, `SKIP`/`OFFSET`, `LIMIT`.
 /// `filters` are the residual `WHERE` conjuncts collected so far.
 pub(crate) fn parse_return(toks: &[(Token, usize)], i: &mut usize, filters: Vec<Expr>) -> Result<Return> {
+    if has_path_fn_item(toks, *i) {
+        return parse_path_return(toks, i, filters);
+    }
     let distinct = if kw(toks, *i, "DISTINCT") {
         *i += 1;
         true
@@ -586,6 +589,7 @@ fn dkey(c: &Cell) -> DKey {
         Cell::Value(Value::String(s)) => DKey::Str(s.clone()),
         Cell::Value(Value::Null) | Cell::Null => DKey::Null,
         Cell::Value(other) => DKey::Other(format!("{other:?}")),
+        other @ (Cell::Path(_) | Cell::List(_) | Cell::Step(_)) => DKey::Other(format!("{other:?}")),
     }
 }
 
@@ -778,4 +782,121 @@ impl ShapedProgram {
         }
         Ok(out)
     }
+}
+
+/// Whether the `RETURN` items starting at `i` mention a path function `length|nodes|edges(var)`.
+/// Such a return is parsed in the legacy item style (path functions are not scalar expressions).
+fn has_path_fn_item(toks: &[(Token, usize)], mut i: usize) -> bool {
+    while i + 3 < toks.len() {
+        match &toks[i].0 {
+            Token::Eof => return false,
+            Token::Ident(s) if ["UNION", "ORDER", "SKIP", "OFFSET", "LIMIT"].iter().any(|k| s.eq_ignore_ascii_case(k)) => {
+                return false
+            }
+            Token::Ident(s)
+                if ["LENGTH", "NODES", "EDGES"].iter().any(|k| s.eq_ignore_ascii_case(k))
+                    && toks[i + 1].0 == Token::LParen
+                    && matches!(toks[i + 2].0, Token::Ident(_))
+                    && toks[i + 3].0 == Token::RParen =>
+            {
+                return true
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A `RETURN` that contains path functions: `var`, `var.col`, `COUNT(var)`, `SUM|AVG|MIN|MAX(var.col)`
+/// and `length|nodes|edges(var)` items, then an optional `LIMIT`. Shaping (`AS`, `ORDER BY`,
+/// `SKIP`, `DISTINCT`, expressions) does not combine with path patterns and is refused here.
+fn parse_path_return(toks: &[(Token, usize)], i: &mut usize, filters: Vec<Expr>) -> Result<Return> {
+    let refuse = |what: &str| -> Result<Return> {
+        Err(GqlError::Unsupported(format!("{what} together with path functions in RETURN is not supported")))
+    };
+    if !filters.is_empty() {
+        return refuse("an expression WHERE condition");
+    }
+    if kw(toks, *i, "DISTINCT") {
+        return refuse("DISTINCT");
+    }
+    let ident = |i: &mut usize, what: &str| -> Result<String> {
+        match at(toks, *i) {
+            (Token::Ident(v), _) => {
+                let v = v.clone();
+                *i += 1;
+                Ok(v)
+            }
+            (t, p) => syntax(p, format!("expected {what}, found {t:?}")),
+        }
+    };
+    let expect = |i: &mut usize, t: Token, what: &str| -> Result<()> {
+        if at(toks, *i).0 == &t {
+            *i += 1;
+            Ok(())
+        } else {
+            syntax(at(toks, *i).1, format!("expected {what}, found {:?}", at(toks, *i).0))
+        }
+    };
+    let mut returns = Vec::new();
+    loop {
+        let name = ident(i, "a RETURN item")?;
+        let upper = name.to_ascii_uppercase();
+        let paren = at(toks, *i).0 == &Token::LParen;
+        let item = if paren {
+            *i += 1;
+            let r = match upper.as_str() {
+                "LENGTH" | "NODES" | "EDGES" => {
+                    let v = ident(i, "a path variable")?;
+                    let f = match upper.as_str() {
+                        "LENGTH" => PathFn::Length,
+                        "NODES" => PathFn::Nodes,
+                        _ => PathFn::Edges,
+                    };
+                    ReturnItem::PathFn(f, v)
+                }
+                "COUNT" => ReturnItem::Count(ident(i, "a variable")?),
+                "SUM" | "AVG" | "MIN" | "MAX" => {
+                    let v = ident(i, "a variable")?;
+                    expect(i, Token::Dot, "'.' (aggregates take var.column)")?;
+                    let c = ident(i, "a column name")?;
+                    let f = match upper.as_str() {
+                        "SUM" => AggFn::Sum,
+                        "AVG" => AggFn::Avg,
+                        "MIN" => AggFn::Min,
+                        _ => AggFn::Max,
+                    };
+                    ReturnItem::Agg(f, v, c)
+                }
+                _ => return syntax(at(toks, *i).1, format!("`{name}(..)` is not supported next to path functions")),
+            };
+            expect(i, Token::RParen, "')'")?;
+            r
+        } else if at(toks, *i).0 == &Token::Dot {
+            *i += 1;
+            ReturnItem::Prop(name, ident(i, "a column name")?)
+        } else {
+            ReturnItem::Var(name)
+        };
+        if kw(toks, *i, "AS") {
+            return refuse("an alias (AS)");
+        }
+        returns.push(item);
+        if at(toks, *i).0 == &Token::Comma {
+            *i += 1;
+        } else {
+            break;
+        }
+    }
+    if kw(toks, *i, "ORDER") || kw(toks, *i, "SKIP") || kw(toks, *i, "OFFSET") {
+        return refuse("ORDER BY / SKIP");
+    }
+    let limit = if kw(toks, *i, "LIMIT") {
+        *i += 1;
+        Some(uint(toks, i, "a row count")?)
+    } else {
+        None
+    };
+    Ok(Return::Plain { returns, limit })
 }

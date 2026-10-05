@@ -53,6 +53,10 @@
 //!   `DETACH DELETE`, optionally after a `MATCH` prefix, via [`execute_write`] /
 //!   [`execute_write_in`].
 //!
+//! * *ext* path variables and modes: `MATCH p = [ANY SHORTEST | ALL SHORTEST | ANY k | SHORTEST k]
+//!   [WALK | TRAIL | ACYCLIC | SIMPLE] (a)-[:r*]->(b) RETURN p, length(p), nodes(p), edges(p)`; see
+//!   [`paths`].
+//!
 //! ## Semantics worth knowing
 //!
 //! * Set semantics throughout. A query whose pattern ends at one named terminal variable and
@@ -80,6 +84,7 @@ pub mod lexer;
 pub mod parser;
 pub mod shape;
 pub mod pipeline;
+pub mod paths;
 pub mod value;
 pub mod write;
 
@@ -87,6 +92,7 @@ pub use binder::{lower, verify_scopes, Cell, Compiled, Origin, Output};
 pub use error::{GqlError, Result};
 pub use parser::parse;
 pub use write::{execute_write, execute_write_in, parse_write, WriteCounts, WriteOutput, WriteStatement};
+pub use paths::{Path, PathBudget, PathEdge};
 
 /// Parse and bind `text`.
 ///
@@ -94,9 +100,15 @@ pub use write::{execute_write, execute_write_in, parse_write, WriteCounts, Write
 /// [`GqlError::Unsupported`]) is offered to the staged pipeline ([`pipeline`]): general `WITH`,
 /// repeated `MATCH`, `UNION [ALL]` over joins. Binding errors are never retried.
 pub fn compile(text: &str) -> Result<Compiled> {
-    match parse(text).and_then(|q| lower(&q)) {
+    let parsed = parse(text);
+    // Path patterns are handled by the classic path lowering only; the staged pipeline cannot
+    // run them, so its fallback would just replace a precise refusal with a misleading error.
+    let has_paths = parsed.as_ref().is_ok_and(|q| {
+        q.patterns.iter().chain(q.unions.iter().flat_map(|u| &u.patterns)).any(|p| p.path.is_some())
+    });
+    match parsed.and_then(|q| lower(&q)) {
         Ok(c) => Ok(c),
-        Err(e @ (GqlError::Syntax { .. } | GqlError::Unsupported(_))) => {
+        Err(e @ (GqlError::Syntax { .. } | GqlError::Unsupported(_))) if !has_paths => {
             pipeline::compile_staged(text).map_err(|pe| parser::furthest(e, pe))
         }
         Err(e) => Err(e),

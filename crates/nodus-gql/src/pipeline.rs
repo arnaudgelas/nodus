@@ -452,13 +452,17 @@ impl Interner {
         Bind::S(self.vals.len() - 1)
     }
 
-    fn bind_cell(&mut self, c: &Cell) -> Bind {
-        match c {
+    fn bind_cell(&mut self, c: &Cell) -> Result<Bind> {
+        Ok(match c {
             Cell::Vertex(v) => Bind::V(*v),
             Cell::Edge(e) => Bind::E(*e),
             Cell::Null => Bind::Null,
             Cell::Value(v) => self.bind(v.clone()),
-        }
+            // Path values have no identity to carry through a row pipeline.
+            Cell::Path(_) | Cell::List(_) | Cell::Step(_) => {
+                return unsupported("path values cannot be carried through WITH / a staged pipeline")
+            }
+        })
     }
 }
 
@@ -651,7 +655,7 @@ impl StagedPlan {
                     for cs in cells.iter().take(limit.unwrap_or(usize::MAX)) {
                         let mut row = vec![Bind::Unbound; self.nvars];
                         for (it, c) in items.iter().zip(cs) {
-                            row[it.dst] = ints.bind_cell(c);
+                            row[it.dst] = ints.bind_cell(c)?;
                         }
                         out.push(row);
                     }
@@ -792,6 +796,7 @@ fn classic_name(r: &ReturnItem) -> String {
         ReturnItem::Prop(v, c) => format!("{v}.{c}"),
         ReturnItem::Count(v) => format!("COUNT({v})"),
         ReturnItem::Agg(f, v, c) => format!("{}({v}.{c})", format!("{f:?}").to_ascii_uppercase()),
+        ReturnItem::PathFn(f, v) => format!("{}({v})", format!("{f:?}").to_ascii_lowercase()),
     }
 }
 

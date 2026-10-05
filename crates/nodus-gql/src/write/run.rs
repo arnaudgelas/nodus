@@ -224,6 +224,7 @@ impl<'a> Run<'a> {
             patterns: vec![Pattern {
                 start: NodePattern { var: Some("m".into()), label: n.labels.first().cloned(), pos: 0 },
                 hops: vec![],
+                path: None,
             }],
             predicates: props
                 .iter()

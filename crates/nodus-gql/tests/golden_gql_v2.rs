@@ -18,6 +18,7 @@ fn show(fx: &Fx, c: &Cell) -> String {
         Cell::Vertex(v) => fx.names_of(&[*v])[0].to_string(),
         Cell::Edge(e) => format!("sent#{}", fx.sent.iter().position(|x| x == e).expect("a sent edge")),
         Cell::Null => "null".into(),
+        Cell::Path(_) | Cell::List(_) | Cell::Step(_) => format!("{c:?}"),
         Cell::Value(Value::String(s)) => s.clone(),
         Cell::Value(Value::I64(n)) => n.to_string(),
         Cell::Value(Value::F64(x)) => format!("{x:.3}"),
