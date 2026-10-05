@@ -23,6 +23,62 @@ pub struct Query {
     /// Result shaping (`DISTINCT`, aliases, expressions, `ORDER BY`, `SKIP`, expression
     /// `WHERE`); when set, `returns` and `limit` are unused and [`Shaping`] carries them.
     pub shape: Option<Shaping>,
+    /// `[NOT] EXISTS { pattern }` conjuncts of the main `WHERE` (semi / anti-joins).
+    pub exists: Vec<ExistsPred>,
+}
+
+/// `[NOT] EXISTS { [MATCH] patterns [WHERE preds] }`: a pattern predicate. Variables shared
+/// with the enclosing `MATCH` correlate; the others are local to the predicate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExistsPred {
+    /// `NOT EXISTS` (anti-join) rather than `EXISTS` (semi-join).
+    pub negated: bool,
+    /// The patterns.
+    pub patterns: Vec<Pattern>,
+    /// The inner `WHERE` predicates.
+    pub predicates: Vec<Predicate>,
+    /// Nested pattern predicates (refused by the binder).
+    pub nested: Vec<ExistsPred>,
+    /// Byte offset, for diagnostics.
+    pub pos: usize,
+}
+
+/// A label (or relation-name) expression: `A`, `!A`, `A&B`, `A|B`, `(A|B)&!C`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LabelExpr {
+    /// One name.
+    Name(String),
+    /// `!e`
+    Not(Box<LabelExpr>),
+    /// `a & b & ..`
+    And(Vec<LabelExpr>),
+    /// `a | b | ..`
+    Or(Vec<LabelExpr>),
+}
+
+/// Direction of an extended edge hop as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtDir {
+    /// `-[..]->`
+    Out,
+    /// `<-[..]-`
+    In,
+    /// `-[..]-` (either direction)
+    Both,
+}
+
+/// An edge hop that needs the extended evaluator: undirected, or with a relation wildcard /
+/// expression (`-[]->`, `-[:!r]->`, `-[:!(r|s)]-`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtEdge {
+    /// Direction.
+    pub dir: ExtDir,
+    /// Optional edge variable.
+    pub edge_var: Option<String>,
+    /// Relation expression; `None` is the wildcard (every declared binary relation).
+    pub rels: Option<LabelExpr>,
+    /// Optional variable-length spec.
+    pub var_len: Option<VarLen>,
 }
 
 /// `OPTIONAL MATCH patterns [WHERE preds]`.
@@ -123,8 +179,11 @@ pub enum PathFn {
 pub struct NodePattern {
     /// Optional variable.
     pub var: Option<String>,
-    /// Optional label.
+    /// Optional label (a single plain label name).
     pub label: Option<String>,
+    /// A label expression that is not a single name (`:A|B`, `:A&B`, `:!A`); then `label` is
+    /// `None`.
+    pub label_expr: Option<LabelExpr>,
     /// Byte offset, for diagnostics.
     pub pos: usize,
 }
@@ -169,6 +228,29 @@ pub enum Hop {
     Bridge {
         /// The gathered columns.
         columns: Vec<String>,
+    },
+    /// An undirected / wildcard / relation-expression edge hop to a node.
+    Ext {
+        /// The edge spec.
+        edge: ExtEdge,
+        /// The node reached.
+        node: NodePattern,
+    },
+    /// A quantified parenthesised path pattern `((a)-[:r]->(b)){min,max}` followed by the node
+    /// it reaches. The inner variables are group variables: local to the group.
+    Group {
+        /// The repeated path pattern.
+        inner: Pattern,
+        /// Lower bound of repetitions.
+        min: usize,
+        /// Upper bound (`None` is unbounded).
+        max: Option<usize>,
+        /// `WHERE` predicates written inside the group (applied on every repetition).
+        predicates: Vec<Predicate>,
+        /// The node reached after the last repetition.
+        node: NodePattern,
+        /// Byte offset, for diagnostics.
+        pos: usize,
     },
     /// A binary hop to a node.
     Edge {

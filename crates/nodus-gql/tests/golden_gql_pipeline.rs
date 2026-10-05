@@ -553,7 +553,8 @@ fn what_the_pipeline_refuses_has_a_reason() {
         .contains("right-hand side"));
     assert!(unsupported(&fx, "MATCH (p:Person) WITH p MATCH (p) =[m:meeting {organizer: p}]= RETURN m")
         .contains("hyperedge constraint"));
-    assert!(unsupported(&fx, "MATCH (p:Person) WITH p MATCH (p)-[:knows]-(q) RETURN q").contains("undirected"));
+    assert!(unsupported(&fx, "MATCH (p:Person) WITH p MATCH (p) WHERE EXISTS { (p)-[:knows]->(q) } RETURN p")
+        .contains("EXISTS"));
 }
 
 #[test]

@@ -383,14 +383,44 @@ struct P<'a> {
     toks: &'a [(Token, usize)],
     i: usize,
     budget: usize,
+    /// Depth of `or()` nesting (1 is the top level of the expression).
+    nest: usize,
+    /// Stop a top-level `AND` chain before a `[NOT] EXISTS { .. }` conjunct ([`parse_where`]).
+    stop_exists: bool,
+    /// A top-level `OR` / `XOR` was consumed.
+    top_or: bool,
+}
+
+/// What [`parse_where`] saw besides the expression.
+pub(crate) struct WhereInfo {
+    /// The expression has a top-level `OR` / `XOR` (so it cannot be one conjunct among others
+    /// without parentheses).
+    pub(crate) top_or: bool,
 }
 
 /// Parse one expression starting at token `*i`; on success `*i` is the first token after it.
 pub(crate) fn parse(toks: &[(Token, usize)], i: &mut usize) -> Result<Expr> {
-    let mut p = P { toks, i: *i, budget: MAX_EXPR_OPS };
+    let mut p = P { toks, i: *i, budget: MAX_EXPR_OPS, nest: 0, stop_exists: false, top_or: false };
     let e = p.or()?;
     *i = p.i;
     Ok(e)
+}
+
+/// Like [`parse`], for a `WHERE`: the top-level `AND` chain stops before a `[NOT] EXISTS { .. }`
+/// conjunct, which the caller parses as a pattern predicate. An `OR` / `XOR` at the top level
+/// next to such a conjunct is refused rather than mis-associated.
+pub(crate) fn parse_where(toks: &[(Token, usize)], i: &mut usize) -> Result<(Expr, WhereInfo)> {
+    let mut p = P { toks, i: *i, budget: MAX_EXPR_OPS, nest: 0, stop_exists: true, top_or: false };
+    let e = p.or()?;
+    *i = p.i;
+    Ok((e, WhereInfo { top_or: p.top_or }))
+}
+
+/// Whether tokens at `i` start `[NOT] EXISTS {`.
+pub(crate) fn exists_at(toks: &[(Token, usize)], i: usize) -> bool {
+    let kw = |k: usize, w: &str| matches!(toks.get(k), Some((Token::Ident(s), _)) if s.eq_ignore_ascii_case(w));
+    let brace = |k: usize| matches!(toks.get(k), Some((Token::LBrace, _)));
+    (kw(i, "EXISTS") && brace(i + 1)) || (kw(i, "NOT") && kw(i + 1, "EXISTS") && brace(i + 2))
 }
 
 impl P<'_> {
@@ -442,8 +472,15 @@ impl P<'_> {
 
     fn or(&mut self) -> Result<Expr> {
         self.tick()?;
+        self.nest += 1;
+        let r = self.or_chain();
+        self.nest -= 1;
+        r
+    }
+    fn or_chain(&mut self) -> Result<Expr> {
         let mut e = self.xor()?;
         while self.eat_kw("OR") {
+            self.top_or |= self.nest == 1;
             self.tick()?;
             e = Expr::Bin(BinOp::Or, Box::new(e), Box::new(self.xor()?));
         }
@@ -452,6 +489,7 @@ impl P<'_> {
     fn xor(&mut self) -> Result<Expr> {
         let mut e = self.and()?;
         while self.eat_kw("XOR") {
+            self.top_or |= self.nest == 1;
             self.tick()?;
             e = Expr::Bin(BinOp::Xor, Box::new(e), Box::new(self.and()?));
         }
@@ -459,13 +497,29 @@ impl P<'_> {
     }
     fn and(&mut self) -> Result<Expr> {
         let mut e = self.not()?;
-        while self.eat_kw("AND") {
+        while self.is_kw("AND") {
+            if self.stop_exists && self.nest == 1 && exists_at(self.toks, self.i + 1) {
+                if self.top_or {
+                    return Err(GqlError::Unsupported(
+                        "EXISTS { pattern } next to a top-level OR / XOR: parenthesise the OR".into(),
+                    ));
+                }
+                break;
+            }
+            self.bump();
             self.tick()?;
             e = Expr::Bin(BinOp::And, Box::new(e), Box::new(self.not()?));
         }
         Ok(e)
     }
     fn not(&mut self) -> Result<Expr> {
+        if self.is_kw("EXISTS") && exists_at(self.toks, self.i) {
+            return Err(GqlError::Unsupported(
+                "EXISTS { pattern } is supported only as a top-level AND conjunct of a WHERE (not under OR, NOT, \
+                 parentheses or in an expression)"
+                    .into(),
+            ));
+        }
         if self.eat_kw("NOT") {
             self.tick()?;
             return Ok(Expr::Not(Box::new(self.not()?)));

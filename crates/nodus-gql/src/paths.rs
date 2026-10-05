@@ -234,6 +234,12 @@ fn node_spec(n: &NodePattern, preds: &[Predicate]) -> NodeSpec {
 
 /// Bind a query that declares a path variable.
 pub(crate) fn lower_paths(q: &Query) -> Result<PathProgram> {
+    if crate::ext::uses_ext(q) {
+        return unsupported(
+            "undirected / wildcard edges, label expressions, quantified groups and EXISTS cannot be combined with a \
+             path variable",
+        );
+    }
     if !q.unions.is_empty() {
         return unsupported("UNION with a path pattern");
     }
@@ -281,6 +287,9 @@ pub(crate) fn lower_paths(q: &Query) -> Result<PathProgram> {
             }
             Hop::Bridge { .. } => return unsupported("WITH bridge inside a path pattern"),
             Hop::Hyper { .. } => return unsupported("hyperedge hop inside a path pattern"),
+            Hop::Ext { .. } | Hop::Group { .. } => {
+                return unsupported("undirected / wildcard edges and quantified groups inside a path pattern")
+            }
         }
     }
     let mut seen: BTreeSet<&str> = BTreeSet::new();

@@ -295,7 +295,13 @@ fn bound_in(patterns: &[Pattern], b: &mut Bound) {
                         b.nodes.extend(n.var.clone());
                     }
                 }
-                _ => {}
+                Hop::Ext { edge, node } => {
+                    b.edges.extend(edge.edge_var.clone());
+                    b.nodes.extend(node.var.clone());
+                }
+                // Variables inside a quantified group are local to the group.
+                Hop::Group { node, .. } => b.nodes.extend(node.var.clone()),
+                Hop::Bridge { .. } => {}
             }
         }
     }
@@ -437,9 +443,9 @@ pub(crate) fn lower_if_shaped(q: &Query) -> Result<Option<Compiled>> {
             .iter()
             .flat_map(|p| {
                 std::iter::once(&p.start).chain(p.hops.iter().filter_map(|h| match h {
-                    Hop::Edge { node, .. } => Some(node),
+                    Hop::Edge { node, .. } | Hop::Ext { node, .. } | Hop::Group { node, .. } => Some(node),
                     Hop::Hyper { node, .. } => node.as_ref(),
-                    _ => None,
+                    Hop::Bridge { .. } => None,
                 }))
             })
             .find_map(|n| n.var.clone());

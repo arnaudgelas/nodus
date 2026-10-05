@@ -264,9 +264,6 @@ independent naive oracle in `crates/nodus-gql/tests/{common,golden_gql_v2}.rs`):
     Not implemented at all: `CASE`, `IN`/list and map values, `STARTS WITH`/`CONTAINS`, string
     functions beyond those listed, `ORDER BY` after `CALL`, `LIMIT` before `SKIP`.
 
-Remaining gaps: `WITH` is only the single-variable
-`Gather -> Collect` bridge, not a general projection; no `WITH`, `UNION` or hyperedge constraint
-inside the join evaluator, and no `UNION` of joins; no undirected edges; sssp and the hypergraph
 - **Staged pipeline (`crates/nodus-gql/src/pipeline.rs`, tests `golden_gql_pipeline.rs`)**: general
   `WITH`, repeated `MATCH` / `OPTIONAL MATCH`, and `UNION [ALL | DISTINCT]` over arbitrary
   queries. The classic path gets the first try (so nothing that parsed before changes meaning,
@@ -291,12 +288,58 @@ inside the join evaluator, and no `UNION` of joins; no undirected edges; sssp an
   a hyperedge constraint pattern inside a multi-stage pipeline, mixed `UNION` / `UNION ALL`,
   a `UNION` branch returning several hyperedge role variables, `LIMIT` on a non-last branch.
 
-Remaining gaps: no `ORDER BY`/`SKIP`; a hyperedge constraint pattern cannot sit inside a
-multi-stage pipeline or a join (only as a standalone query or a `UNION` branch); `WITH *`,
-`COUNT(*)` and variable-vs-variable predicates; no undirected edges; sssp and the hypergraph
-kernels (`hyperdegree`, `s_components`, clustering) are not exposed through `CALL`; no edge or
-hyperedge properties (none exist in the engine); ordered predicates are not pushed into the
-engine (scan-and-intersect); the planner's statistics are per query (nothing is stored), and
+- **Pattern lane** (`src/ext.rs`, `src/parser_ext.rs`; tests `tests/golden_gql_patterns.rs`, checked
+  against an independent naive evaluator and, for the shared relations, the GQ-07..13 golden
+  literals). All of it runs on the join evaluator (a query using any of it is never a plain
+  `QuerySpec`), with filter-before-expand kept by the same `verify_scopes` over every plan:
+  - *Undirected edges*: `-[:r]-`, `<-[:r]->`, `--`, with `|` alternation, variable length (a walk
+    whose every step may take either direction, evaluated per frontier because the engine's
+    `Reach` has one direction) and an edge variable (`-[e:sent]-` binds each parallel edge once).
+  - *Relation wildcards / expressions*: `-[]->`, `-->`, `<--`, `-[:!r]->`, `-[:!(r|s)]-`,
+    `-[:r|!s]->`, `-[:!r&!s]->`, evaluated over the snapshot's declared *binary* relations
+    (structural and identified; hyper-relations are not edges). A name that is not a declared
+    binary relation is the engine's `UnknownName`, also under `!`. An edge variable needs a single
+    named relation (a wildcard cannot bind identity): refused with that reason.
+  - *Label expressions*: `(n:A|B)`, `:A&B`, `:!A`, `:(A|B)&!C` as set algebra over the facade's
+    per-label columns (`!` = complement against live vertices); applied as a candidate set, so the
+    filter precedes expansion. A label no vertex carries is the empty set.
+  - *Quantified path patterns*: `(a) ((x)-[:r]->(y) [WHERE ..]){m,n} (b)` with `{n}`, `{n,}`,
+    `{n,m}`, `{,m}`, `*`, `+`, `?`; the body is a relation on vertices (inner labels, label
+    expressions and `WHERE` apply on every repetition), the hop its `m..n`-fold walk composition
+    (`{0,..}` includes the start; unbounded runs to a repeated frontier). Inner variables are
+    group-local (not returnable, not usable outside). Refused: nested groups, hyperedge hops, edge
+    variables and a repeated variable inside a group, a group not followed by a node.
+  - *Pattern predicates*: `WHERE [NOT] EXISTS { [MATCH] pattern [WHERE ..] }`, any number, as
+    semi- / anti-joins: variables shared with the main `MATCH` correlate, the rest are local.
+    Each is a step scoped to the variable bound last among its correlated ones and placed
+    before the next hop out of it (`explain`: `semi-join EXISTS` / `anti-join NOT EXISTS`). The
+    `WHERE` is parsed by the expression parser (`expr::parse_where`), which stops its top-level
+    `AND` chain in front of a `[NOT] EXISTS {` conjunct, so engine predicates, residual
+    expression conjuncts and pattern predicates may be mixed freely (none is dropped); the inner
+    `WHERE` of an `EXISTS` or a group accepts the engine forms only. Parser nesting (groups, label
+    expressions, pattern predicates) is bounded at 32 levels and a `WHERE` holds at most 64
+    `EXISTS` conjuncts (positioned syntax errors, no recursion past that).
+  - *Composition with the other lanes* (`tests/patterns_compose.rs`): everything above works with
+    result shaping (`ORDER BY`, `SKIP`/`LIMIT`, aliases, `DISTINCT`, grouping: the base query runs
+    on the join evaluator and carries the `EXISTS` conjuncts), as a `UNION [ALL]` branch (each
+    branch is bound on its own, so a branch may use any of it), with `OPTIONAL MATCH`, as the seed
+    `MATCH` of a `CALL` kernel, and undirected / wildcard hops, label expressions and groups
+    inside the stages of a `WITH` pipeline (the stage `MATCH` is lowered by the same `join.rs`).
+  - *Explicitly refused* (typed `GqlError::Unsupported` naming the construct, each with a test):
+    nested `EXISTS` and nested groups; `EXISTS` under `OR` / `XOR` / `NOT`, inside parentheses or
+    in any expression (only a top-level `AND` conjunct is a pattern predicate; `NOT EXISTS` is
+    one); `EXISTS` in an `OPTIONAL MATCH`'s `WHERE`, in the `WHERE` of a `WITH` pipeline or next
+    to a classic `WITH v.col MATCH (v)` bridge; any of this lane next to a hyperedge constraint
+    pattern, on a path-variable pattern (`p = ..`), or in the `MATCH` prefix of a write statement;
+    expression conditions inside an `EXISTS` or a group; edge variables with a wildcard,
+    expression or variable-length hop. A group variable returned or ordered by outside its group
+    is a `Bind` error (unbound).
+
+Remaining gaps: `WITH *`, `COUNT(*)` and variable-vs-variable predicates; a hyperedge constraint
+pattern cannot sit inside a multi-stage pipeline or a join (only as a standalone query or a
+`UNION` branch); no `EXISTS` inside a `WITH` pipeline, no nested `EXISTS` or groups, and no
+`EXISTS` under boolean `OR`/`NOT`; no edge or
+hyperedge properties (none exist in the engine); the planner's statistics are per query (nothing is stored), and
 fan-out for co-membership and long variable-length hops is a heuristic. Python surface not wired.
 
 ### Conformance and verification lane

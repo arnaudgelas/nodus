@@ -30,7 +30,7 @@
 //! [`JOIN_ROW_BUDGET`] intermediate rows is refused with [`GqlError::Eval`].
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use nodus::{
@@ -43,6 +43,7 @@ use crate::binder::{
     Origin, Output,
 };
 use crate::error::{GqlError, Result};
+use crate::ext;
 use crate::value;
 
 /// Upper bound on the rows any intermediate step may hold.
@@ -52,6 +53,17 @@ pub const JOIN_ROW_BUDGET: usize = 2_000_000;
 enum HopKind {
     Rel { relations: Vec<String>, dir: Direction, var_len: Option<(usize, MaxHops)> },
     Comembership { hyper: String, role_a: String, role_b: String, form: ComembershipForm },
+    /// Undirected / wildcard / expression edges and quantified groups (see [`crate::ext`]).
+    Ext(ext::ExtKind),
+}
+
+/// A pattern predicate of the main clause: a semi-join (`EXISTS`) or anti-join (`NOT EXISTS`)
+/// against the inner clause `clause`, correlated through the variables `corr`.
+#[derive(Debug, Clone)]
+struct ExistsDef {
+    clause: usize,
+    negated: bool,
+    corr: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,7 +83,15 @@ struct ClauseDef {
     /// Edge variables bound by the clause.
     edges: Vec<usize>,
     labels: BTreeMap<usize, Vec<String>>,
+    /// Label expressions (`:A|B`, `:!A`) per node variable.
+    label_exprs: BTreeMap<usize, Vec<LabelExpr>>,
     preds: Vec<(usize, Predicate)>,
+    /// Pattern predicates scoped to this clause (main clause only).
+    exists: Vec<ExistsDef>,
+    /// This clause is the inner pattern of a pattern predicate, not a pipeline stage.
+    is_exists: bool,
+    /// For an inner pattern: the outer variables it is correlated through.
+    outer: BTreeSet<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,7 +166,11 @@ fn lower_clause(
         nodes: Vec::new(),
         edges: Vec::new(),
         labels: BTreeMap::new(),
+        label_exprs: BTreeMap::new(),
         preds: Vec::new(),
+        exists: Vec::new(),
+        is_exists: false,
+        outer: BTreeSet::new(),
     };
     let mut nodes = BTreeSet::new();
     for p in patterns {
@@ -162,6 +186,9 @@ fn lower_clause(
                 if !e.contains(l) {
                     e.push(l.clone());
                 }
+            }
+            if let Some(x) = &n.label_expr {
+                c.label_exprs.entry(id).or_default().push(x.clone());
             }
         }
         let mut prev = (0usize, &p.start);
@@ -221,6 +248,36 @@ fn lower_clause(
                     prev = (k, node);
                 }
                 Hop::Hyper { node: None, .. } => return unsupported("a hyperedge constraint inside a join"),
+                Hop::Ext { edge, node } => {
+                    k += 1;
+                    let kind = ext::lower_ext_edge(edge)?;
+                    let ev = match &edge.edge_var {
+                        Some(v) => {
+                            let i = reg.edge(v)?;
+                            c.edges.push(i);
+                            Some(i)
+                        }
+                        None => None,
+                    };
+                    c.hops.push(HopDef {
+                        from: ids[prev.0],
+                        to: ids[k],
+                        kind: HopKind::Ext(ext::ExtKind::Edge(kind)),
+                        edge_var: ev,
+                    });
+                    prev = (k, node);
+                }
+                Hop::Group { inner, min, max, predicates, node, .. } => {
+                    k += 1;
+                    let g = ext::lower_group(inner, predicates, *min, *max)?;
+                    c.hops.push(HopDef {
+                        from: ids[prev.0],
+                        to: ids[k],
+                        kind: HopKind::Ext(ext::ExtKind::Group(g)),
+                        edge_var: None,
+                    });
+                    prev = (k, node);
+                }
             }
         }
     }
@@ -250,6 +307,27 @@ pub(crate) fn lower_join(q: &Query) -> Result<JoinProgram> {
     let first = lower_clause(&mut reg, &q.patterns, &q.predicates, false, &earlier)?;
     earlier.extend(first.nodes.iter().chain(&first.edges));
     clauses.push(first);
+    let mut exists_defs = Vec::new();
+    for e in &q.exists {
+        if !e.nested.is_empty() {
+            return unsupported("a pattern predicate nested inside another pattern predicate");
+        }
+        let known: HashSet<String> = reg.index.keys().cloned().collect();
+        let first_vars: BTreeSet<usize> = clauses[0].nodes.iter().chain(&clauses[0].edges).copied().collect();
+        let mut c = lower_clause(&mut reg, &e.patterns, &e.predicates, false, &first_vars)?;
+        let corr: BTreeSet<usize> = c.nodes.iter().copied().filter(|v| known.contains(&reg.names[*v])).collect();
+        if let Some((v, _)) = c.preds.iter().find(|(v, _)| !c.nodes.contains(v)) {
+            return bind_err(format!("predicate on `{}`, which the EXISTS pattern does not mention", reg.names[*v]));
+        }
+        for v in c.nodes.iter().chain(&c.edges).filter(|v| !corr.contains(v)) {
+            reg.index.remove(&reg.names[*v]);
+        }
+        c.is_exists = true;
+        c.outer = corr.clone();
+        exists_defs.push(ExistsDef { clause: clauses.len(), negated: e.negated, corr: corr.into_iter().collect() });
+        clauses.push(c);
+    }
+    clauses[0].exists = exists_defs;
     for o in &q.optionals {
         let c = lower_clause(&mut reg, &o.patterns, &o.predicates, true, &earlier)?;
         earlier.extend(c.nodes.iter().chain(&c.edges));
@@ -318,6 +396,9 @@ enum StepKind {
     Scan { var: usize },
     Extend { hop: usize, forward: bool, target: usize },
     Verify { hop: usize },
+    /// A pattern predicate (`clauses[0].exists[idx]`), placed as soon as its correlated
+    /// variables are bound.
+    Exists { idx: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -338,6 +419,9 @@ struct Ctx<'s> {
     cands: Vec<Cands>,
     fan: RefCell<HashMap<(String, bool), f64>>,
     succ_cache: RefCell<HashMap<(usize, usize, bool, VertexId), Succ>>,
+    ext: ext::Cache,
+    /// Plans of the inner patterns of pattern predicates, by clause index.
+    exists_plans: RefCell<HashMap<usize, Rc<ClausePlan>>>,
 }
 
 impl<'s> Ctx<'s> {
@@ -349,11 +433,21 @@ impl<'s> Ctx<'s> {
             for &v in &c.nodes {
                 let labels: &[String] = c.labels.get(&v).map_or(&[], Vec::as_slice);
                 let preds: Vec<&Predicate> = c.preds.iter().filter(|(i, _)| *i == v).map(|(_, p)| p).collect();
-                if labels.is_empty() && preds.is_empty() {
+                let exprs: &[LabelExpr] = c.label_exprs.get(&v).map_or(&[], Vec::as_slice);
+                if labels.is_empty() && preds.is_empty() && exprs.is_empty() {
                     continue;
                 }
-                let chain = node_chain(&prog.names[v], labels, &preds);
-                per[v] = Some(run_chain(snap, &chain)?.into_iter().collect());
+                if !labels.is_empty() || !preds.is_empty() {
+                    let chain = node_chain(&prog.names[v], labels, &preds);
+                    per[v] = Some(run_chain(snap, &chain)?.into_iter().collect());
+                }
+                for x in exprs {
+                    let set = ext::eval_label_expr(snap, x, &all)?;
+                    per[v] = Some(match per[v].take() {
+                        Some(prev) => prev.intersection(&set).copied().collect(),
+                        None => set,
+                    });
+                }
             }
             cands.push(per);
         }
@@ -365,6 +459,8 @@ impl<'s> Ctx<'s> {
             cands,
             fan: RefCell::new(HashMap::new()),
             succ_cache: RefCell::new(HashMap::new()),
+            ext: ext::Cache::default(),
+            exists_plans: RefCell::new(HashMap::new()),
         })
     }
 
@@ -424,6 +520,7 @@ impl<'s> Ctx<'s> {
                 }
             }
             HopKind::Comembership { .. } => n.sqrt().max(1.0),
+            HopKind::Ext(k) => ext::fan_out(self.snap, &self.ext, k, forward, n, &|r, o| self.degree(r, o))?,
         })
     }
 }
@@ -444,7 +541,21 @@ fn plan_clause(ctx: &Ctx<'_>, ci: usize, bound_in: &BTreeSet<usize>) -> Result<C
     let mut steps = Vec::new();
     let mut origins = Vec::new();
     let mut rows = 1.0f64;
+    let mut pending: Vec<usize> = (0..c.exists.len()).collect();
+    let mut last: Option<usize> = None;
     loop {
+        // Pattern predicates whose correlated variables are all bound: a filter scoped to the
+        // variable bound last, so it precedes every later hop out of it (filter-before-expand).
+        let ready: Vec<usize> =
+            pending.iter().copied().filter(|&i| c.exists[i].corr.iter().all(|v| bound.contains(v))).collect();
+        for i in ready {
+            steps.push((StepKind::Exists { idx: i }, rows));
+            origins.push(match last {
+                Some(l) => Origin::Filter { var: Some(names[l].clone()) },
+                None => Origin::Shape,
+            });
+            pending.retain(|x| *x != i);
+        }
         // Membership tests first: both ends bound.
         let mut progressed = true;
         while progressed {
@@ -486,6 +597,7 @@ fn plan_clause(ctx: &Ctx<'_>, ci: usize, bound_in: &BTreeSet<usize>) -> Result<C
             origins.push(Origin::Hop { from: Some(names[src].clone()), to: Some(names[target].clone()) });
             origins.push(Origin::Filter { var: Some(names[target].clone()) });
             bound.insert(target);
+            last = Some(target);
             if let Some(e) = hd.edge_var {
                 bound.insert(e);
             }
@@ -501,6 +613,7 @@ fn plan_clause(ctx: &Ctx<'_>, ci: usize, bound_in: &BTreeSet<usize>) -> Result<C
                 steps.push((StepKind::Scan { var: v }, rows));
                 origins.push(Origin::Filter { var: Some(names[v].clone()) });
                 bound.insert(v);
+                last = Some(v);
             }
             None => break,
         }
@@ -511,7 +624,10 @@ fn plan_clause(ctx: &Ctx<'_>, ci: usize, bound_in: &BTreeSet<usize>) -> Result<C
 
 /// Variables bound once clauses `0..ci` have run.
 fn bound_before(prog: &JoinProgram, ci: usize) -> BTreeSet<usize> {
-    prog.clauses[..ci].iter().flat_map(|c| c.nodes.iter().chain(&c.edges)).copied().collect()
+    if prog.clauses[ci].is_exists {
+        return prog.clauses[ci].outer.clone();
+    }
+    prog.clauses[..ci].iter().filter(|c| !c.is_exists).flat_map(|c| c.nodes.iter().chain(&c.edges)).copied().collect()
 }
 
 fn plan_all(ctx: &Ctx<'_>) -> Result<Vec<ClausePlan>> {
@@ -540,7 +656,14 @@ fn explain_clause_plan(ctx: &Ctx<'_>, ci: usize, p: &ClausePlan) -> String {
     let prog = ctx.prog;
     let c = &prog.clauses[ci];
     let mut out = String::new();
-    out.push_str(&format!("{} clause {ci}\n", if c.optional { "optional" } else { "match" }));
+    let kind = if c.is_exists {
+        "exists"
+    } else if c.optional {
+        "optional"
+    } else {
+        "match"
+    };
+    out.push_str(&format!("{kind} clause {ci}\n"));
     for (s, est) in &p.steps {
         let line = match s {
             StepKind::Scan { var } => format!("scan {} (candidates {})", prog.names[*var], ctx.size(ci, *var)),
@@ -558,6 +681,16 @@ fn explain_clause_plan(ctx: &Ctx<'_>, ci: usize, p: &ClausePlan) -> String {
             StepKind::Verify { hop } => {
                 let h = &c.hops[*hop];
                 format!("verify {} - {} via {}", prog.names[h.from], prog.names[h.to], describe(&h.kind))
+            }
+            StepKind::Exists { idx } => {
+                let e = &c.exists[*idx];
+                let corr: Vec<&str> = e.corr.iter().map(|v| prog.names[*v].as_str()).collect();
+                format!(
+                    "{} (clause {}) correlated on [{}]",
+                    if e.negated { "anti-join NOT EXISTS" } else { "semi-join EXISTS" },
+                    e.clause,
+                    corr.join(", ")
+                )
             }
         };
         out.push_str(&format!("  {line}  est rows {est:.1}\n"));
@@ -577,6 +710,7 @@ fn describe(k: &HopKind) -> String {
             format!("[{}{vl}]{arrow}", relations.join("|"))
         }
         HopKind::Comembership { hyper, .. } => format!("co-membership({hyper})"),
+        HopKind::Ext(k) => ext::describe(k),
     }
 }
 
@@ -648,6 +782,7 @@ impl Ctx<'_> {
                     r.vertices.into_iter().map(|n| (n, None)).collect()
                 }
             }
+            HopKind::Ext(k) => ext::succ(self.snap, &self.ext, k, (ci, hop), forward, v, &self.all)?,
             HopKind::Comembership { hyper, role_a, role_b, form } => {
                 let (ra, rb) = if forward { (role_a, role_b) } else { (role_b, role_a) };
                 let step = QueryStep::Comembership {
@@ -699,6 +834,16 @@ impl Ctx<'_> {
                         }
                         out.push(nr);
                         budget(out.len())?;
+                    }
+                }
+            }
+            StepKind::Exists { idx } => {
+                let e = &c.exists[*idx];
+                let plan = Rc::clone(self.exists_plans.borrow().get(&e.clause).expect("inner pattern is planned"));
+                for r in rows {
+                    let found = !self.run_clause(e.clause, &plan, vec![r.clone()])?.is_empty();
+                    if found != e.negated {
+                        out.push(r);
                     }
                 }
             }
@@ -888,8 +1033,16 @@ pub(crate) fn aggregate(f: AggFn, vals: &[Value]) -> Result<Cell> {
 pub(crate) fn run(prog: &JoinProgram, snap: &Snapshot) -> Result<Output> {
     let ctx = Ctx::new(snap, prog)?;
     let plans = plan_all(&ctx)?;
+    for (ci, plan) in plans.iter().enumerate() {
+        if prog.clauses[ci].is_exists {
+            ctx.exists_plans.borrow_mut().insert(ci, Rc::new(plan.clone()));
+        }
+    }
     let mut rows: Vec<Row> = vec![vec![Bind::Unbound; prog.names.len()]];
     for (ci, plan) in plans.iter().enumerate() {
+        if prog.clauses[ci].is_exists {
+            continue;
+        }
         rows = ctx.run_clause(ci, plan, rows)?;
         if rows.is_empty() && !prog.clauses[ci].optional {
             break;

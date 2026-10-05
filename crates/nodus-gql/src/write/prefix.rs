@@ -33,6 +33,13 @@ pub(crate) struct Prepared {
     pub synthetic: BTreeSet<String>,
 }
 
+fn prefix_ext() -> GqlError {
+    GqlError::Unsupported(
+        "undirected / wildcard edges and quantified groups are not supported in the MATCH prefix of a write statement"
+            .into(),
+    )
+}
+
 pub(crate) fn prepare(q: &Query) -> Result<Prepared> {
     let mut query = q.clone();
     let mut kinds: BTreeMap<String, Kind> = BTreeMap::new();
@@ -59,6 +66,7 @@ pub(crate) fn prepare(q: &Query) -> Result<Prepared> {
                     taken.extend(node.iter().filter_map(|n| n.var.clone()));
                 }
                 Hop::Bridge { .. } => {}
+                Hop::Ext { .. } | Hop::Group { .. } => return Err(prefix_ext()),
             }
         }
     }
@@ -133,6 +141,7 @@ pub(crate) fn prepare(q: &Query) -> Result<Prepared> {
                     }
                 }
                 Hop::Bridge { .. } => {}
+                Hop::Ext { .. } | Hop::Group { .. } => return Err(prefix_ext()),
             }
         }
     }

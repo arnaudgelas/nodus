@@ -18,8 +18,15 @@
 //!   [WHERE ..]} RETURN item {, item} [LIMIT n]`, optionally `UNION`ed with further such
 //!   queries, or `CALL kernel(args)` in place of `RETURN`.
 //! * node `(var:Label)`, both optional; hops `-[:r]->`, `<-[:r]-`, *ext* `[:r1|r2]`,
-//!   `[:r*]`, `*n`, `*n..m`, `*n..`, `*..m` (default min 1). No `-[..]-` (undirected).
+//!   `[:r*]`, `*n`, `*n..m`, `*n..`, `*..m` (default min 1).
 //!   *ext* edge variable `-[e:sent]->` binds edge identity (one relation, one hop).
+//! * *ext* pattern lane (design doc section 7): undirected hops
+//!   `-[:r]-`, `<-[:r]->`, `--`; relation wildcards and expressions `-[]->`, `-->`, `-[:!r]->`,
+//!   `-[:!(r|s)]-`, `-[:r|!s]->` over the declared binary relations; label expressions
+//!   `(n:A|B)`, `:A&B`, `:!A`, `:(A|B)&!C`; quantified groups `(a) ((x)-[:r]->(y)){1,3} (b)`
+//!   (`{n}`, `{n,}`, `{n,m}`, `{,m}`, `*`, `+`, `?`, optional inner `WHERE`); pattern
+//!   predicates `WHERE [NOT] EXISTS { [MATCH] pattern [WHERE ..] }` as semi / anti-joins. All
+//!   run on the [`join`] evaluator.
 //! * *ext* predicates: `var.col = lit`, `<> lit` (or `!=`), `< <= > >= lit`, `IS NULL`,
 //!   `IS NOT NULL`. All are the engine's `Predicate` (the ordered forms are its additive
 //!   `Lt/Le/Gt/Ge`), emitted as a `FilterMask` at the variable's scope position.
@@ -80,8 +87,10 @@ pub(crate) mod call_hyper;
 pub mod join;
 pub mod error;
 pub mod expr;
+mod ext;
 pub mod lexer;
 pub mod parser;
+mod parser_ext;
 pub mod shape;
 pub mod pipeline;
 pub mod paths;
@@ -106,9 +115,13 @@ pub fn compile(text: &str) -> Result<Compiled> {
     let has_paths = parsed.as_ref().is_ok_and(|q| {
         q.patterns.iter().chain(q.unions.iter().flat_map(|u| &u.patterns)).any(|p| p.path.is_some())
     });
+    // Likewise for a single query with pattern predicates (`EXISTS { .. }`): the pipeline has
+    // none, and its refusal would hide the classic binder's reason. (A `UNION` is bound branch
+    // by branch by the pipeline, which accepts an `EXISTS` branch the classic binder parsed.)
+    let has_exists = parsed.as_ref().is_ok_and(|q| q.unions.is_empty() && !q.exists.is_empty());
     match parsed.and_then(|q| lower(&q)) {
         Ok(c) => Ok(c),
-        Err(e @ (GqlError::Syntax { .. } | GqlError::Unsupported(_))) if !has_paths => {
+        Err(e @ (GqlError::Syntax { .. } | GqlError::Unsupported(_))) if !has_paths && !has_exists => {
             pipeline::compile_staged(text).map_err(|pe| parser::furthest(e, pe))
         }
         Err(e) => Err(e),

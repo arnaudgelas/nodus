@@ -355,6 +355,9 @@ fn lower_part(part: &Part) -> Result<StagedPlan> {
                             Hop::Hyper { edge_var: Some(e), .. } => {
                                 pat_vars.insert(e);
                             }
+                            Hop::Ext { edge: ExtEdge { edge_var: Some(e), .. }, .. } => {
+                                pat_vars.insert(e);
+                            }
                             _ => {}
                         }
                     }
@@ -779,7 +782,7 @@ impl StagedPlan {
 #[derive(Debug, Clone)]
 enum BranchRun {
     /// A branch the classic binder accepted; `names` are its `RETURN` item names.
-    Classic { compiled: Compiled, query: Query },
+    Classic { compiled: Compiled, query: Box<Query> },
     Staged(StagedPlan),
 }
 
@@ -873,7 +876,7 @@ fn lower_branch(b: Branch, role: Role) -> Result<(BranchRun, Option<usize>)> {
     if let Some(mut q) = classic {
         let limit = if take { q.limit.take() } else { None };
         match crate::lower(&q) {
-            Ok(c) => return Ok((BranchRun::Classic { compiled: c, query: q }, limit)),
+            Ok(c) => return Ok((BranchRun::Classic { compiled: c, query: Box::new(q) }, limit)),
             Err(e @ (GqlError::Syntax { .. } | GqlError::Unsupported(_))) => {
                 if part.is_none() {
                     return Err(furthest(e, perr.expect("staged parse failed")));

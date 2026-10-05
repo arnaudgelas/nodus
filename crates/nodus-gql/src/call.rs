@@ -69,6 +69,7 @@ fn seed_query(q: &Query, kernel: &str, var: &str) -> Result<Box<Compiled>> {
         call: None,
         unions: Vec::new(),
         shape: None,
+        exists: q.exists.clone(),
     };
     Ok(Box::new(lower(&sub)?))
 }

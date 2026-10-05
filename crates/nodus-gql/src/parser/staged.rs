@@ -24,13 +24,16 @@ use super::Parser;
 
 /// Parse `src` with the staged grammar.
 pub(crate) fn parse_staged(src: &str) -> Result<StagedQuery> {
-    let mut p = Parser { toks: lex(src)?, i: 0, residual: Vec::new() };
+    let mut p = Parser { toks: lex(src)?, i: 0, residual: Vec::new(), depth: 0 };
     let q = p.staged_query()?;
     if p.peek() != &Token::Eof {
         return syntax(p.pos(), format!("unexpected trailing {:?}", p.peek()));
     }
     Ok(q)
 }
+
+/// The refusal for `EXISTS { .. }` in a staged `WHERE`.
+const EXISTS_IN_PIPELINE: &str = "EXISTS { pattern } is not supported in a WITH pipeline";
 
 /// The error that got furthest into the text (the more informative one).
 pub(crate) fn furthest(classic: GqlError, staged: GqlError) -> GqlError {
@@ -39,6 +42,8 @@ pub(crate) fn furthest(classic: GqlError, staged: GqlError) -> GqlError {
         // The classic reading got past the grammar and was refused for a stated reason; the
         // staged parser merely did not recognise the text.
         (GqlError::Unsupported(_), GqlError::Syntax { .. }) => classic,
+        // The staged grammar has no pattern predicates; the classic reason is the real one.
+        (GqlError::Unsupported(_), GqlError::Unsupported(m)) if m == EXISTS_IN_PIPELINE => classic,
         _ => staged,
     }
 }
@@ -196,6 +201,9 @@ impl Parser {
     fn staged_where(&mut self) -> Result<Vec<StagedPred>> {
         let mut preds = Vec::new();
         if self.eat_kw("WHERE") {
+            if crate::expr::exists_at(&self.toks, self.i) {
+                return Err(GqlError::Unsupported(EXISTS_IN_PIPELINE.into()));
+            }
             preds.push(self.staged_pred()?);
             while self.eat_kw("AND") {
                 preds.push(self.staged_pred()?);

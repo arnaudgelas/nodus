@@ -222,7 +222,7 @@ impl<'a> Run<'a> {
     fn find(&self, n: &InsNode, props: &[(String, Value)]) -> Result<Vec<VertexId>> {
         let q = Query {
             patterns: vec![Pattern {
-                start: NodePattern { var: Some("m".into()), label: n.labels.first().cloned(), pos: 0 },
+                start: NodePattern { var: Some("m".into()), label: n.labels.first().cloned(), label_expr: None, pos: 0 },
                 hops: vec![],
                 path: None,
             }],
@@ -236,6 +236,7 @@ impl<'a> Run<'a> {
             call: None,
             unions: vec![],
             shape: None,
+            exists: vec![],
         };
         let mut cands: BTreeSet<VertexId> = BTreeSet::new();
         match crate::binder::lower(&q).and_then(|c| c.run(self.snap)) {

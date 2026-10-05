@@ -57,7 +57,7 @@ pub enum Token {
     Question,
     /// `|`
     Pipe,
-    /// `+` (expressions only)
+    /// `+` (expressions; quantifier `+`)
     Plus,
     /// `/` (expressions only)
     Slash,
@@ -65,6 +65,10 @@ pub enum Token {
     Percent,
     /// `+=` (property-map merge in `SET`)
     PlusEq,
+    /// `&`
+    Amp,
+    /// `!` (not followed by `=`)
+    Bang,
     /// End of input.
     Eof,
 }
@@ -99,6 +103,8 @@ pub fn lex(src: &str) -> Result<Vec<(Token, usize)>> {
             b'+' => out.push((Token::Plus, start)),
             b'/' => out.push((Token::Slash, start)),
             b'%' => out.push((Token::Percent, start)),
+            b'&' => out.push((Token::Amp, start)),
+            b'!' if next != Some(b'=') => out.push((Token::Bang, start)),
             b'[' => out.push((Token::LBracket, start)),
             b']' if next == Some(b'=') => {
                 out.push((Token::HyperClose, start));
