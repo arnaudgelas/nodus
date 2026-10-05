@@ -118,7 +118,7 @@ not, promise path enumeration (that stays v2-of-v2 / genuinely future work, per 
 
 ## 5. What this deliberately excludes
 
-- **Joins are not exposed in `MATCH`.** Two independent `MATCH` clauses joined on a shared
+- **Joins (superseded: see section 7).** Originally: joins are not exposed in `MATCH`. Two independent `MATCH` clauses joined on a shared
   variable would require exactly the query-planning D-28 already flagged as unenforceable
   without real multi-variable binding scope (`docs/V0-SCAFFOLD-STATUS.md`'s D-28 section).
   Until that exists, a query needing a join should say so structurally (two named
@@ -127,7 +127,7 @@ not, promise path enumeration (that stays v2-of-v2 / genuinely future work, per 
 - **No write operations.** `CREATE`/`SET`/`DELETE` are out of scope for a query language
   layered over a read-only builder; mutation is the Rust/Python `Database::commit` API,
   unchanged.
-- **No cost-based query planning.** The grammar compiles to a straight-line D-28 `Plan`
+- **No cost-based query planning (superseded for joins: section 7).** The grammar compiles to a straight-line D-28 `Plan`
   (`crates/nodus-algo/src/plan.rs`) in source order — no reordering, no join-order
   selection. This matches D-28's own current scope exactly, not a new limitation invented
   here.
@@ -144,7 +144,7 @@ tested implementation to compile down to.
 
 A first implementation now exists as a separate crate (lexer, parser, AST, binder lowering
 onto the facade's `QuerySpec`/`HyperEdgeQuery`; hand-written, no new dependencies, no GraphBLAS
-types). Tests: `crates/nodus-gql/tests/golden_gql.rs` (golden queries GQ-01..14, 16, 18..20 plus
+types). Tests: `crates/nodus-gql/tests/golden_gql.rs` (golden queries GQ-01..24 plus
 the section 3 `Sale` example, checked against the documented answers and an independent naive
 evaluator).
 
@@ -159,7 +159,45 @@ Filter-before-expand is enforced by scope: each `WHERE` predicate is emitted rig
 node that binds its variable, every emitted step carries an `Origin`, and `verify_scopes`
 rejects any filter ordered after a hop out of its variable.
 
-Gaps: no union (GQ-15) or `or_role` (GQ-17), no `Collect` bridge (GQ-23), no analytics kernels
-(GQ-22/24), no edge identity (GQ-21), no ordered predicates, no multi-variable `RETURN` over
-vertex patterns (a join), no statistics or cost-based reordering (source order only), no
-`OPTIONAL MATCH`/aggregation beyond `COUNT`. Python surface not wired.
+Later additions (same crate, all checked against the documented golden answers and the
+independent naive oracle in `crates/nodus-gql/tests/{common,golden_gql_v2}.rs`):
+
+- **Union (GQ-15)**: `q1 UNION q2 ..`, lowered to the engine's `QueryStep::Union`. Every branch
+  is a set-valued `MATCH .. RETURN <terminal>`; only the last may carry a projection, `COUNT` or
+  `LIMIT`, which then shapes the whole union.
+- **`or_role` (GQ-17)**: `=[m:T {r1: a} OR {r2: d}]=`; each alternative is a role conjunction run
+  through the builder's `hyperedges_where`/`and_role`/`or_role`, and the edge sets are united.
+- **`Collect` bridge (GQ-23)**: `.. WITH p.col MATCH (p)-..` lowers to `Gather` then `Collect`;
+  the executor plan shows the `Bind`/`Collect` bridges exactly as in the builder.
+- **Analytics (GQ-22/24)**: `CALL triangle_count | degree_stats | degree_summary |
+  connected_components | pagerank | bfs (rel [, ..])` over the facade's `LiveView`; results are
+  `Output::Table` of vertex ids and plain values, no GraphBLAS type. `bfs` takes its seed from a
+  preceding `MATCH` (one relational predicate choosing the seed of a graph kernel).
+- **Edge identity (GQ-21)**: `-[e:sent]->` binds the edge; `RETURN e` / `COUNT(e)` give `EdgeId`s
+  (parallel edges are distinct). Needs an identified relation (the engine's typed error otherwise).
+- **Ordered predicates**: `< <= > >=` on numbers, strings, timestamps and booleans; a null or an
+  incomparable pair never matches (as `Eq`). The engine has no ordered predicate, so the binder
+  gathers the column and intersects an explicit vertex set at the position the `FilterMask` would
+  have had (cost O(live vertices) per ordered predicate; a facade-level predicate would let the
+  engine do it on the column).
+- **Joins, `OPTIONAL MATCH`, aggregates**: queries that are not one set-valued chain run on a
+  binding-table evaluator (`crates/nodus-gql/src/join.rs`) that uses the engine for per-variable
+  candidate sets and per-hop neighbour / reach / co-membership operators. Matches are projected
+  onto the returned variables and de-duplicated; `SUM/AVG/MIN/MAX/COUNT` group by the other
+  `RETURN` items; `OPTIONAL MATCH` binds nulls per outer row; intermediate results are capped
+  (`JOIN_ROW_BUDGET`, a typed `GqlError::Eval`). This deliberately reverses §5's "joins are not
+  exposed": the cap and the set semantics are the guard, and no execution model changed.
+- **Planner statistics, cost-based order**: exact candidate-set sizes plus sampled average
+  degrees per relation and direction; the planner starts at the cheapest variable and greedily
+  takes the cheapest hop out of the bound set, walking hops backwards when that is cheaper.
+  Every plan's `Origin` list goes through `verify_scopes`, so a variable's filter is always
+  emitted before any hop leaving it, whatever order was chosen
+  (`Compiled::plan_origins`, `Compiled::explain`). The set-valued chain stays source order.
+
+Remaining gaps: no `ORDER BY`/`DISTINCT`/`SKIP`; `WITH` is only the single-variable
+`Gather -> Collect` bridge, not a general projection; no `WITH`, `UNION` or hyperedge constraint
+inside the join evaluator, and no `UNION` of joins; no undirected edges; sssp and the hypergraph
+kernels (`hyperdegree`, `s_components`, clustering) are not exposed through `CALL`; no edge or
+hyperedge properties (none exist in the engine); ordered predicates are not pushed into the
+engine (scan-and-intersect); the planner's statistics are per query (nothing is stored), and
+fan-out for co-membership and long variable-length hops is a heuristic. Python surface not wired.

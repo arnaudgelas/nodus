@@ -322,6 +322,7 @@ struct ClausePlan {
 }
 
 type Cands = Vec<Option<BTreeSet<VertexId>>>;
+type Succ = Rc<Vec<(VertexId, Option<EdgeId>)>>;
 
 struct Ctx<'s> {
     snap: &'s Snapshot,
@@ -331,7 +332,7 @@ struct Ctx<'s> {
     /// Per clause, per variable: the candidate set (`None` = unconstrained).
     cands: Vec<Cands>,
     fan: RefCell<HashMap<(String, bool), f64>>,
-    succ_cache: RefCell<HashMap<(usize, usize, bool, VertexId), Rc<Vec<(VertexId, Option<EdgeId>)>>>>,
+    succ_cache: RefCell<HashMap<(usize, usize, bool, VertexId), Succ>>,
 }
 
 impl<'s> Ctx<'s> {
@@ -592,7 +593,7 @@ fn budget(len: usize) -> Result<()> {
 }
 
 impl Ctx<'_> {
-    fn succ(&self, ci: usize, hop: usize, forward: bool, v: VertexId) -> Result<Rc<Vec<(VertexId, Option<EdgeId>)>>> {
+    fn succ(&self, ci: usize, hop: usize, forward: bool, v: VertexId) -> Result<Succ> {
         let key = (ci, hop, forward, v);
         if let Some(r) = self.succ_cache.borrow().get(&key) {
             return Ok(Rc::clone(r));

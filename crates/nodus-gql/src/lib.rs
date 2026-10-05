@@ -14,24 +14,42 @@
 //!
 //! ## Grammar as implemented (differences from the doc sketch are marked *ext*)
 //!
-//! * `MATCH pattern {, pattern} [WHERE pred {AND pred}] RETURN item {, item} [LIMIT n]`
+//! * `MATCH pattern {, pattern} [WHERE pred {AND pred}] {OPTIONAL MATCH pattern {, pattern}
+//!   [WHERE ..]} RETURN item {, item} [LIMIT n]`, optionally `UNION`ed with further such
+//!   queries, or `CALL kernel(args)` in place of `RETURN`.
 //! * node `(var:Label)`, both optional; hops `-[:r]->`, `<-[:r]-`, *ext* `[:r1|r2]`,
 //!   `[:r*]`, `*n`, `*n..m`, `*n..`, `*..m` (default min 1). No `-[..]-` (undirected).
-//! * *ext* predicates: `var.col = lit`, `<> lit` (or `!=`), `IS NULL`, `IS NOT NULL` --
-//!   exactly the engine's four `Predicate` forms. `<`, `>`, ... are refused with a reason.
+//!   *ext* edge variable `-[e:sent]->` binds edge identity (one relation, one hop).
+//! * *ext* predicates: `var.col = lit`, `<> lit` (or `!=`), `< <= > >= lit`, `IS NULL`,
+//!   `IS NOT NULL`. The first, second, fourth and fifth are the engine's `Predicate`; the
+//!   ordered forms are evaluated by the binder (a gather plus an explicit intersect at the
+//!   same scope position).
 //! * hyperedge constraint (doc section 3): `(b) =[h:Type {role: a, role: b, role: ?}]=`;
-//!   *ext* optional edge variable `h`, returnable as `h`, `COUNT(h)`, `h.role`.
+//!   *ext* optional edge variable `h`, returnable as `h`, `COUNT(h)`, `h.role`; *ext*
+//!   `OR` alternatives, `=[m:T {r1: a} OR {r2: d}]=` (a disjunction of role conjunctions,
+//!   the `or_role` of the builder).
 //! * *ext* co-membership hop: `(a)=[:T {r1: a, r2: b} [USING MATRIX [BUDGET n]]]=(b)`.
-//! * `RETURN var | var.col | COUNT(var)`, *ext* `LIMIT n`.
+//! * *ext* `WITH v.col, ..` between two `MATCH`es: the D-28 `Gather` -> `Collect` bridge,
+//!   `MATCH (p:Person) WHERE .. WITH p.name MATCH (p)-[:knows]->(x) RETURN x`.
+//! * `RETURN var | var.col | COUNT(var) | SUM|AVG|MIN|MAX(var.col)`, *ext* `LIMIT n`;
+//!   non-aggregate items are the grouping key.
+//! * *ext* `CALL triangle_count(rel) | degree_stats(rel) | degree_summary(rel) |
+//!   connected_components(rel) | pagerank(rel [, damping, tol, iters]) | bfs(rel, seed_var)`
+//!   (`bfs` takes its seed from a preceding `MATCH`, which must yield exactly one vertex).
 //!
 //! ## Semantics worth knowing
 //!
-//! * Sets, not binding tables: only the pattern's **terminal** variable can be returned;
-//!   several patterns must share that terminal variable (their sets are intersected).
-//!   Anything needing a join is refused with [`GqlError::Unsupported`].
+//! * Set semantics throughout. A query whose pattern ends at one named terminal variable and
+//!   returns only it (or its properties, or `COUNT` of it) is lowered to the engine's own
+//!   set-valued chain. Anything else (several returned variables, a returned non-terminal
+//!   variable, a cycle or shared join variable, edge variables, `OPTIONAL MATCH`, grouping,
+//!   `SUM`/`AVG`/`MIN`/`MAX`) runs on the binding-table evaluator in [`join`]: matches are
+//!   projected onto the returned variables and de-duplicated, and a statistics-based planner
+//!   orders the work. Both paths apply a variable's filters when it is bound.
 //! * Filter-before-expand is mechanical: see [`binder`] and [`verify_scopes`].
-//! * A role variable of a hyperedge constraint denotes a vertex set; at most one may hold
-//!   more than one vertex (it becomes `from_role` + `or_role`, the rest `and_role`).
+//! * A role variable of a hyperedge constraint denotes a vertex set; at most one per
+//!   alternative may hold more than one vertex (it becomes `from_role` + `or_role`, the rest
+//!   `and_role`).
 
 #![forbid(unsafe_code)]
 
@@ -44,7 +62,7 @@ pub mod lexer;
 pub mod parser;
 pub mod value;
 
-pub use binder::{lower, verify_scopes, Compiled, Origin, Output};
+pub use binder::{lower, verify_scopes, Cell, Compiled, Origin, Output};
 pub use error::{GqlError, Result};
 pub use parser::parse;
 
