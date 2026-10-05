@@ -7,7 +7,7 @@
 //!
 //! 1. **Candidate sets.** Every variable's labels and `WHERE` predicates are compiled to the
 //!    same filter chain the set-valued path uses and run through the engine
-//!    ([`crate::binder::node_chain`]). That is the *filter* side of filter-before-expand: a
+//!    (`crate::binder::node_chain`). That is the *filter* side of filter-before-expand: a
 //!    variable's constraints are applied when it is bound, never later.
 //! 2. **Statistics.** The exact candidate sizes plus a sampled average degree per relation and
 //!    direction give each step an estimated row count.
