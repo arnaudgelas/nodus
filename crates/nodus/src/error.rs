@@ -139,6 +139,9 @@ pub enum Error {
     /// may or may not be present after reopening (it was durable iff its `Commit` record
     /// reached the disk).
     NeedsReopen(String),
+    /// A write was attempted on a database opened read-only
+    /// ([`crate::DurableOptions::read_only`] / [`crate::Database::open_read_only`]).
+    ReadOnly,
     /// An engine-level failure underneath the API (a GraphBLAS status other than success).
     /// Not caller-actionable; see the module doc comment for why this is a string.
     Internal(String),
@@ -190,6 +193,7 @@ impl fmt::Display for Error {
             Error::NegativeCycle => write!(f, "a negative-weight cycle is reachable from the source"),
             Error::Recovery(m) => write!(f, "recovery failed: {m}"),
             Error::NeedsReopen(m) => write!(f, "database needs reopen (writes refused): {m}"),
+            Error::ReadOnly => write!(f, "database was opened read-only; writes and checkpoints are refused"),
             Error::Internal(m) => write!(f, "internal engine error: {m}"),
         }
     }

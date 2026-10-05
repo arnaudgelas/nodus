@@ -156,7 +156,7 @@ fn to_py_err(e: Error) -> PyErr {
         Error::ForkUnsafe { .. } => ForkUnsafeError::new_err(msg),
         Error::TransactionFinished => PyRuntimeError::new_err(msg),
         Error::Io(_) => PyOSError::new_err(msg),
-        Error::Checkpoint(_) | Error::Internal(_) | Error::Recovery(_) | Error::NeedsReopen(_) => {
+        Error::Checkpoint(_) | Error::Internal(_) | Error::Recovery(_) | Error::NeedsReopen(_) | Error::ReadOnly => {
             NodusError::new_err(msg)
         }
         Error::Hif { .. } => HifError::new_err(msg),

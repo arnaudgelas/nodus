@@ -541,3 +541,93 @@ fn in_memory_databases_are_unaffected() {
     assert!(db.checkpoint().is_err());
     db.commit(|t| t.declare_relation("r")).unwrap();
 }
+
+/// Every log segment under `dir` (file name -> bytes), so a test can prove a read-only open
+/// changed nothing it is documented not to change.
+fn wal_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for (_, p) in nodus_store::segment::list_segments(&dir.join("wal")).unwrap() {
+        out.push((p.file_name().unwrap().to_string_lossy().into_owned(), fs::read(&p).unwrap()));
+    }
+    out
+}
+
+#[test]
+fn read_only_open_recovers_the_oracle_state_and_touches_neither_log_nor_checkpoint() {
+    let dir = temp_dir("ro");
+    let mut rng = Rng::new(31);
+    let mut run = Run::new(Database::open_with(&dir, small_opts()).unwrap());
+    drive(&mut run, &mut rng, 8);
+    run.db.checkpoint().unwrap();
+    drive(&mut run, &mut rng, 8);
+    let model = run.model.clone();
+    let manifest_before = fs::read(dir.join("MANIFEST")).unwrap();
+    drop(run.db);
+
+    // A torn tail (garbage after the last commit) is ignored in memory and left on disk.
+    let seg = last_segment(&dir);
+    let mut bytes = fs::read(&seg).unwrap();
+    let clean_len = bytes.len();
+    bytes.extend_from_slice(&[0xAB; 37]);
+    fs::write(&seg, &bytes).unwrap();
+    let files_before = wal_files(&dir);
+
+    let ro = Database::open_read_only(&dir).unwrap();
+    assert!(ro.is_read_only());
+    assert!(!ro.is_durable());
+    assert_matches_model(&ro, &model, "read-only");
+    // Every mutation path is refused with a typed error; reads keep working.
+    assert!(matches!(ro.try_write(), Err(Error::ReadOnly)));
+    assert!(matches!(ro.commit(|t| t.declare_relation("zz")), Err(Error::ReadOnly)));
+    assert!(matches!(ro.checkpoint(), Err(Error::ReadOnly)));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ro.write())).is_err());
+    // Other readers may open alongside; a read-write opener is excluded.
+    let ro2 = Database::open_read_only(&dir).unwrap();
+    assert_matches_model(&ro2, &model, "second read-only");
+    assert!(matches!(Database::open_with(&dir, small_opts()), Err(Error::Io(_))));
+    drop((ro, ro2));
+
+    assert_eq!(wal_files(&dir), files_before, "read-only open modified the log");
+    assert_eq!(fs::read(dir.join("MANIFEST")).unwrap(), manifest_before, "read-only open modified MANIFEST");
+
+    // A read-write open still repairs the tail and recovers the same state.
+    let rw = Database::open_with(&dir, small_opts()).unwrap();
+    assert_matches_model(&rw, &model, "read-write after read-only");
+    assert_eq!(fs::metadata(&seg).unwrap().len() as usize, clean_len);
+    // ... and excludes a read-only opener while it is open.
+    assert!(matches!(Database::open_read_only(&dir), Err(Error::Io(_))));
+    drop(rw);
+
+    // A directory that does not exist is an error, and is not created.
+    let missing = dir.join("nope");
+    assert!(Database::open_read_only(&missing).is_err());
+    assert!(!missing.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replay_publishes_once_per_batch_not_once_per_transaction() {
+    let dir = temp_dir("batch");
+    let mut rng = Rng::new(77);
+    let mut run = Run::new(Database::open_with(&dir, small_opts()).unwrap());
+    // Many small committed transactions (more than one replay batch).
+    let mut committed = 0;
+    while committed < 600 {
+        let t = gen_transaction(&mut rng, run.verts.len(), run.hedges.len(), 2);
+        if run.apply(&t) {
+            committed += 1;
+        }
+    }
+    let live_epoch = run.db.snapshot().epoch();
+    let Run { db, model, .. } = run;
+    drop(db);
+    let db = Database::open_with(&dir, small_opts()).unwrap();
+    assert_matches_model(&db, &model, "batched replay");
+    let replayed_epoch = db.snapshot().epoch();
+    assert!(live_epoch > 500, "live database publishes once per commit (epoch {live_epoch})");
+    assert!(replayed_epoch <= 4, "601 transactions replayed as a handful of batches (epoch {replayed_epoch})");
+    drop(db);
+    let ro = Database::open_read_only(&dir).unwrap();
+    assert_matches_model(&ro, &model, "batched replay, read-only");
+    let _ = fs::remove_dir_all(&dir);
+}

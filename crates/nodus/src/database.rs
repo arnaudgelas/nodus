@@ -22,7 +22,7 @@ use nodus_core::{
     IdentifiedRelation, SlotReusePolicy, SnapshotRegistry, StructuralRelation, Value, VertexId, VertexSlotAllocator,
 };
 use nodus_core::maintenance::compact_pass;
-use nodus_store::{CheckpointStore, Log, LogConfig, MemoryLimit, Recovery, RecoveryMode, RecoveryOutcome, RecoveryPlan};
+use nodus_store::{CheckpointStore, Log, LogConfig, MemoryLimit, Record, RecoveryPlan};
 
 use crate::error::{Error, Result};
 use crate::snapshot::Snapshot;
@@ -75,6 +75,11 @@ struct Inner {
     /// Set (with a reason) once the database can no longer guarantee that memory matches the
     /// log; see [`Error::NeedsReopen`].
     failed: Mutex<Option<String>>,
+    /// `true` for a database opened with [`DurableOptions::read_only`]: every write and
+    /// checkpoint is refused with [`Error::ReadOnly`] and nothing on disk is modified.
+    read_only: AtomicBool,
+    /// The shared directory lock a read-only database holds for its lifetime.
+    read_lock: Mutex<Option<std::fs::File>>,
 }
 
 /// One compaction pass over `inner`'s current snapshot (plan off-lock, compare-and-swap).
@@ -204,6 +209,8 @@ impl Database {
                 wal: Mutex::new(None),
                 durable: AtomicBool::new(false),
                 failed: Mutex::new(None),
+                read_only: AtomicBool::new(false),
+                read_lock: Mutex::new(None),
             }),
         }
     }
@@ -285,6 +292,9 @@ impl Database {
     /// that is not a log directory this build wrote, or a log whose final segment was
     /// deleted, cannot always be told apart from a shorter valid log.
     pub fn open_with(path: impl AsRef<Path>, opts: DurableOptions) -> Result<Self> {
+        if opts.read_only {
+            return Self::open_read_only_with(path.as_ref(), &opts);
+        }
         let root = path.as_ref();
         std::fs::create_dir_all(root)?;
         let root = std::fs::canonicalize(root)?;
@@ -315,18 +325,7 @@ impl Database {
             .map_err(|e| Error::Recovery(e.to_string()))?;
         let last_txn = plan.last_txn_id().unwrap_or(0).max(watermark);
         let db = Self::from_core(snapshot, CompactionPolicy::EveryCommit, ctx);
-        // Replay: each log transaction is one `Data` record. It is applied to a fresh working
-        // copy and published only if the whole transaction applied, so a failed attempt
-        // leaves the loaded state untouched and the retry starts clean.
-        let outcome = Recovery::new(plan, RecoveryMode::ReadWrite).run(|record| db.replay_record(&record.body));
-        match outcome {
-            RecoveryOutcome::Complete { .. } | RecoveryOutcome::ReadOnlyReport { .. } => {}
-            RecoveryOutcome::NeedsReopen { applied, failed_at, error } => {
-                return Err(Error::Recovery(format!(
-                    "replay stopped at log transaction {failed_at} after {applied} applied: {error}"
-                )));
-            }
-        }
+        db.replay_records(plan.records())?;
         let checkpoint_bytes = dir_size(&root.join("snap"));
         let wal = Wal { log, store, root, opts, next_txn: last_txn + 1, checkpoint_bytes, _lock: lock };
         // A log already past its bound (a crash before the checkpoint that would have
@@ -340,18 +339,104 @@ impl Database {
         Ok(db)
     }
 
-    fn replay_record(&self, body: &[u8]) -> Result<()> {
-        let ops = decode_ops(body)?;
+    /// Opens an existing durable directory **read-only**: [`Database::open_with`] with
+    /// [`DurableOptions::read_only`] set. See that field for exactly what is and is not
+    /// guaranteed.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path, DurableOptions { read_only: true, ..DurableOptions::default() })
+    }
+
+    fn open_read_only_with(root: &Path, opts: &DurableOptions) -> Result<Self> {
+        // Never created: a missing directory is an error, not an empty database.
+        let root = std::fs::canonicalize(root)?;
+        // A shared lock excludes a read-write opener (which holds it exclusively) and allows
+        // other read-only openers. A directory that never had a writer has no lock file; that
+        // is tolerated (nothing can be appending to it) and nothing is created.
+        let lock = match std::fs::OpenOptions::new().read(true).open(root.join(".nodus.lock")) {
+            Ok(f) => {
+                f.try_lock_shared().map_err(|e| match e {
+                    std::fs::TryLockError::WouldBlock => Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "database directory is open read-write elsewhere",
+                    )),
+                    std::fs::TryLockError::Error(e) => Error::Io(e),
+                })?;
+                Some(f)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let ctx = Context::new();
+        let store = CheckpointStore::open(&root)?;
+        let (snapshot, watermark) = match store.load(&ctx)? {
+            Some(loaded) => {
+                let w = loaded.watermark_txn_id();
+                (loaded.into_snapshot(), w)
+            }
+            None => (CoreSnapshot::empty(), 0),
+        };
+        let records = read_only_log_records(&root.join(WAL_DIR), watermark, opts.recovery_memory_limit)?;
+        let db = Self::from_core(snapshot, CompactionPolicy::EveryCommit, ctx);
+        db.replay_records(&records)?;
+        db.inner.read_only.store(true, Ordering::Release);
+        // The lock must outlive the database handle: park it in a `Wal`-free holder.
+        if let Some(lock) = lock {
+            *db.inner.read_lock.lock().expect("lock poisoned") = Some(lock);
+        }
+        Ok(db)
+    }
+
+    /// Replays committed log records (already filtered to those above the checkpoint
+    /// watermark) into the loaded state in **batches**: up to [`REPLAY_BATCH_TXNS`]
+    /// transactions (or [`REPLAY_BATCH_BYTES`] of log body) are applied to one working copy
+    /// and published once, instead of one publish per transaction. Each batch is retried
+    /// once from a clean copy before recovery gives up.
+    ///
+    /// Only the final state is guaranteed identical to per-transaction replay (a test
+    /// compares them); intermediate snapshots are never visible during `open`, and
+    /// [`Snapshot::epoch`] is not preserved (see the status doc).
+    fn replay_records(&self, records: &[Record]) -> Result<()> {
+        let mut start = 0;
+        while start < records.len() {
+            let mut end = start;
+            let mut bytes = 0usize;
+            while end < records.len() && end - start < REPLAY_BATCH_TXNS && (end == start || bytes < REPLAY_BATCH_BYTES) {
+                bytes += records[end].body.len();
+                end += 1;
+            }
+            self.replay_batch(&records[start..end]).map_err(|e| {
+                Error::Recovery(format!("replay stopped in the batch of log records {start}..{end}: {e}"))
+            })?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    fn replay_batch(&self, records: &[Record]) -> Result<()> {
+        let decoded = records.iter().map(|r| decode_ops(&r.body)).collect::<Result<Vec<_>>>()?;
         self.inner.acquire_writer();
-        let result = (|| -> Result<()> {
-            let working = rebuild_from_ops(&self.inner, &ops)?;
-            let policy = *self.inner.policy.lock().expect("policy lock poisoned");
-            let published = working.publish_with_policy(&self.inner.ctx, &mut CommitStats::default(), policy)?;
-            self.inner.install(published);
-            Ok(())
-        })();
+        let result = self.apply_batch(&decoded).or_else(|_| self.apply_batch(&decoded));
         self.inner.release_writer();
         result
+    }
+
+    fn apply_batch(&self, decoded: &[Vec<WalOp>]) -> Result<()> {
+        let mut t = self.inner.begin_txn(false);
+        let applied = decoded.iter().try_for_each(|ops| apply_ops(&mut t, ops));
+        // Take the working copy out before any early return so dropping `t` does not
+        // release the writer slot this caller holds.
+        let working = t.working.take();
+        applied?;
+        let working = working.ok_or(Error::TransactionFinished)?;
+        let policy = *self.inner.policy.lock().expect("policy lock poisoned");
+        let published = working.publish_with_policy(&self.inner.ctx, &mut CommitStats::default(), policy)?;
+        self.inner.install(published);
+        Ok(())
+    }
+
+    /// `true` for a database opened read-only ([`Database::open_read_only`]).
+    pub fn is_read_only(&self) -> bool {
+        self.inner.read_only.load(Ordering::Acquire)
     }
 
     /// `true` for a database opened with [`Database::open`] / [`Database::open_with`].
@@ -380,6 +465,9 @@ impl Database {
     /// readers are unaffected. Returns the checkpoint's sequence number.
     pub fn checkpoint(&self) -> Result<u64> {
         self.check_fork()?;
+        if self.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
         if !self.is_durable() {
             return Err(Error::Recovery("not a durable database; use `save(path)` or open with `Database::open`".into()));
         }
@@ -510,10 +598,14 @@ impl Database {
     /// thread raises instead of deadlocking).
     ///
     /// Panics with the [`Error::ForkUnsafe`] message from a forked child (see
-    /// [`Database::check_fork`]); [`Database::try_write`] returns the error instead.
+    /// [`Database::check_fork`]), and with the [`Error::ReadOnly`] message on a read-only
+    /// database; [`Database::try_write`] returns the error instead.
     pub fn write(&self) -> WriteTxn {
         if let Err(e) = self.check_fork() {
             panic!("{e}");
+        }
+        if self.is_read_only() {
+            panic!("{}", Error::ReadOnly);
         }
         self.inner.acquire_writer();
         self.begin()
@@ -522,6 +614,9 @@ impl Database {
     /// Begins a write transaction, or returns [`Error::WriterBusy`] if one is already open.
     pub fn try_write(&self) -> Result<WriteTxn> {
         self.check_fork()?;
+        if self.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
         self.inner.refuse_if_failed()?;
         let mut busy = self.inner.writer_busy.lock().expect("writer lock poisoned");
         if *busy {
@@ -535,6 +630,9 @@ impl Database {
     /// [`Database::write`] that returns the fork error instead of panicking.
     fn try_write_blocking(&self) -> Result<WriteTxn> {
         self.check_fork()?;
+        if self.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
         self.inner.refuse_if_failed()?;
         Ok(self.write())
     }
@@ -576,6 +674,21 @@ pub struct DurableOptions {
     /// After a failed apply of an already-durable commit, how long to wait for outstanding
     /// readers of the current snapshot to drain before the single retry (default 100 ms).
     pub drain_wait: Duration,
+    /// Open the directory **read-only** (default `false`; see [`Database::open_read_only`]).
+    ///
+    /// Loads the latest checkpoint and replays the committed log tail into memory, exactly as
+    /// a read-write open would, but never appends to, truncates, or resets the log, never
+    /// writes a checkpoint, and creates nothing (a missing directory is an error). A torn
+    /// tail is ignored in memory rather than repaired on disk. Writes and checkpoints return
+    /// [`Error::ReadOnly`]. A shared lock on `.nodus.lock` keeps a read-write opener out for
+    /// as long as the handle lives (and a read-write opener keeps this open out).
+    ///
+    /// Limits: the checkpoint store's own open still garbage-collects orphaned snapshot
+    /// directories (leftovers of a crashed checkpoint that no `MANIFEST` references) and
+    /// creates its `.checkpoint.lock`, so a read-only open needs a writable directory and
+    /// is not a guarantee of byte-for-byte unmodified files. The in-memory view is the state
+    /// at open time; it does not follow a writer that opens afterwards.
+    pub read_only: bool,
 }
 
 impl Default for DurableOptions {
@@ -586,6 +699,7 @@ impl Default for DurableOptions {
             min_log_bound_bytes: 4 * 1024 * 1024,
             recovery_memory_limit: MemoryLimit::default().0,
             drain_wait: Duration::from_millis(100),
+            read_only: false,
         }
     }
 }
@@ -629,6 +743,46 @@ fn dir_size(path: &Path) -> u64 {
 
 fn wal_has_segments(root: &Path) -> bool {
     nodus_store::segment::list_segments(&root.join(WAL_DIR)).map(|s| !s.is_empty()).unwrap_or(false)
+}
+
+/// Most transactions applied to one working copy (and published once) during replay.
+const REPLAY_BATCH_TXNS: usize = 256;
+/// A replay batch also closes once its log bodies total this many bytes.
+const REPLAY_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// The committed `Data` records above `watermark` found in the log directory `wal_dir`,
+/// without opening a [`Log`] (which would repair the tail on disk). A directory with no log
+/// yields no records. A torn record anywhere but the last segment is corruption, as in
+/// [`Log::open`].
+fn read_only_log_records(wal_dir: &Path, watermark: u64, limit: u64) -> Result<Vec<Record>> {
+    let segments = match nodus_store::segment::list_segments(wal_dir) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let mut total = 0u64;
+    for (_, path) in &segments {
+        total += std::fs::metadata(path)?.len();
+    }
+    if total > limit {
+        return Err(Error::Recovery(format!(
+            "log is {total} bytes, exceeding the {limit}-byte recovery memory-check limit; refusing to replay"
+        )));
+    }
+    let replayed = nodus_store::log::replay(wal_dir)?;
+    if let Some(torn) = &replayed.torn_segment {
+        if segments.last().map(|(_, p)| p) != Some(&torn.path) {
+            return Err(Error::Recovery(format!(
+                "log segment {} is corrupt but is not the last segment",
+                torn.path.display()
+            )));
+        }
+    }
+    Ok(replayed
+        .records
+        .into_iter()
+        .filter(|r| r.kind == nodus_store::RecordKind::Data && r.txn_id > watermark)
+        .collect())
 }
 
 #[cfg(test)]
@@ -718,8 +872,11 @@ fn apply_ops(t: &mut WriteTxn, ops: &[WalOp]) -> Result<()> {
 /// writer slot, the log, or the published snapshot.
 fn rebuild_from_ops(db: &Arc<Inner>, ops: &[WalOp]) -> Result<WorkingSnapshot> {
     let mut t = db.begin_txn(false);
-    apply_ops(&mut t, ops)?;
-    t.working.take().ok_or(Error::TransactionFinished)
+    let applied = apply_ops(&mut t, ops);
+    // Take the working copy out first so dropping `t` never releases the caller's writer slot.
+    let working = t.working.take();
+    applied?;
+    working.ok_or(Error::TransactionFinished)
 }
 
 impl Inner {
