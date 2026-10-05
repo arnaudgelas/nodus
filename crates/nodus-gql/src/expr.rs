@@ -374,14 +374,20 @@ const RESERVED: &[&str] = &[
     "UNION", "OPTIONAL", "MATCH", "RETURN", "WHERE", "WITH", "CALL", "AND", "OR", "XOR", "NOT", "IS", "FIRST", "LAST",
 ];
 
+/// Most operators / nestings one expression may contain. Expression trees are evaluated and
+/// dropped recursively, so an unbounded `a AND b AND ..` chain or `((((..` would overflow the
+/// stack; past this budget the parser refuses with a positioned syntax error instead.
+const MAX_EXPR_OPS: usize = 1024;
+
 struct P<'a> {
     toks: &'a [(Token, usize)],
     i: usize,
+    budget: usize,
 }
 
 /// Parse one expression starting at token `*i`; on success `*i` is the first token after it.
 pub(crate) fn parse(toks: &[(Token, usize)], i: &mut usize) -> Result<Expr> {
-    let mut p = P { toks, i: *i };
+    let mut p = P { toks, i: *i, budget: MAX_EXPR_OPS };
     let e = p.or()?;
     *i = p.i;
     Ok(e)
@@ -425,9 +431,20 @@ impl P<'_> {
         }
     }
 
+    /// Spend one unit of the operator/nesting budget.
+    fn tick(&mut self) -> Result<()> {
+        if self.budget == 0 {
+            return syntax(self.pos(), format!("expression too large or too deeply nested (limit {MAX_EXPR_OPS} operators)"));
+        }
+        self.budget -= 1;
+        Ok(())
+    }
+
     fn or(&mut self) -> Result<Expr> {
+        self.tick()?;
         let mut e = self.xor()?;
         while self.eat_kw("OR") {
+            self.tick()?;
             e = Expr::Bin(BinOp::Or, Box::new(e), Box::new(self.xor()?));
         }
         Ok(e)
@@ -435,6 +452,7 @@ impl P<'_> {
     fn xor(&mut self) -> Result<Expr> {
         let mut e = self.and()?;
         while self.eat_kw("XOR") {
+            self.tick()?;
             e = Expr::Bin(BinOp::Xor, Box::new(e), Box::new(self.and()?));
         }
         Ok(e)
@@ -442,12 +460,14 @@ impl P<'_> {
     fn and(&mut self) -> Result<Expr> {
         let mut e = self.not()?;
         while self.eat_kw("AND") {
+            self.tick()?;
             e = Expr::Bin(BinOp::And, Box::new(e), Box::new(self.not()?));
         }
         Ok(e)
     }
     fn not(&mut self) -> Result<Expr> {
         if self.eat_kw("NOT") {
+            self.tick()?;
             return Ok(Expr::Not(Box::new(self.not()?)));
         }
         self.cmp()
@@ -499,6 +519,7 @@ impl P<'_> {
                 _ => return Ok(e),
             };
             self.bump();
+            self.tick()?;
             e = Expr::Bin(op, Box::new(e), Box::new(self.mul(false)?));
         }
     }
@@ -512,10 +533,12 @@ impl P<'_> {
                 _ => return Ok(e),
             };
             self.bump();
+            self.tick()?;
             e = Expr::Bin(op, Box::new(e), Box::new(self.unary(false)?));
         }
     }
     fn unary(&mut self, pending_neg: bool) -> Result<Expr> {
+        self.tick()?;
         if pending_neg || self.eat(&Token::Dash) {
             return Ok(neg(self.unary(false)?));
         }

@@ -74,6 +74,8 @@ fn probe(fx: &common::Fx, text: &str) -> Result<(), String> {
                     }
                 }
                 GqlError::Unsupported(_) => {} // the parser refuses some well-formed constructs itself
+                // An unknown scalar function is reported as a binding error naming its byte offset.
+                GqlError::Bind(m) if m.contains("unknown function") && m.contains(" at byte ") => {}
                 other => return Err(format!("parse() returned an error kind it should not: {other}")),
             }
         }

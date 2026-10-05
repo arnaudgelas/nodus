@@ -279,3 +279,48 @@ generator and naive evaluator in `fuzz_common/`), the parser robustness fuzzer (
 and the determinism test (`fuzz_determinism.rs`) run with fixed, documented seeds and a bounded
 default budget; the long run is `#[ignore]`d (command in the matrix document). Status at merge:
 about 92 000 decidable random queries and 200 000 parser mutants, no discrepancy and no panic.
+### 7.1 Data modification (lane: writes)
+
+Implemented in `crates/nodus-gql/src/write/` (own parser, static checker and executor; the only
+shared-file touches are a `parse_match_prefix` entry point in `parser.rs`, a `+=` token in
+`lexer.rs` and the module/re-export lines in `lib.rs`). Everything lowers onto the facade's
+`WriteTxn`; there is no new storage path and no GraphBLAS type in the API.
+
+- **API**: `execute_write(&Database, text) -> WriteOutput` runs one statement in its own
+  transaction and commits atomically (any error drops the transaction: nothing is committed;
+  durable databases get the WAL commit for free). `execute_write_in(&Database, &mut WriteTxn,
+  text)` runs it inside a caller's transaction (several statements, or mixing with direct
+  facade calls); on `Err` the transaction may hold part of the statement and must be aborted.
+  `WriteOutput` carries `WriteCounts`, the ids created (vertices, identified edges, hyperedges)
+  and optional `RETURN` rows (`Cell`s).
+- **Statements**: `[MATCH .. WHERE .. {OPTIONAL MATCH ..}] clause {clause} [RETURN var | var.col, ..]`
+  with `INSERT` (vertices with labels `:A:B` and properties, `-[:r]->` / `<-[:r]-` edges,
+  `-[e:ident_rel]->` identified edges, the hyperedge extension `=[h:T {role: v, role: w}]=` over
+  bound variables), `SET` (`v.c = lit | NULL | w.c`, `v += {..}`, `v:Label`), `REMOVE`
+  (`v.c`, `v:Label`), `DELETE` / `DETACH DELETE` (vertex, identified-edge or hyperedge
+  variables, and `(a)-[:r]->(b)` for any binary relation incl. structural), and a deliberately
+  narrow `MERGE` (a lone `(v:L {k: lit})` node, or one hop between two bound variables).
+- **Binding semantics**: the MATCH prefix runs once, up front, on the committed snapshot; rows
+  are the read engine's set-semantics projections onto the variables the clauses use; each clause
+  runs over all rows before the next starts; a deleted variable cannot be reused; null
+  (unmatched optional) variables are skipped by SET/REMOVE/DELETE and an error for INSERT. A
+  hyperedge constraint yielding independent vertex sets is a row only when each set has at most
+  one vertex. Plain `DELETE` refuses a vertex with edges or memberships (`GqlError::Eval`) unless
+  the same statement removed them.
+- **Never implicit**: relations, hyper-relations and roles are not created by a write (a typo
+  must not become schema); labels and property columns are created on first use, as in the
+  facade. Static errors (unknown/wrong-kind relations, unknown roles, unbound or deleted
+  variables) are all reported before the first mutation.
+- **Explicitly Unsupported (each has a test)**: `SET v = {..}`, `MERGE .. ON CREATE/ON MATCH`,
+  `MERGE` of a hyperedge / longer path / edge variable, properties or labels on an edge or
+  hyperedge (none exist in the engine), undirected edges, `|`/`*` on inserted edges, aggregates and
+  `h.role` in a write's `RETURN`.
+- **Known limits**: inside `execute_write_in` the `MATCH`, the `MERGE` lookup and the
+  plain-`DELETE` incident-edge scan read the committed snapshot (plus the current statement's own
+  insertions), so they do not see *earlier uncommitted* writes of the same transaction. Counts of
+  cascaded identified edges are per endpoint pair.
+- **Tests**: `crates/nodus-gql/tests/write_gql.rs` checks every statement kind against an
+  independent plain-collections model of the fixture graph (`Model`, mutated by hand-coded
+  operations and compared with a full read-back of the engine), the golden answers after a
+  write-and-undo, error paths, atomicity (a failing second clause rolls back the first),
+  explicit transactions, and a durable `Database::open` write / reopen round trip.

@@ -46,6 +46,10 @@
 //!   connected_components(rel) | pagerank(rel [, damping, tol, iters]) | bfs(rel, seed_var)`
 //!   (`bfs` takes its seed from a preceding `MATCH`, which must yield exactly one vertex).
 //!
+//! * *ext* data modification (see [`mod@write`]): `INSERT`, `MERGE`, `SET`, `REMOVE`, `DELETE` /
+//!   `DETACH DELETE`, optionally after a `MATCH` prefix, via [`execute_write`] /
+//!   [`execute_write_in`].
+//!
 //! ## Semantics worth knowing
 //!
 //! * Set semantics throughout. A query whose pattern ends at one named terminal variable and
@@ -73,10 +77,12 @@ pub mod parser;
 pub mod shape;
 pub mod pipeline;
 pub mod value;
+pub mod write;
 
 pub use binder::{lower, verify_scopes, Cell, Compiled, Origin, Output};
 pub use error::{GqlError, Result};
 pub use parser::parse;
+pub use write::{execute_write, execute_write_in, parse_write, WriteCounts, WriteOutput, WriteStatement};
 
 /// Parse and bind `text`.
 ///
