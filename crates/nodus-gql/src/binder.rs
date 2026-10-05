@@ -1,5 +1,6 @@
 //! Binder / lowering: AST -> [`Compiled`], a program over the facade's owned
-//! [`nodus::QuerySpec`] / [`nodus::HyperEdgeQuery`].
+//! [`nodus::QuerySpec`] / [`nodus::HyperEdgeQuery`], or over the binding-table evaluator of
+//! [`crate::join`] when a query needs one.
 //!
 //! # Variable scopes and filter-before-expand
 //!
@@ -12,8 +13,17 @@
 //! `Filter` on variable `v` after a `Hop` out of `v` is an internal error. A predicate can
 //! therefore never be evaluated after the expansion it could have pruned.
 //!
-//! There is no cost-based reordering and no statistics (D-31 section 5): the plan is source
-//! order with predicates pushed to their scope.
+//! The set-valued chain is source order with predicates pushed to their scope. Queries that
+//! need a binding table (several returned variables, joins, `OPTIONAL MATCH`, edge variables,
+//! grouping) go to [`crate::join`], whose planner reorders by statistics but keeps the same
+//! invariant, checked by the same [`verify_scopes`].
+//!
+//! # Ordered predicates
+//!
+//! The engine's `Predicate` has no `<`/`>`. An ordered predicate is therefore evaluated here:
+//! at run time the binder gathers the column, keeps the vertices that satisfy the comparison
+//! and splices them in as an `Intersect` against an explicit vertex set, at the very position
+//! the equivalent `FilterMask` would have taken (so scoping is unchanged).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,6 +34,7 @@ use nodus::{
 
 use crate::ast::*;
 use crate::error::{GqlError, Result};
+use crate::{call, join, value};
 
 /// Why a step is in a lowered chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +53,7 @@ pub enum Origin {
     },
     /// Set combination of several patterns sharing a terminal variable.
     Combine,
-    /// `RETURN` shaping (gather / limit).
+    /// `RETURN` shaping (gather / limit) or a `WITH` bridge.
     Shape,
 }
 
@@ -63,21 +74,45 @@ pub fn verify_scopes(origins: &[Origin]) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// One element of a lowered chain: an engine step, or an ordered predicate the binder
+/// evaluates itself.
 #[derive(Debug, Clone)]
-struct ChainPlan {
+pub(crate) enum Item {
+    Step(QueryStep),
+    Ordered { column: String, op: OrdOp, lit: Value },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ChainPlan {
     all_vertices: bool,
-    spec: QuerySpec,
+    source: QuerySource,
+    items: Vec<Item>,
     origins: Vec<Origin>,
 }
 
 impl ChainPlan {
-    fn materialise(&self, snap: &Snapshot) -> QuerySpec {
-        let mut spec = self.spec.clone();
-        if self.all_vertices {
-            spec.source = QuerySource::Vertices(snap.vertices());
+    pub(crate) fn materialise(&self, snap: &Snapshot) -> Result<QuerySpec> {
+        let source = if self.all_vertices { QuerySource::Vertices(snap.vertices()) } else { self.source.clone() };
+        let mut spec = QuerySpec { source, steps: Vec::new() };
+        for it in &self.items {
+            match it {
+                Item::Step(s) => spec.steps.push(s.clone()),
+                Item::Ordered { column, op, lit } => {
+                    let rows = snap.gather(snap.vertices(), &[column.as_str()])?;
+                    let ids: Vec<VertexId> =
+                        rows.iter().filter(|r| value::ord_holds(*op, r.get(column), lit)).map(|r| r.vertex).collect();
+                    spec.steps.push(QueryStep::Intersect { other: Box::new(QuerySpec::from_vertices(ids)) });
+                }
+            }
         }
-        spec
+        Ok(spec)
     }
+}
+
+#[derive(Debug, Clone)]
+struct Branch {
+    primary: ChainPlan,
+    others: Vec<ChainPlan>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,10 +130,13 @@ enum HyperReturn {
     Vars(Vec<String>),
 }
 
+type Bindings = Vec<(String, Option<String>)>;
+
 #[derive(Debug, Clone)]
 struct HyperProgram {
     hyper: String,
-    bindings: Vec<(String, Option<String>)>,
+    /// Role-binding conjunctions; a hyperedge qualifies if any holds.
+    alternatives: Vec<Bindings>,
     var_chains: BTreeMap<String, (ChainPlan, Vec<ChainPlan>)>,
     ret: HyperReturn,
     limit: Option<usize>,
@@ -106,14 +144,31 @@ struct HyperProgram {
 
 #[derive(Debug, Clone)]
 enum Program {
-    Vertex { primary: ChainPlan, others: Vec<ChainPlan>, shape: Shape },
+    /// One or more `UNION`ed set-valued branches.
+    Set { branches: Vec<Branch>, shape: Shape },
     Hyper(HyperProgram),
+    Join(join::JoinProgram),
+    Call(call::CallProgram),
 }
 
 /// A bound, lowered query. Run it with [`Compiled::run`].
 #[derive(Debug, Clone)]
 pub struct Compiled {
     program: Program,
+}
+
+/// One cell of a [`Output::Table`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cell {
+    /// A vertex.
+    Vertex(VertexId),
+    /// An edge (identified-relation edge or hyperedge).
+    Edge(EdgeId),
+    /// A property value or an aggregate.
+    Value(Value),
+    /// No value (an `OPTIONAL MATCH` that did not match, a missing property, an empty
+    /// aggregate).
+    Null,
 }
 
 /// The result of running a [`Compiled`] query.
@@ -130,20 +185,28 @@ pub enum Output {
     },
     /// A count.
     Count(usize),
-    /// Hyperedge ids, sorted.
+    /// Edge ids, sorted.
     Edges(Vec<EdgeId>),
     /// Several named vertex sets (`RETURN a, b` over a hyperedge pattern).
     VertexSets(Vec<(String, Vec<VertexId>)>),
+    /// A binding table: distinct rows (set semantics), sorted; produced by joins, grouping,
+    /// aggregates, `OPTIONAL MATCH` and `CALL`.
+    Table {
+        /// Column names, in `RETURN` order.
+        columns: Vec<String>,
+        /// The rows.
+        rows: Vec<Vec<Cell>>,
+    },
 }
 
-fn unsupported<T>(m: impl Into<String>) -> Result<T> {
+pub(crate) fn unsupported<T>(m: impl Into<String>) -> Result<T> {
     Err(GqlError::Unsupported(m.into()))
 }
-fn bind_err<T>(m: impl Into<String>) -> Result<T> {
+pub(crate) fn bind_err<T>(m: impl Into<String>) -> Result<T> {
     Err(GqlError::Bind(m.into()))
 }
 
-fn literal_value(l: &Literal) -> Value {
+pub(crate) fn literal_value(l: &Literal) -> Value {
     match l {
         Literal::Bool(b) => Value::Bool(*b),
         Literal::Int(n) => Value::I64(*n),
@@ -152,46 +215,101 @@ fn literal_value(l: &Literal) -> Value {
     }
 }
 
-fn engine_predicate(c: &Cmp) -> EnginePredicate {
-    match c {
-        Cmp::Eq(l) => EnginePredicate::Eq(literal_value(l)),
-        Cmp::Ne(l) => EnginePredicate::Ne(literal_value(l)),
-        Cmp::IsNull => EnginePredicate::IsNull,
-        Cmp::IsNotNull => EnginePredicate::IsNotNull,
-    }
+/// Emit one filter on `var`.
+pub(crate) fn push_filter(items: &mut Vec<Item>, origins: &mut Vec<Origin>, var: &Option<String>, p: &Predicate) {
+    let item = match &p.cmp {
+        Cmp::Eq(l) => Item::Step(QueryStep::FilterMask {
+            column: p.column.clone(),
+            predicate: EnginePredicate::Eq(literal_value(l)),
+        }),
+        Cmp::Ne(l) => Item::Step(QueryStep::FilterMask {
+            column: p.column.clone(),
+            predicate: EnginePredicate::Ne(literal_value(l)),
+        }),
+        Cmp::IsNull => {
+            Item::Step(QueryStep::FilterMask { column: p.column.clone(), predicate: EnginePredicate::IsNull })
+        }
+        Cmp::IsNotNull => {
+            Item::Step(QueryStep::FilterMask { column: p.column.clone(), predicate: EnginePredicate::IsNotNull })
+        }
+        Cmp::Ord(op, l) => Item::Ordered { column: p.column.clone(), op: *op, lit: literal_value(l) },
+    };
+    items.push(item);
+    origins.push(Origin::Filter { var: var.clone() });
+}
+
+fn label_filter(l: &str) -> Item {
+    Item::Step(QueryStep::FilterMask {
+        column: label_column(l),
+        predicate: EnginePredicate::Eq(Value::Bool(true)),
+    })
 }
 
 /// Emit the scope of node `n`: its label filter then its predicates.
-fn push_scope(spec: &mut QuerySpec, origins: &mut Vec<Origin>, n: &NodePattern, preds: &[Predicate], is_start: bool) {
+fn push_scope(c: &mut ChainPlan, n: &NodePattern, preds: &[Predicate], is_start: bool) {
     let var = n.var.clone();
     if let Some(l) = &n.label {
         if !is_start {
-            spec.steps.push(QueryStep::FilterMask {
-                column: label_column(l),
-                predicate: EnginePredicate::Eq(Value::Bool(true)),
-            });
-            origins.push(Origin::Filter { var: var.clone() });
+            c.items.push(label_filter(l));
+            c.origins.push(Origin::Filter { var: var.clone() });
         }
     }
     if let Some(v) = &n.var {
         for p in preds.iter().filter(|p| &p.var == v) {
-            spec.steps.push(QueryStep::FilterMask { column: p.column.clone(), predicate: engine_predicate(&p.cmp) });
-            origins.push(Origin::Filter { var: var.clone() });
+            push_filter(&mut c.items, &mut c.origins, &var, p);
         }
     }
 }
 
+fn start_chain(label: Option<&String>) -> ChainPlan {
+    match label {
+        Some(l) => ChainPlan {
+            all_vertices: false,
+            source: QuerySource::LabelScan { column: label_column(l), predicate: EnginePredicate::Eq(Value::Bool(true)) },
+            items: Vec::new(),
+            origins: Vec::new(),
+        },
+        None => ChainPlan {
+            all_vertices: true,
+            source: QuerySource::Vertices(Vec::new()),
+            items: Vec::new(),
+            origins: Vec::new(),
+        },
+    }
+}
+
+/// The candidate chain of one variable: its labels, then its predicates, scoped to `var`. Used
+/// by the join planner to compute a variable's base set with the engine.
+pub(crate) fn node_chain(var: &str, labels: &[String], preds: &[&Predicate]) -> ChainPlan {
+    let mut c = start_chain(labels.first());
+    let v = Some(var.to_string());
+    for l in labels.iter().skip(1) {
+        c.items.push(label_filter(l));
+        c.origins.push(Origin::Filter { var: v.clone() });
+    }
+    for p in preds {
+        push_filter(&mut c.items, &mut c.origins, &v, p);
+    }
+    c
+}
+
+pub(crate) fn run_chain(snap: &Snapshot, c: &ChainPlan) -> Result<Vec<VertexId>> {
+    Ok(snap.execute(&c.materialise(snap)?)?.vertices)
+}
+
 fn lower_chain(p: &Pattern, preds: &[Predicate]) -> Result<ChainPlan> {
-    let (mut spec, all_vertices) = match &p.start.label {
-        Some(l) => (QuerySpec::label_scan(&label_column(l), EnginePredicate::Eq(Value::Bool(true))), false),
-        None => (QuerySpec::from_vertices(Vec::new()), true),
-    };
-    let mut origins = Vec::new();
-    push_scope(&mut spec, &mut origins, &p.start, preds, true);
+    let mut c = start_chain(p.start.label.as_ref());
+    push_scope(&mut c, &p.start, preds, true);
     let mut prev = &p.start;
     for hop in &p.hops {
         match hop {
-            Hop::Edge { dir, relations, var_len, node } => {
+            Hop::Bridge { columns } => {
+                c.items.push(Item::Step(QueryStep::Gather { columns: columns.clone() }));
+                c.origins.push(Origin::Shape);
+                c.items.push(Item::Step(QueryStep::Collect));
+                c.origins.push(Origin::Shape);
+            }
+            Hop::Edge { dir, relations, var_len, node, .. } => {
                 let d = match dir {
                     HopDir::Out => Direction::Forward,
                     HopDir::In => Direction::Reverse,
@@ -205,47 +323,28 @@ fn lower_chain(p: &Pattern, preds: &[Predicate]) -> Result<ChainPlan> {
                         dir: d,
                     },
                     (_, Some(v)) => {
-                        let min = v.min.unwrap_or(1);
-                        let max = match v.max {
-                            Some(m) => MaxHops::Bounded(m),
-                            None => MaxHops::Unbounded,
-                        };
-                        if let Some(m) = v.max {
-                            if m < min {
-                                return bind_err(format!("variable-length bound {min}..{m} is empty"));
-                            }
-                        }
+                        let (min, max) = var_len_bounds(v)?;
                         QueryStep::Reach { relations: relations.clone(), min, max, dir: d }
                     }
                 };
-                spec.steps.push(step);
-                origins.push(Origin::Hop { from: prev.var.clone(), to: node.var.clone() });
-                push_scope(&mut spec, &mut origins, node, preds, false);
+                c.items.push(Item::Step(step));
+                c.origins.push(Origin::Hop { from: prev.var.clone(), to: node.var.clone() });
+                push_scope(&mut c, node, preds, false);
                 prev = node;
             }
-            Hop::Hyper { hyper, roles, matrix, node: Some(node), .. } => {
-                if roles.len() != 2 || roles.iter().any(|r| r.var.is_none()) {
-                    return unsupported(
-                        "a hyperedge hop with a trailing node is a co-membership step and needs exactly two bound \
-                         roles: {from_role: <previous node>, to_role: <next node>}",
-                    );
+            Hop::Hyper { hyper, roles, alternatives, matrix, node: Some(node), .. } => {
+                if !alternatives.is_empty() {
+                    return unsupported("OR role alternatives apply to hyperedge constraints `=[..]=`, not co-membership");
                 }
-                let (pv, nv) = match (&prev.var, &node.var) {
-                    (Some(a), Some(b)) => (a, b),
-                    _ => return bind_err("a co-membership hop needs named nodes on both sides"),
-                };
-                let find = |v: &String| roles.iter().find(|r| r.var.as_ref() == Some(v)).map(|r| r.role.clone());
-                let (Some(role_a), Some(role_b)) = (find(pv), find(nv)) else {
-                    return bind_err("the role bindings of a co-membership hop must name the nodes on either side");
-                };
+                let (role_a, role_b) = comembership_roles(roles, prev, node)?;
                 let form = match matrix {
                     None => ComembershipForm::Frontier,
                     Some(None) => ComembershipForm::matrix_default(),
                     Some(Some(b)) => ComembershipForm::Matrix { budget: *b },
                 };
-                spec.steps.push(QueryStep::Comembership { hyper: hyper.clone(), role_a, role_b, form });
-                origins.push(Origin::Hop { from: prev.var.clone(), to: node.var.clone() });
-                push_scope(&mut spec, &mut origins, node, preds, false);
+                c.items.push(Item::Step(QueryStep::Comembership { hyper: hyper.clone(), role_a, role_b, form }));
+                c.origins.push(Origin::Hop { from: prev.var.clone(), to: node.var.clone() });
+                push_scope(&mut c, node, preds, false);
                 prev = node;
             }
             Hop::Hyper { node: None, .. } => {
@@ -255,28 +354,72 @@ fn lower_chain(p: &Pattern, preds: &[Predicate]) -> Result<ChainPlan> {
             }
         }
     }
-    verify_scopes(&origins).map_err(|m| GqlError::Bind(format!("internal scope violation: {m}")))?;
-    Ok(ChainPlan { all_vertices, spec, origins })
+    verify_scopes(&c.origins).map_err(|m| GqlError::Bind(format!("internal scope violation: {m}")))?;
+    Ok(c)
 }
 
-fn terminal(p: &Pattern) -> &NodePattern {
-    match p.hops.last() {
-        Some(Hop::Edge { node, .. }) => node,
-        Some(Hop::Hyper { node: Some(n), .. }) => n,
-        _ => &p.start,
+pub(crate) fn var_len_bounds(v: &VarLen) -> Result<(usize, MaxHops)> {
+    let min = v.min.unwrap_or(1);
+    let max = match v.max {
+        Some(m) => MaxHops::Bounded(m),
+        None => MaxHops::Unbounded,
+    };
+    if let Some(m) = v.max {
+        if m < min {
+            return bind_err(format!("variable-length bound {min}..{m} is empty"));
+        }
+    }
+    Ok((min, max))
+}
+
+/// The `(role of the previous node, role of the next node)` of a co-membership hop.
+pub(crate) fn comembership_roles(
+    roles: &[RoleBinding],
+    prev: &NodePattern,
+    node: &NodePattern,
+) -> Result<(String, String)> {
+    if roles.len() != 2 || roles.iter().any(|r| r.var.is_none()) {
+        return unsupported(
+            "a hyperedge hop with a trailing node is a co-membership step and needs exactly two bound \
+             roles: {from_role: <previous node>, to_role: <next node>}",
+        );
+    }
+    let (pv, nv) = match (&prev.var, &node.var) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return bind_err("a co-membership hop needs named nodes on both sides"),
+    };
+    let find = |v: &String| roles.iter().find(|r| r.var.as_ref() == Some(v)).map(|r| r.role.clone());
+    match (find(pv), find(nv)) {
+        (Some(a), Some(b)) => Ok((a, b)),
+        _ => bind_err("the role bindings of a co-membership hop must name the nodes on either side"),
     }
 }
 
-fn nodes_of(p: &Pattern) -> Vec<&NodePattern> {
+pub(crate) fn terminal(p: &Pattern) -> &NodePattern {
+    for h in p.hops.iter().rev() {
+        match h {
+            Hop::Edge { node, .. } => return node,
+            Hop::Hyper { node: Some(n), .. } => return n,
+            _ => {}
+        }
+    }
+    &p.start
+}
+
+pub(crate) fn nodes_of(p: &Pattern) -> Vec<&NodePattern> {
     let mut v = vec![&p.start];
     for h in &p.hops {
         match h {
             Hop::Edge { node, .. } => v.push(node),
             Hop::Hyper { node: Some(n), .. } => v.push(n),
-            Hop::Hyper { .. } => {}
+            _ => {}
         }
     }
     v
+}
+
+fn is_constraint(p: &Pattern) -> bool {
+    matches!(p.hops.last(), Some(Hop::Hyper { node: None, .. }))
 }
 
 /// Combine chains that share a terminal variable: the first, intersected with the rest.
@@ -285,136 +428,181 @@ fn combine(mut chains: Vec<ChainPlan>) -> (ChainPlan, Vec<ChainPlan>) {
     (first, chains)
 }
 
-fn with_combined(primary: &ChainPlan, others: &[ChainPlan], snap: &Snapshot) -> QuerySpec {
-    let mut spec = primary.materialise(snap);
-    for o in others {
-        spec.steps.push(QueryStep::Intersect { other: Box::new(o.materialise(snap)) });
+fn branch_spec(b: &Branch, snap: &Snapshot) -> Result<QuerySpec> {
+    let mut spec = b.primary.materialise(snap)?;
+    for o in &b.others {
+        spec.steps.push(QueryStep::Intersect { other: Box::new(o.materialise(snap)?) });
     }
-    spec
+    Ok(spec)
+}
+
+fn with_combined(primary: &ChainPlan, others: &[ChainPlan], snap: &Snapshot) -> Result<QuerySpec> {
+    branch_spec(&Branch { primary: primary.clone(), others: others.to_vec() }, snap)
+}
+
+/// Whether `q` is expressible as the engine's set-valued chain: one terminal variable, only
+/// the terminal returned, no edge variables, no `OPTIONAL MATCH`, no aggregates other than a
+/// lone `COUNT`. Everything else needs the binding-table evaluator.
+fn is_set_query(q: &Query) -> bool {
+    if !q.optionals.is_empty() || q.patterns.iter().any(is_constraint) {
+        return false;
+    }
+    let edge_vars = q.patterns.iter().flat_map(|p| &p.hops).any(|h| matches!(h, Hop::Edge { edge_var: Some(_), .. }));
+    if edge_vars {
+        return false;
+    }
+    // A variable may be bound once, or be the terminal of several patterns.
+    let mut seen: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
+    for p in &q.patterns {
+        let term = terminal(p);
+        let mut in_chain = BTreeSet::new();
+        for n in nodes_of(p) {
+            if let Some(v) = &n.var {
+                if !in_chain.insert(v.as_str()) {
+                    return false;
+                }
+                let e = seen.entry(v.as_str()).or_insert((0, true));
+                e.0 += 1;
+                e.1 &= std::ptr::eq(n, term);
+            }
+        }
+    }
+    if seen.values().any(|(n, all_term)| *n > 1 && !all_term) {
+        return false;
+    }
+    let tvar = &terminal(&q.patterns[0]).var;
+    if q.patterns.iter().any(|p| &terminal(p).var != tvar || (q.patterns.len() > 1 && tvar.is_none())) {
+        return false;
+    }
+    let mut count = false;
+    for r in &q.returns {
+        let v = match r {
+            ReturnItem::Var(v) | ReturnItem::Prop(v, _) => v,
+            ReturnItem::Count(v) => {
+                count = true;
+                v
+            }
+            ReturnItem::Agg(..) => return false,
+        };
+        if Some(v) != tvar.as_ref() {
+            return false;
+        }
+    }
+    !(count && (q.returns.len() != 1 || q.limit.is_some()))
+}
+
+/// Every variable a `WHERE` mentions must be bound by some pattern.
+fn check_predicate_vars(q: &Query) -> Result<()> {
+    let mut bound: BTreeSet<&str> = BTreeSet::new();
+    let all = q.patterns.iter().chain(q.optionals.iter().flat_map(|o| &o.patterns));
+    for p in all {
+        let nodes = if is_constraint(p) { vec![&p.start] } else { nodes_of(p) };
+        bound.extend(nodes.iter().filter_map(|n| n.var.as_deref()));
+    }
+    let preds = q.predicates.iter().chain(q.optionals.iter().flat_map(|o| &o.predicates));
+    for p in preds {
+        if !bound.contains(p.var.as_str()) {
+            return bind_err(format!("predicate on unbound variable `{}`", p.var));
+        }
+    }
+    Ok(())
 }
 
 /// Bind a parsed query.
 pub fn lower(q: &Query) -> Result<Compiled> {
-    // Constraint-form hyperedge patterns.
-    let constraint: Vec<usize> = q
-        .patterns
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| matches!(p.hops.last(), Some(Hop::Hyper { node: None, .. })))
-        .map(|(i, _)| i)
-        .collect();
+    if let Some(c) = &q.call {
+        return call::lower_call(q, c);
+    }
+    check_predicate_vars(q)?;
+    if !q.unions.is_empty() {
+        return lower_union(q);
+    }
+    let constraint: Vec<usize> =
+        q.patterns.iter().enumerate().filter(|(_, p)| is_constraint(p)).map(|(i, _)| i).collect();
     if constraint.len() > 1 {
         return unsupported("at most one hyperedge constraint pattern per query");
     }
-
-    // Variable occurrence discipline: a variable may be bound once, or be the terminal of
-    // several patterns (set intersection); anything else is a join.
-    let mut seen: BTreeMap<&str, (usize, bool)> = BTreeMap::new(); // (occurrences, all terminal)
-    for (pi, p) in q.patterns.iter().enumerate() {
-        let is_constraint = constraint.contains(&pi);
-        let nodes = if is_constraint { vec![&p.start] } else { nodes_of(p) };
-        let term = if is_constraint { &p.start } else { terminal(p) };
-        let mut in_chain = BTreeSet::new();
-        for n in &nodes {
-            if let Some(v) = &n.var {
-                if !in_chain.insert(v.as_str()) {
-                    return unsupported(format!(
-                        "variable `{v}` appears twice in one pattern: a cycle/equality constraint is a join"
-                    ));
-                }
-                let e = seen.entry(v.as_str()).or_insert((0, true));
-                e.0 += 1;
-                e.1 &= std::ptr::eq(*n, term);
-            }
-        }
-    }
-    for (v, (n, all_term)) in &seen {
-        if *n > 1 && !all_term {
-            return unsupported(format!(
-                "variable `{v}` is shared by several patterns but is not the terminal node of each: that is a join, \
-                 which MATCH does not expose (D-27/D-28; docs/design/09-v2-language.md section 5)"
-            ));
-        }
-    }
-    for p in &q.predicates {
-        if !seen.contains_key(p.var.as_str()) {
-            return bind_err(format!("predicate on unbound variable `{}`", p.var));
-        }
-    }
-
     if let Some(&ci) = constraint.first() {
-        lower_hyper(q, ci)
+        if !q.optionals.is_empty() {
+            return unsupported("OPTIONAL MATCH next to a hyperedge constraint pattern");
+        }
+        return lower_hyper(q, ci);
+    }
+    if is_set_query(q) {
+        let (branch, shape) = lower_set(q)?;
+        Ok(Compiled { program: Program::Set { branches: vec![branch], shape } })
     } else {
-        lower_vertex(q)
+        Ok(Compiled { program: Program::Join(join::lower_join(q)?) })
     }
 }
 
-fn lower_vertex(q: &Query) -> Result<Compiled> {
-    let tvar = terminal(&q.patterns[0]).var.clone();
-    for p in &q.patterns {
-        if terminal(p).var != tvar || (q.patterns.len() > 1 && tvar.is_none()) {
+fn lower_union(q: &Query) -> Result<Compiled> {
+    let mut branches = Vec::new();
+    let mut shape = None;
+    let all: Vec<&Query> = std::iter::once(q).chain(q.unions.iter()).collect();
+    for (i, b) in all.iter().enumerate() {
+        let last = i + 1 == all.len();
+        if b.call.is_some() || !b.optionals.is_empty() || b.patterns.iter().any(is_constraint) || !is_set_query(b) {
             return unsupported(
-                "several MATCH patterns must end at the same named variable (their results are intersected); \
-                 independent patterns would need a join",
+                "every UNION branch must be a set-valued MATCH ... RETURN <terminal variable> (no OPTIONAL MATCH, \
+                 hyperedge constraint, join, edge variable or grouping)",
             );
         }
+        check_predicate_vars(b)?;
+        let (branch, s) = lower_set(b)?;
+        if !last && !matches!(s, Shape::Vertices { limit: None }) {
+            return unsupported(
+                "only the last UNION branch may carry a projection, COUNT or LIMIT: it shapes the whole union",
+            );
+        }
+        branches.push(branch);
+        shape = Some(s);
     }
+    Ok(Compiled { program: Program::Set { branches, shape: shape.expect("at least one branch") } })
+}
+
+/// Lower a set-valued query (checked by [`is_set_query`]) to one branch and its shape.
+fn lower_set(q: &Query) -> Result<(Branch, Shape)> {
     let chains = q.patterns.iter().map(|p| lower_chain(p, &q.predicates)).collect::<Result<Vec<_>>>()?;
     let (primary, others) = combine(chains);
-
     let mut cols: Vec<String> = Vec::new();
     let (mut want_var, mut want_count) = (false, false);
     for r in &q.returns {
-        let v = match r {
-            ReturnItem::Var(v) => {
-                want_var = true;
-                v
-            }
-            ReturnItem::Prop(v, c) => {
+        match r {
+            ReturnItem::Var(_) => want_var = true,
+            ReturnItem::Prop(_, c) => {
                 if !cols.contains(c) {
                     cols.push(c.clone());
                 }
-                v
             }
-            ReturnItem::Count(v) => {
-                want_count = true;
-                v
-            }
-        };
-        if Some(v) != tvar.as_ref() {
-            return unsupported(format!(
-                "RETURN of `{v}`: only the pattern's terminal variable can be projected; projecting an earlier \
-                 variable is a binding-table (join) semantics the set-valued engine does not have"
-            ));
+            ReturnItem::Count(_) => want_count = true,
+            ReturnItem::Agg(..) => unreachable!("is_set_query excludes aggregates"),
         }
     }
+    let _ = want_var;
     let shape = if want_count {
-        if want_var || !cols.is_empty() || q.returns.len() != 1 {
-            return unsupported("COUNT(v) cannot be combined with other RETURN items");
-        }
-        if q.limit.is_some() {
-            return unsupported("LIMIT with COUNT");
-        }
         Shape::Count
     } else if cols.is_empty() {
         Shape::Vertices { limit: q.limit }
     } else {
         Shape::Rows(cols, q.limit)
     };
-    Ok(Compiled { program: Program::Vertex { primary, others, shape } })
+    Ok((Branch { primary, others }, shape))
 }
 
 fn lower_hyper(q: &Query, ci: usize) -> Result<Compiled> {
     let cp = &q.patterns[ci];
-    let Some(Hop::Hyper { edge_var, hyper, roles, matrix, .. }) = cp.hops.last() else { unreachable!() };
+    let Some(Hop::Hyper { edge_var, hyper, roles, alternatives, matrix, .. }) = cp.hops.last() else { unreachable!() };
     if cp.hops.len() != 1 {
         return unsupported("a hyperedge constraint pattern must be `(x) =[..]=` with no other hops");
     }
     if matrix.is_some() {
         return unsupported("USING MATRIX applies to co-membership hops `=[..]=(node)`, not to role constraints");
     }
-    if !roles.iter().any(|r| r.var.is_some()) {
-        return unsupported("a hyperedge constraint needs at least one bound role");
+    let mut groups: Vec<&Vec<RoleBinding>> = vec![roles];
+    groups.extend(alternatives.iter());
+    if groups.iter().any(|g| !g.iter().any(|r| r.var.is_some())) {
+        return unsupported("a hyperedge constraint needs at least one bound role in every alternative");
     }
     // Defining chains per variable (terminal nodes only; the constraint pattern defines its start).
     let mut by_var: BTreeMap<String, Vec<ChainPlan>> = BTreeMap::new();
@@ -432,7 +620,7 @@ fn lower_hyper(q: &Query, ci: usize) -> Result<Compiled> {
         };
         by_var.entry(v.clone()).or_default().push(lower_chain(pat, &q.predicates)?);
     }
-    let role_vars: BTreeSet<&str> = roles.iter().filter_map(|r| r.var.as_deref()).collect();
+    let role_vars: BTreeSet<&str> = groups.iter().flat_map(|g| g.iter()).filter_map(|r| r.var.as_deref()).collect();
     for v in by_var.keys() {
         if !role_vars.contains(v.as_str()) {
             return bind_err(format!("variable `{v}` is not bound to any role of the hyperedge pattern"));
@@ -473,7 +661,10 @@ fn lower_hyper(q: &Query, ci: usize) -> Result<Compiled> {
     }
     let program = HyperProgram {
         hyper: hyper.clone(),
-        bindings: roles.iter().map(|r| (r.role.clone(), r.var.clone())).collect(),
+        alternatives: groups
+            .iter()
+            .map(|g| g.iter().map(|r| (r.role.clone(), r.var.clone())).collect())
+            .collect(),
         var_chains,
         ret: ret.expect("RETURN has at least one item"),
         limit: q.limit,
@@ -481,42 +672,77 @@ fn lower_hyper(q: &Query, ci: usize) -> Result<Compiled> {
     Ok(Compiled { program: Program::Hyper(program) })
 }
 
+fn set_spec(branches: &[Branch], shape: &Shape, snap: &Snapshot) -> Result<QuerySpec> {
+    let mut spec = branch_spec(&branches[0], snap)?;
+    for b in &branches[1..] {
+        spec.steps.push(QueryStep::Union { other: Box::new(branch_spec(b, snap)?) });
+    }
+    if let Shape::Rows(cols, limit) = shape {
+        spec.steps.push(QueryStep::Gather { columns: cols.clone() });
+        if let Some(n) = limit {
+            spec.steps.push(QueryStep::Limit { n: *n });
+        }
+    }
+    Ok(spec)
+}
+
 impl Compiled {
-    /// For a vertex-pattern query: the owned [`QuerySpec`] this lowers to against `snap`.
-    /// `None` for hyperedge-constraint queries (they run several specs).
-    pub fn spec(&self, snap: &Snapshot) -> Option<QuerySpec> {
+    pub(crate) fn from_call(c: call::CallProgram) -> Self {
+        Compiled { program: Program::Call(c) }
+    }
+
+    /// For a set-valued query: the owned [`QuerySpec`] this lowers to against `snap` (ordered
+    /// predicates are resolved against `snap` here). `None` for queries that are not one chain
+    /// (hyperedge constraints, joins, kernel calls).
+    pub fn spec(&self, snap: &Snapshot) -> Result<Option<QuerySpec>> {
         match &self.program {
-            Program::Vertex { primary, others, shape } => {
-                let mut spec = with_combined(primary, others, snap);
-                if let Shape::Rows(cols, limit) = shape {
-                    spec.steps.push(QueryStep::Gather { columns: cols.clone() });
-                    if let Some(n) = limit {
-                        spec.steps.push(QueryStep::Limit { n: *n });
-                    }
-                }
-                Some(spec)
-            }
-            Program::Hyper(_) => None,
+            Program::Set { branches, shape } => Ok(Some(set_spec(branches, shape, snap)?)),
+            _ => Ok(None),
         }
     }
 
-    /// The scope origins of the primary chain (for [`verify_scopes`] and plan inspection).
+    /// The scope origins of the first chain of a set-valued query (for [`verify_scopes`] and
+    /// plan inspection); empty otherwise. See [`Compiled::plan_origins`] for joins.
     pub fn origins(&self) -> Vec<Origin> {
         match &self.program {
-            Program::Vertex { primary, others, .. } => {
-                let mut o = primary.origins.clone();
-                o.extend(others.iter().map(|_| Origin::Combine));
+            Program::Set { branches, .. } => {
+                let b = &branches[0];
+                let mut o = b.primary.origins.clone();
+                o.extend(b.others.iter().map(|_| Origin::Combine));
                 o
             }
-            Program::Hyper(_) => Vec::new(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The origins of the plan chosen for `snap`: for a join, the statistics-ordered step
+    /// list (scope-verified); for a set-valued query, [`Compiled::origins`].
+    pub fn plan_origins(&self, snap: &Snapshot) -> Result<Vec<Origin>> {
+        match &self.program {
+            Program::Join(j) => join::plan_origins(j, snap),
+            _ => Ok(self.origins()),
+        }
+    }
+
+    /// A human-readable account of the plan chosen for `snap` (join order and estimates for a
+    /// join; the engine's executor view for a set-valued query).
+    pub fn explain(&self, snap: &Snapshot) -> Result<String> {
+        match &self.program {
+            Program::Join(j) => join::explain(j, snap),
+            Program::Set { .. } => {
+                let spec = self.spec(snap)?.expect("set program");
+                Ok(nodus::explain(&snap.execute(&spec)?.plan))
+            }
+            Program::Hyper(_) => Ok("hyperedge role constraint (incident / role intersection)".into()),
+            Program::Call(_) => Ok("analytics kernel call".into()),
         }
     }
 
     /// Execute against `snap`.
     pub fn run(&self, snap: &Snapshot) -> Result<Output> {
         match &self.program {
-            Program::Vertex { primary, others, shape } => {
-                let mut spec = with_combined(primary, others, snap);
+            Program::Set { branches, shape } => {
+                let spec = set_spec(branches, shape, snap)?;
                 match shape {
                     Shape::Count => Ok(Output::Count(snap.execute(&spec)?.count())),
                     Shape::Vertices { limit } => {
@@ -526,87 +752,107 @@ impl Compiled {
                         }
                         Ok(Output::Vertices(v))
                     }
-                    Shape::Rows(cols, limit) => {
-                        spec.steps.push(QueryStep::Gather { columns: cols.clone() });
-                        if let Some(n) = limit {
-                            spec.steps.push(QueryStep::Limit { n: *n });
-                        }
+                    Shape::Rows(cols, _) => {
                         let rows = snap.execute(&spec)?.rows.unwrap_or_default();
                         Ok(Output::Rows { columns: cols.clone(), rows })
                     }
                 }
             }
             Program::Hyper(h) => run_hyper(h, snap),
+            Program::Join(j) => join::run(j, snap),
+            Program::Call(c) => call::run(c, snap),
         }
     }
 }
 
-fn run_hyper(h: &HyperProgram, snap: &Snapshot) -> Result<Output> {
-    let declared = snap.roles(&h.hyper)?;
-    for (role, _) in &h.bindings {
-        if !declared.contains(role) {
-            return Err(nodus::Error::UnknownRole { hyper: h.hyper.clone(), role: role.clone() }.into());
-        }
-    }
-    let mut sets: BTreeMap<&str, Vec<VertexId>> = BTreeMap::new();
-    for (v, (primary, others)) in &h.var_chains {
-        sets.insert(v, snap.execute(&with_combined(primary, others, snap))?.vertices);
-    }
+/// Hyperedges satisfying one role conjunction, sorted.
+fn alt_edges(
+    h: &HyperProgram,
+    alt: &Bindings,
+    sets: &BTreeMap<&str, Vec<VertexId>>,
+    snap: &Snapshot,
+) -> Result<Vec<EdgeId>> {
     // Bound roles, multi-valued variable first (at most one: from_role/or_role then and_role).
     let mut bound: Vec<(&str, &Vec<VertexId>)> = Vec::new();
-    for (role, var) in &h.bindings {
+    for (role, var) in alt {
         if let Some(v) = var {
             bound.push((role, &sets[v.as_str()]));
         }
     }
-    let multi = bound.iter().filter(|(_, s)| s.len() > 1).count();
-    if multi > 1 {
+    if bound.iter().filter(|(_, s)| s.len() > 1).count() > 1 {
         return unsupported(
-            "at most one role variable may denote more than one vertex (role conjunction over two vertex sets is a \
-             join)",
+            "at most one role variable per alternative may denote more than one vertex (role conjunction over two \
+             vertex sets is a join)",
         );
     }
-    let qualifying: Option<nodus::HyperEdgeQuery<'_>> = if bound.iter().any(|(_, s)| s.is_empty()) {
-        None
-    } else {
-        bound.sort_by_key(|(_, s)| std::cmp::Reverse(s.len()));
-        let (r0, s0) = bound[0];
-        let mut q = snap.hyperedges_where(&h.hyper, r0, s0[0])?;
-        for v in &s0[1..] {
-            q = q.or_role(r0, *v)?;
-        }
-        for (r, s) in &bound[1..] {
-            q = q.and_role(r, s[0])?;
-        }
-        Some(q)
-    };
-    let out = match (&h.ret, qualifying) {
-        (HyperReturn::Edges, q) => {
-            let mut e = q.map(|q| q.edges()).unwrap_or_default();
-            if let Some(n) = h.limit {
-                e.truncate(n);
-            }
-            Output::Edges(e)
-        }
-        (HyperReturn::Count, q) => Output::Count(q.map_or(0, |q| q.count())),
-        (HyperReturn::Members(role), q) => {
+    if bound.iter().any(|(_, s)| s.is_empty()) {
+        return Ok(Vec::new());
+    }
+    bound.sort_by_key(|(_, s)| std::cmp::Reverse(s.len()));
+    let (r0, s0) = bound[0];
+    let mut q = snap.hyperedges_where(&h.hyper, r0, s0[0])?;
+    for v in &s0[1..] {
+        q = q.or_role(r0, *v)?;
+    }
+    for (r, s) in &bound[1..] {
+        q = q.and_role(r, s[0])?;
+    }
+    Ok(q.edges())
+}
+
+fn run_hyper(h: &HyperProgram, snap: &Snapshot) -> Result<Output> {
+    let declared = snap.roles(&h.hyper)?;
+    for alt in &h.alternatives {
+        for (role, _) in alt {
             if !declared.contains(role) {
                 return Err(nodus::Error::UnknownRole { hyper: h.hyper.clone(), role: role.clone() }.into());
             }
-            Output::Vertices(match q {
-                Some(q) => q.members(role)?,
-                None => Vec::new(),
-            })
         }
-        (HyperReturn::Vars(vars), q) => {
+    }
+    let mut sets: BTreeMap<&str, Vec<VertexId>> = BTreeMap::new();
+    for (v, (primary, others)) in &h.var_chains {
+        sets.insert(v, snap.execute(&with_combined(primary, others, snap)?)?.vertices);
+    }
+    let mut per_alt: Vec<Vec<EdgeId>> = Vec::new();
+    for alt in &h.alternatives {
+        per_alt.push(alt_edges(h, alt, &sets, snap)?);
+    }
+    let mut edges: Vec<EdgeId> = per_alt.iter().flatten().copied().collect();
+    edges.sort();
+    edges.dedup();
+    let members = |es: &[EdgeId], role: &str| -> Result<BTreeSet<VertexId>> {
+        let mut out = BTreeSet::new();
+        for e in es {
+            out.extend(snap.members(&h.hyper, *e, role)?);
+        }
+        Ok(out)
+    };
+    let out = match &h.ret {
+        HyperReturn::Edges => {
+            if let Some(n) = h.limit {
+                edges.truncate(n);
+            }
+            Output::Edges(edges)
+        }
+        HyperReturn::Count => Output::Count(edges.len()),
+        HyperReturn::Members(role) => {
+            if !declared.contains(role) {
+                return Err(nodus::Error::UnknownRole { hyper: h.hyper.clone(), role: role.clone() }.into());
+            }
+            Output::Vertices(members(&edges, role)?.into_iter().collect())
+        }
+        HyperReturn::Vars(vars) => {
             let mut out = Vec::new();
             for v in vars {
-                let role = h.bindings.iter().find(|(_, bv)| bv.as_ref() == Some(v)).map(|(r, _)| r.clone());
-                let members: BTreeSet<VertexId> = match (&q, role) {
-                    (Some(q), Some(r)) => q.members(&r)?.into_iter().collect(),
-                    _ => BTreeSet::new(),
-                };
-                out.push((v.clone(), sets[v.as_str()].iter().copied().filter(|x| members.contains(x)).collect()));
+                let mut keep: BTreeSet<VertexId> = BTreeSet::new();
+                for (alt, es) in h.alternatives.iter().zip(&per_alt) {
+                    for (role, bv) in alt {
+                        if bv.as_ref() == Some(v) {
+                            keep.extend(members(es, role)?);
+                        }
+                    }
+                }
+                out.push((v.clone(), sets[v.as_str()].iter().copied().filter(|x| keep.contains(x)).collect()));
             }
             Output::VertexSets(out)
         }

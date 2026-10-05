@@ -1,16 +1,52 @@
 //! The syntax tree. Plain data; no engine types.
 
-/// `MATCH patterns [WHERE preds] RETURN items [LIMIT n]`.
+/// `MATCH patterns [WHERE preds] {OPTIONAL MATCH ..} (RETURN items [LIMIT n] | CALL k(..))
+/// {UNION MATCH ..}`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
-    /// The comma-separated patterns of the `MATCH` clause.
+    /// The comma-separated patterns of the `MATCH` clause (empty for a bare `CALL`).
     pub patterns: Vec<Pattern>,
     /// The `AND`-conjoined predicates of the `WHERE` clause.
     pub predicates: Vec<Predicate>,
-    /// The `RETURN` items.
+    /// `OPTIONAL MATCH` clauses, in order.
+    pub optionals: Vec<OptionalClause>,
+    /// The `RETURN` items (empty for a `CALL`).
     pub returns: Vec<ReturnItem>,
     /// Optional `LIMIT`.
     pub limit: Option<usize>,
+    /// An analytics kernel call (`CALL name(args)`), instead of `RETURN`.
+    pub call: Option<Call>,
+    /// Further `UNION` branches (each a query with no `unions` of its own).
+    pub unions: Vec<Query>,
+}
+
+/// `OPTIONAL MATCH patterns [WHERE preds]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptionalClause {
+    /// The patterns.
+    pub patterns: Vec<Pattern>,
+    /// The clause's own `WHERE` predicates (part of the match, not a post-filter).
+    pub predicates: Vec<Predicate>,
+}
+
+/// `CALL name(arg, ..)`: a GraphBLAS-backed analytics kernel by name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    /// The kernel name, lower-cased.
+    pub name: String,
+    /// The arguments.
+    pub args: Vec<CallArg>,
+    /// Byte offset, for diagnostics.
+    pub pos: usize,
+}
+
+/// An argument of a [`Call`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallArg {
+    /// A bare name (a relation, or a pattern variable).
+    Name(String),
+    /// A literal.
+    Lit(Literal),
 }
 
 /// A node pattern followed by hops.
@@ -65,10 +101,19 @@ pub struct RoleBinding {
 /// A hop of a pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Hop {
+    /// `WITH v.c1, v.c2` between two `MATCH` stages: the D-28 `Gather` -> `Collect` bridge. The
+    /// rows of `columns` over the current vertex set become a vertex set again, and the
+    /// pattern continues from the same variable.
+    Bridge {
+        /// The gathered columns.
+        columns: Vec<String>,
+    },
     /// A binary hop to a node.
     Edge {
         /// Written direction.
         dir: HopDir,
+        /// Optional edge variable (`-[e:rel]->`): binds the edge identity.
+        edge_var: Option<String>,
         /// Relation names (`:a|b`).
         relations: Vec<String>,
         /// Optional variable-length spec.
@@ -82,8 +127,11 @@ pub enum Hop {
         edge_var: Option<String>,
         /// The hyper-relation name.
         hyper: String,
-        /// Role bindings, in source order.
+        /// Role bindings of the first alternative, in source order.
         roles: Vec<RoleBinding>,
+        /// Further `OR {..}` alternatives: a hyperedge qualifies if any alternative's role
+        /// conjunction holds.
+        alternatives: Vec<Vec<RoleBinding>>,
         /// `USING MATRIX [BUDGET n]`: `Some(None)` is the default budget.
         matrix: Option<Option<u64>>,
         /// Trailing node: present means a co-membership hop, absent a role constraint.
@@ -93,7 +141,21 @@ pub enum Hop {
     },
 }
 
-/// Comparison operators of the `WHERE` clause: exactly the engine's four predicate forms.
+/// An ordered comparison operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrdOp {
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+}
+
+/// Comparison operators of the `WHERE` clause: the engine's four predicate forms plus ordered
+/// comparisons, which the binder evaluates itself (the engine has no ordered predicate).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmp {
     /// `= lit`
@@ -104,6 +166,8 @@ pub enum Cmp {
     IsNull,
     /// `IS NOT NULL`
     IsNotNull,
+    /// `< <= > >= lit`
+    Ord(OrdOp, Literal),
 }
 
 /// A literal.
@@ -132,6 +196,19 @@ pub struct Predicate {
     pub pos: usize,
 }
 
+/// An aggregate function over a property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggFn {
+    /// `SUM`
+    Sum,
+    /// `AVG`
+    Avg,
+    /// `MIN`
+    Min,
+    /// `MAX`
+    Max,
+}
+
 /// A `RETURN` item.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReturnItem {
@@ -141,4 +218,6 @@ pub enum ReturnItem {
     Prop(String, String),
     /// `COUNT(var)`
     Count(String),
+    /// `SUM(var.col)`, `AVG`, `MIN`, `MAX`.
+    Agg(AggFn, String, String),
 }

@@ -37,9 +37,12 @@
 
 pub mod ast;
 pub mod binder;
+pub mod call;
+pub mod join;
 pub mod error;
 pub mod lexer;
 pub mod parser;
+pub mod value;
 
 pub use binder::{lower, verify_scopes, Compiled, Origin, Output};
 pub use error::{GqlError, Result};
