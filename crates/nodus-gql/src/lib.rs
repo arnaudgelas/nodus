@@ -18,8 +18,15 @@
 //!   [WHERE ..]} RETURN item {, item} [LIMIT n]`, optionally `UNION`ed with further such
 //!   queries, or `CALL kernel(args)` in place of `RETURN`.
 //! * node `(var:Label)`, both optional; hops `-[:r]->`, `<-[:r]-`, *ext* `[:r1|r2]`,
-//!   `[:r*]`, `*n`, `*n..m`, `*n..`, `*..m` (default min 1). No `-[..]-` (undirected).
+//!   `[:r*]`, `*n`, `*n..m`, `*n..`, `*..m` (default min 1).
 //!   *ext* edge variable `-[e:sent]->` binds edge identity (one relation, one hop).
+//! * *ext* pattern lane (design doc section 7): undirected hops
+//!   `-[:r]-`, `<-[:r]->`, `--`; relation wildcards and expressions `-[]->`, `-->`, `-[:!r]->`,
+//!   `-[:!(r|s)]-`, `-[:r|!s]->` over the declared binary relations; label expressions
+//!   `(n:A|B)`, `:A&B`, `:!A`, `:(A|B)&!C`; quantified groups `(a) ((x)-[:r]->(y)){1,3} (b)`
+//!   (`{n}`, `{n,}`, `{n,m}`, `{,m}`, `*`, `+`, `?`, optional inner `WHERE`); pattern
+//!   predicates `WHERE [NOT] EXISTS { [MATCH] pattern [WHERE ..] }` as semi / anti-joins. All
+//!   run on the [`join`] evaluator.
 //! * *ext* predicates: `var.col = lit`, `<> lit` (or `!=`), `< <= > >= lit`, `IS NULL`,
 //!   `IS NOT NULL`. The first, second, fourth and fifth are the engine's `Predicate`; the
 //!   ordered forms are evaluated by the binder (a gather plus an explicit intersect at the

@@ -307,11 +307,6 @@ pub(crate) fn lower_join(q: &Query) -> Result<JoinProgram> {
     let first = lower_clause(&mut reg, &q.patterns, &q.predicates, false, &earlier)?;
     earlier.extend(first.nodes.iter().chain(&first.edges));
     clauses.push(first);
-    for o in &q.optionals {
-        let c = lower_clause(&mut reg, &o.patterns, &o.predicates, true, &earlier)?;
-        earlier.extend(c.nodes.iter().chain(&c.edges));
-        clauses.push(c);
-    }
     let mut exists_defs = Vec::new();
     for e in &q.exists {
         if !e.nested.is_empty() {
@@ -321,12 +316,6 @@ pub(crate) fn lower_join(q: &Query) -> Result<JoinProgram> {
         let first_vars: BTreeSet<usize> = clauses[0].nodes.iter().chain(&clauses[0].edges).copied().collect();
         let mut c = lower_clause(&mut reg, &e.patterns, &e.predicates, false, &first_vars)?;
         let corr: BTreeSet<usize> = c.nodes.iter().copied().filter(|v| known.contains(&reg.names[*v])).collect();
-        if let Some(v) = corr.iter().find(|v| !clauses[0].nodes.contains(v)) {
-            return bind_err(format!(
-                "EXISTS is correlated through `{}`, which the main MATCH does not bind (an OPTIONAL MATCH variable                  cannot be used in a pattern predicate)",
-                reg.names[*v]
-            ));
-        }
         if let Some((v, _)) = c.preds.iter().find(|(v, _)| !c.nodes.contains(v)) {
             return bind_err(format!("predicate on `{}`, which the EXISTS pattern does not mention", reg.names[*v]));
         }
@@ -339,6 +328,11 @@ pub(crate) fn lower_join(q: &Query) -> Result<JoinProgram> {
         clauses.push(c);
     }
     clauses[0].exists = exists_defs;
+    for o in &q.optionals {
+        let c = lower_clause(&mut reg, &o.patterns, &o.predicates, true, &earlier)?;
+        earlier.extend(c.nodes.iter().chain(&c.edges));
+        clauses.push(c);
+    }
     // Predicates of the main WHERE must be on variables of the first clause.
     for p in &q.predicates {
         let i = reg.index[&p.var];

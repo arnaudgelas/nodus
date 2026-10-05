@@ -224,11 +224,14 @@ pub(crate) fn eval_label_expr(snap: &Snapshot, e: &LabelExpr, all: &[VertexId]) 
     })
 }
 
+/// Candidate sets of a group's inner nodes (`None` = unconstrained).
+type GroupCands = Rc<Vec<Option<BTreeSet<VertexId>>>>;
+
 /// Per-run caches of the extended hops.
 #[derive(Default)]
 pub(crate) struct Cache {
     rels: RefCell<HashMap<usize, Rc<Vec<String>>>>,
-    groups: RefCell<HashMap<(usize, usize), Rc<Vec<Option<BTreeSet<VertexId>>>>>>,
+    groups: RefCell<HashMap<(usize, usize), GroupCands>>,
 }
 
 fn resolve(snap: &Snapshot, cache: &Cache, rels: &Option<LabelExpr>) -> Result<Rc<Vec<String>>> {
@@ -368,7 +371,7 @@ fn group_cands(
     key: (usize, usize),
     g: &GroupDef,
     all: &[VertexId],
-) -> Result<Rc<Vec<Option<BTreeSet<VertexId>>>>> {
+) -> Result<GroupCands> {
     if let Some(c) = cache.groups.borrow().get(&key) {
         return Ok(Rc::clone(c));
     }
