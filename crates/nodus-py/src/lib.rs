@@ -388,7 +388,7 @@ fn gql_to_py_err(e: nodus_gql::GqlError) -> PyErr {
 
 /// Run GQL `text` against `snap`; every result shape becomes a list of dicts.
 fn run_gql<'py>(py: Python<'py>, snap: &nodus::Snapshot, text: &str) -> PyResult<Bound<'py, PyList>> {
-    use nodus_gql::Output;
+    use nodus_gql::{Cell, Output};
     let out = nodus_gql::execute(snap, text).map_err(gql_to_py_err)?;
     let list = PyList::empty(py);
     match out {
@@ -418,6 +418,20 @@ fn run_gql<'py>(py: Python<'py>, snap: &nodus::Snapshot, text: &str) -> PyResult
                 d.set_item(name, raws(&vs))?;
             }
             list.append(d)?;
+        }
+        Output::Table { columns, rows } => {
+            for row in rows {
+                let d = PyDict::new(py);
+                for (name, cell) in columns.iter().zip(row) {
+                    match cell {
+                        Cell::Vertex(v) => d.set_item(name, v.to_raw())?,
+                        Cell::Edge(e) => d.set_item(name, e.to_raw())?,
+                        Cell::Value(v) => d.set_item(name, value_to_py(py, Some(v))?)?,
+                        Cell::Null => d.set_item(name, py.None())?,
+                    }
+                }
+                list.append(d)?;
+            }
         }
     }
     Ok(list)
