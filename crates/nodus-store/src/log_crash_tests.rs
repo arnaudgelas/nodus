@@ -54,6 +54,15 @@ fn apply_power_loss(state: &fault::State, power: Power) {
             for (p, old) in state.pending_truncs.iter().rev() {
                 fs::write(p, old).unwrap();
             }
+            // A rename whose directory entry was not fsynced reverts to the old target.
+            for (p, old) in state.pending_renames.iter().rev() {
+                match old {
+                    Some(b) => fs::write(p, b).unwrap(),
+                    None => {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }
             for p in &state.created_unsynced {
                 let _ = fs::remove_file(p);
             }
@@ -321,7 +330,15 @@ fn trace_shapes() {
     fault::install(None);
     log.append(&Record::begin(2)).unwrap();
     let ops: Vec<Op> = fault::take().trace.iter().map(|(o, _)| *o).collect();
-    assert_eq!(ops, vec![Op::Mkdir, Op::Create, Op::SyncDir, Op::Write, Op::Fsync]);
+    // then the tail manifest is published (tmp + fsync + rename + dir fsync) before the write.
+    assert_eq!(
+        ops,
+        vec![
+            Op::Mkdir, Op::Create, Op::SyncDir, // segment 2 durable
+            Op::Create, Op::Write, Op::Fsync, Op::Rename, Op::SyncDir, // TAIL durable
+            Op::Write, Op::Fsync,
+        ]
+    );
 
     // torn-tail truncation: truncate then fsync, then proceed.
     let dir = temp_dir();
@@ -569,4 +586,153 @@ fn recovery_memory_check_refuses_before_applying_and_read_only_is_still_availabl
     assert!(matches!(rec.run(|_| Err::<(), _>(())), RecoveryOutcome::NeedsReopen { applied: 0, failed_at: 0, .. }));
     let ro = Recovery::from_empty(&log, MemoryLimit::default(), RecoveryMode::ReadOnly).unwrap();
     assert!(matches!(ro.run::<()>(|_| unreachable!()), RecoveryOutcome::ReadOnlyReport { .. }));
+}
+
+fn tail_present(dir: &Path) -> Option<crate::tail::Tail> {
+    crate::tail::read(dir).unwrap()
+}
+
+fn expect_tail_error(dir: &Path, tag: &str) {
+    let e = replay(dir).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{tag}: {e}");
+    assert!(e.to_string().contains("log tail truncated"), "{tag}: {e}");
+    let e = Log::open(dir, LogConfig { segment_size_threshold: ROLL }).err().unwrap_or_else(|| panic!("{tag}: open accepted a deleted suffix"));
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{tag}: {e}");
+    assert!(e.to_string().contains("log tail truncated"), "{tag}: {e}");
+}
+
+/// After a crash at every step of a multi-segment run (all power models), whatever the
+/// manifest durably promises, deleting the promised final segment is rejected, while the
+/// crashed state itself always recovers; deleting nothing keeps recovering.
+#[test]
+fn crash_at_every_step_then_deleting_the_final_segment_is_detected() {
+    for sc in [
+        Scenario { name: "rollover", threshold: ROLL, setup: one_txn_setup, run: run_rollover },
+        Scenario { name: "group", threshold: ROLL, setup: one_txn_setup, run: run_group },
+    ] {
+        let ops = count_steps(&sc);
+        let n = ops.len();
+        for crash_at in 0..=n {
+            for power in [Power::None, Power::Truncate, Power::Lost] {
+                let tag = format!("{} crash_at={crash_at} power={power:?}", sc.name);
+                let dir = temp_dir();
+                let cfg = LogConfig { segment_size_threshold: sc.threshold };
+                (sc.setup)(&dir, cfg);
+                fault::install(Some(Plan { crash_at, tear: Tear::None }));
+                let (mut att, mut acked) = (Vec::new(), Vec::new());
+                let _ = (sc.run)(&dir, cfg, &mut att, &mut acked);
+                let state = fault::take();
+                apply_power_loss(&state, power);
+                fault::install(None);
+
+                // Recovers (crashed state is never mistaken for a deleted suffix).
+                let before = visible(&dir);
+                drop(Log::open(&dir, cfg).unwrap_or_else(|e| panic!("{tag}: {e}")));
+                assert_eq!(visible(&dir), before, "{tag}");
+
+                // After open the manifest covers the last segment.
+                let segs = list_segments(&dir).unwrap();
+                let last = segs.last().unwrap().0;
+                if last >= 2 {
+                    let t = tail_present(&dir).unwrap_or_else(|| panic!("{tag}: no TAIL after open"));
+                    assert_eq!(t.tail_index, last, "{tag}");
+                    // Delete the final segment: detected, in replay and open.
+                    let victim = &segs.last().unwrap().1;
+                    let saved = fs::read(victim).unwrap();
+                    fs::remove_file(victim).unwrap();
+                    expect_tail_error(&dir, &tag);
+                    // Restoring it heals the log (no state was lost in the manifest).
+                    fs::write(victim, saved).unwrap();
+                    assert_eq!(visible(&dir), before, "{tag}");
+                    // Deleting every segment from 2 on is detected as well.
+                    for (_, p) in segs.iter().skip(1) {
+                        fs::remove_file(p).unwrap();
+                    }
+                    expect_tail_error(&dir, &tag);
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+/// The tail manifest never changes what a torn last record means: with a manifest present
+/// (rolled log), a torn last record is still repaired by `open`, at every cut offset.
+#[test]
+fn torn_last_record_is_tolerated_with_a_manifest() {
+    let cfg = LogConfig { segment_size_threshold: ROLL };
+    let dir = temp_dir();
+    {
+        let mut log = Log::open(&dir, cfg).unwrap();
+        for id in 1..=4u64 {
+            log.append_transaction(id, &payloads(id as u8, 2)).unwrap();
+        }
+    }
+    let segs = list_segments(&dir).unwrap();
+    assert!(segs.len() >= 2 && tail_present(&dir).is_some());
+    let last = segs.last().unwrap().1.clone();
+    let full = fs::read(&last).unwrap();
+    for cut in 0..=full.len() {
+        fs::write(&last, &full[..cut]).unwrap();
+        let before = visible(&dir);
+        drop(Log::open(&dir, cfg).unwrap_or_else(|e| panic!("cut={cut}: {e}")));
+        assert_eq!(visible(&dir), before, "cut={cut}");
+    }
+}
+
+/// A log from before the manifest existed (multi-segment, no `TAIL`) opens, replays, and is
+/// upgraded by `open`; afterwards deleting the final segment is detected.
+#[test]
+fn legacy_log_without_manifest_is_accepted_then_upgraded() {
+    let cfg = LogConfig { segment_size_threshold: ROLL };
+    let dir = temp_dir();
+    {
+        let mut log = Log::open(&dir, cfg).unwrap();
+        for id in 1..=4u64 {
+            log.append_transaction(id, &payloads(id as u8, 2)).unwrap();
+        }
+    }
+    fs::remove_file(dir.join(crate::tail::TAIL_FILE)).unwrap();
+    let before = visible(&dir);
+    drop(Log::open(&dir, cfg).unwrap());
+    let last = list_segments(&dir).unwrap().last().unwrap().clone();
+    assert_eq!(tail_present(&dir).unwrap().tail_index, last.0);
+    fs::remove_file(&last.1).unwrap();
+    expect_tail_error(&dir, "legacy");
+    assert!(!before.is_empty());
+}
+
+/// `reset` removes the manifest first, so a crash at any step of it leaves a log that opens.
+#[test]
+fn reset_with_a_manifest_reopens_after_a_crash_at_every_step() {
+    let cfg = LogConfig { segment_size_threshold: ROLL };
+    let seed = |dir: &Path| {
+        let mut log = Log::open(dir, cfg).unwrap();
+        for id in 1..=4u64 {
+            log.append_transaction(id, &payloads(id as u8, 2)).unwrap();
+        }
+        assert!(tail_present(dir).is_some());
+        log
+    };
+    let dir = temp_dir();
+    let mut log = seed(&dir);
+    fault::install(None);
+    log.reset().unwrap();
+    let total = fault::take().steps;
+    assert!(tail_present(&dir).is_none());
+    for crash_at in 0..total {
+        for power in [Power::None, Power::Lost] {
+            let tag = format!("reset crash_at={crash_at} power={power:?}");
+            let dir = temp_dir();
+            let mut log = seed(&dir);
+            fault::install(Some(Plan { crash_at, tear: Tear::None }));
+            assert!(log.reset().is_err(), "{tag}");
+            let state = fault::take();
+            apply_power_loss(&state, power);
+            fault::install(None);
+            drop(log);
+            drop(Log::open(&dir, cfg).unwrap_or_else(|e| panic!("{tag}: {e}")));
+            replay(&dir).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        }
+    }
 }

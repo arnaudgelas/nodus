@@ -37,6 +37,7 @@ pub(crate) mod log_io;
 pub mod record;
 pub mod recovery;
 pub mod segment;
+pub mod tail;
 
 #[cfg(test)]
 mod log_crash_tests;
