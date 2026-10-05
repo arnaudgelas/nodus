@@ -20,10 +20,11 @@
 //!
 //! # Ordered predicates
 //!
-//! The engine's `Predicate` has no `<`/`>`. An ordered predicate is therefore evaluated here:
-//! at run time the binder gathers the column, keeps the vertices that satisfy the comparison
-//! and splices them in as an `Intersect` against an explicit vertex set, at the very position
-//! the equivalent `FilterMask` would have taken (so scoping is unchanged).
+//! `< <= > >=` lower to the engine's own `Predicate::{Lt, Le, Gt, Ge}` (an additive facade
+//! extension) as a `FilterMask` step, exactly like equality: the engine compares the column
+//! while building the mask, at the scope position of the variable. Null and incomparable
+//! (mixed-kind) entries never match, the same rule [`crate::value::ord_holds`] states for the
+//! binding-table evaluator.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,7 +35,7 @@ use nodus::{
 
 use crate::ast::*;
 use crate::error::{GqlError, Result};
-use crate::{call, join, value};
+use crate::{call, join};
 
 /// Why a step is in a lowered chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,12 +75,11 @@ pub fn verify_scopes(origins: &[Origin]) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// One element of a lowered chain: an engine step, or an ordered predicate the binder
-/// evaluates itself.
+/// One element of a lowered chain: an engine step (every filter, ordered ones included, is an
+/// engine `FilterMask`).
 #[derive(Debug, Clone)]
 pub(crate) enum Item {
     Step(QueryStep),
-    Ordered { column: String, op: OrdOp, lit: Value },
 }
 
 #[derive(Debug, Clone)]
@@ -97,12 +97,6 @@ impl ChainPlan {
         for it in &self.items {
             match it {
                 Item::Step(s) => spec.steps.push(s.clone()),
-                Item::Ordered { column, op, lit } => {
-                    let rows = snap.gather(snap.vertices(), &[column.as_str()])?;
-                    let ids: Vec<VertexId> =
-                        rows.iter().filter(|r| value::ord_holds(*op, r.get(column), lit)).map(|r| r.vertex).collect();
-                    spec.steps.push(QueryStep::Intersect { other: Box::new(QuerySpec::from_vertices(ids)) });
-                }
             }
         }
         Ok(spec)
@@ -232,7 +226,16 @@ pub(crate) fn push_filter(items: &mut Vec<Item>, origins: &mut Vec<Origin>, var:
         Cmp::IsNotNull => {
             Item::Step(QueryStep::FilterMask { column: p.column.clone(), predicate: EnginePredicate::IsNotNull })
         }
-        Cmp::Ord(op, l) => Item::Ordered { column: p.column.clone(), op: *op, lit: literal_value(l) },
+        Cmp::Ord(op, l) => {
+            let v = literal_value(l);
+            let predicate = match op {
+                OrdOp::Lt => EnginePredicate::Lt(v),
+                OrdOp::Le => EnginePredicate::Le(v),
+                OrdOp::Gt => EnginePredicate::Gt(v),
+                OrdOp::Ge => EnginePredicate::Ge(v),
+            };
+            Item::Step(QueryStep::FilterMask { column: p.column.clone(), predicate })
+        }
     };
     items.push(item);
     origins.push(Origin::Filter { var: var.clone() });

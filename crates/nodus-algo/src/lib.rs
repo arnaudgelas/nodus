@@ -84,7 +84,7 @@ pub use topology::CsrView;
 pub use hyper_analytics::{hyper_clustering, hyperdegree, s_components, HyperClustering, HyperDegrees, Side};
 pub use live_view::{LiveView, SlotMap, ViewKind};
 pub use hyperedge::HyperEdgeQuery;
-pub use ir::{ComembershipForm, PlanOp, Predicate, RoleOp};
+pub use ir::{order_values, CmpOp, ComembershipForm, PlanOp, Predicate, RoleOp};
 pub use join::{
     hash_join, hash_join_inner, hash_join_with, BuildSide, JoinKind, JoinResult, JoinedRow, OuterJoinResult, OuterRow,
 };
