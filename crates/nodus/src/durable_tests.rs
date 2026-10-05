@@ -727,7 +727,10 @@ fn pending_len(db: &Database) -> usize {
 
 /// A leader gate: the first flush blocks until opened, later flushes pass. Records every
 /// batch size and the log segment length at each flush.
-fn install_gate(db: &Database, dir: &Path) -> (std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>, std::sync::Arc<std::sync::Mutex<Vec<(usize, u64)>>>) {
+type Gate = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<(usize, u64)>>>;
+
+fn install_gate(db: &Database, dir: &Path) -> (Gate, Seen) {
     use std::sync::{Arc, Condvar, Mutex};
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let seen = Arc::new(Mutex::new(Vec::new()));

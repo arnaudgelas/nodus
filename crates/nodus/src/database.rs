@@ -48,6 +48,11 @@ fn fork_check(owner: u32, current: u32, allow: Option<&str>) -> Result<()> {
     Err(Error::ForkUnsafe { owner, current })
 }
 
+#[cfg(test)]
+pub(crate) type CkptHook = Arc<dyn Fn(&'static str) + Send + Sync>;
+#[cfg(test)]
+pub(crate) type FlushHook = Arc<dyn Fn(usize) + Send + Sync>;
+
 struct Inner {
     /// The pid that opened this database (S-01). Compared against the current pid on entry
     /// to the fallible operations; opening a database in a forked child records the child's
@@ -92,11 +97,11 @@ struct Inner {
     /// Test hook for [`Database::checkpoint_concurrent`]: called with the phase name
     /// (`"captured"`, `"saved"`) outside every lock.
     #[cfg(test)]
-    ckpt_hook: Mutex<Option<Arc<dyn Fn(&'static str) + Send + Sync>>>,
+    ckpt_hook: Mutex<Option<CkptHook>>,
     /// Test hook run by a group-commit leader after it took its batch and before it writes
     /// it; receives the batch size.
     #[cfg(test)]
-    flush_hook: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
+    flush_hook: Mutex<Option<FlushHook>>,
 }
 
 /// Counters of the group-commit pipeline ([`Database::group_commit_stats`]).
@@ -590,12 +595,12 @@ impl Database {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_set_ckpt_hook(&self, hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>) {
+    pub(crate) fn test_set_ckpt_hook(&self, hook: Option<CkptHook>) {
         *self.inner.ckpt_hook.lock().unwrap() = hook;
     }
 
     #[cfg(test)]
-    pub(crate) fn test_set_flush_hook(&self, hook: Arc<dyn Fn(usize) + Send + Sync>) {
+    pub(crate) fn test_set_flush_hook(&self, hook: FlushHook) {
         *self.inner.flush_hook.lock().unwrap() = Some(hook);
     }
 
