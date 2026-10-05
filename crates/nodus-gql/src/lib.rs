@@ -58,8 +58,10 @@ pub mod binder;
 pub mod call;
 pub mod join;
 pub mod error;
+pub mod expr;
 pub mod lexer;
 pub mod parser;
+pub mod shape;
 pub mod value;
 
 pub use binder::{lower, verify_scopes, Cell, Compiled, Origin, Output};

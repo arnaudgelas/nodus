@@ -4,6 +4,7 @@ use std::fmt;
 
 /// Everything that can go wrong between query text and a result.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum GqlError {
     /// The text is not in the grammar. `pos` is a byte offset into the query text.
     Syntax {

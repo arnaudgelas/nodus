@@ -149,6 +149,7 @@ enum Program {
     Hyper(HyperProgram),
     Join(join::JoinProgram),
     Call(call::CallProgram),
+    Shaped(crate::shape::ShapedProgram),
 }
 
 /// A bound, lowered query. Run it with [`Compiled::run`].
@@ -159,6 +160,7 @@ pub struct Compiled {
 
 /// One cell of a [`Output::Table`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Cell {
     /// A vertex.
     Vertex(VertexId),
@@ -173,6 +175,7 @@ pub enum Cell {
 
 /// The result of running a [`Compiled`] query.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Output {
     /// A vertex set, sorted.
     Vertices(Vec<VertexId>),
@@ -513,6 +516,9 @@ pub fn lower(q: &Query) -> Result<Compiled> {
     if let Some(c) = &q.call {
         return call::lower_call(q, c);
     }
+    if let Some(c) = crate::shape::lower_if_shaped(q)? {
+        return Ok(c);
+    }
     check_predicate_vars(q)?;
     if !q.unions.is_empty() {
         return lower_union(q);
@@ -691,6 +697,10 @@ impl Compiled {
         Compiled { program: Program::Call(c) }
     }
 
+    pub(crate) fn from_shaped(s: crate::shape::ShapedProgram) -> Self {
+        Compiled { program: Program::Shaped(s) }
+    }
+
     /// For a set-valued query: the owned [`QuerySpec`] this lowers to against `snap` (ordered
     /// predicates are resolved against `snap` here). `None` for queries that are not one chain
     /// (hyperedge constraints, joins, kernel calls).
@@ -720,6 +730,7 @@ impl Compiled {
     pub fn plan_origins(&self, snap: &Snapshot) -> Result<Vec<Origin>> {
         match &self.program {
             Program::Join(j) => join::plan_origins(j, snap),
+            Program::Shaped(s) => s.plan_origins(snap),
             _ => Ok(self.origins()),
         }
     }
@@ -735,6 +746,7 @@ impl Compiled {
             }
             Program::Hyper(_) => Ok("hyperedge role constraint (incident / role intersection)".into()),
             Program::Call(_) => Ok("analytics kernel call".into()),
+            Program::Shaped(s) => s.explain(snap),
         }
     }
 
@@ -761,6 +773,7 @@ impl Compiled {
             Program::Hyper(h) => run_hyper(h, snap),
             Program::Join(j) => join::run(j, snap),
             Program::Call(c) => call::run(c, snap),
+            Program::Shaped(s) => s.run(snap),
         }
     }
 }

@@ -811,7 +811,7 @@ fn key(c: &Cell) -> Key {
     }
 }
 
-fn aggregate(f: AggFn, vals: &[Value]) -> Result<Cell> {
+pub(crate) fn aggregate(f: AggFn, vals: &[Value]) -> Result<Cell> {
     let nums = |vals: &[Value]| -> Result<Vec<f64>> {
         vals.iter()
             .map(|v| match v {

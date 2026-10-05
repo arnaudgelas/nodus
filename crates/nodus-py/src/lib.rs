@@ -428,11 +428,13 @@ fn run_gql<'py>(py: Python<'py>, snap: &nodus::Snapshot, text: &str) -> PyResult
                         Cell::Edge(e) => d.set_item(name, e.to_raw())?,
                         Cell::Value(v) => d.set_item(name, value_to_py(py, Some(v))?)?,
                         Cell::Null => d.set_item(name, py.None())?,
+                        other => return Err(GqlError::new_err(format!("unsupported GQL cell: {other:?}"))),
                     }
                 }
                 list.append(d)?;
             }
         }
+        other => return Err(GqlError::new_err(format!("unsupported GQL result shape: {other:?}"))),
     }
     Ok(list)
 }

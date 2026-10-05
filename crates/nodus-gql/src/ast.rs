@@ -1,5 +1,7 @@
 //! The syntax tree. Plain data; no engine types.
 
+pub use crate::shape::Shaping;
+
 /// `MATCH patterns [WHERE preds] {OPTIONAL MATCH ..} (RETURN items [LIMIT n] | CALL k(..))
 /// {UNION MATCH ..}`.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,6 +20,9 @@ pub struct Query {
     pub call: Option<Call>,
     /// Further `UNION` branches (each a query with no `unions` of its own).
     pub unions: Vec<Query>,
+    /// Result shaping (`DISTINCT`, aliases, expressions, `ORDER BY`, `SKIP`, expression
+    /// `WHERE`); when set, `returns` and `limit` are unused and [`Shaping`] carries them.
+    pub shape: Option<Shaping>,
 }
 
 /// `OPTIONAL MATCH patterns [WHERE preds]`.
@@ -42,6 +47,7 @@ pub struct Call {
 
 /// An argument of a [`Call`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum CallArg {
     /// A bare name (a relation, or a pattern variable).
     Name(String),
@@ -71,6 +77,7 @@ pub struct NodePattern {
 
 /// Direction of a binary hop as written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HopDir {
     /// `-[..]->`
     Out,
@@ -100,6 +107,7 @@ pub struct RoleBinding {
 
 /// A hop of a pattern.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Hop {
     /// `WITH v.c1, v.c2` between two `MATCH` stages: the D-28 `Gather` -> `Collect` bridge. The
     /// rows of `columns` over the current vertex set become a vertex set again, and the
@@ -143,6 +151,7 @@ pub enum Hop {
 
 /// An ordered comparison operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OrdOp {
     /// `<`
     Lt,
@@ -157,6 +166,7 @@ pub enum OrdOp {
 /// Comparison operators of the `WHERE` clause: the engine's four predicate forms plus ordered
 /// comparisons, which the binder evaluates itself (the engine has no ordered predicate).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Cmp {
     /// `= lit`
     Eq(Literal),
@@ -172,6 +182,7 @@ pub enum Cmp {
 
 /// A literal.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Literal {
     /// Boolean.
     Bool(bool),
@@ -198,6 +209,7 @@ pub struct Predicate {
 
 /// An aggregate function over a property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AggFn {
     /// `SUM`
     Sum,
@@ -211,6 +223,7 @@ pub enum AggFn {
 
 /// A `RETURN` item.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ReturnItem {
     /// `var`
     Var(String),

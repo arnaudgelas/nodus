@@ -5,6 +5,7 @@ use crate::error::{syntax, Result};
 
 /// A lexical token.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Token {
     /// Identifier or keyword.
     Ident(String),
@@ -56,6 +57,12 @@ pub enum Token {
     Question,
     /// `|`
     Pipe,
+    /// `+` (expressions only)
+    Plus,
+    /// `/` (expressions only)
+    Slash,
+    /// `%` (expressions only)
+    Percent,
     /// End of input.
     Eof,
 }
@@ -83,6 +90,9 @@ pub fn lex(src: &str) -> Result<Vec<(Token, usize)>> {
             b'*' => out.push((Token::Star, start)),
             b'?' => out.push((Token::Question, start)),
             b'|' => out.push((Token::Pipe, start)),
+            b'+' => out.push((Token::Plus, start)),
+            b'/' => out.push((Token::Slash, start)),
+            b'%' => out.push((Token::Percent, start)),
             b'[' => out.push((Token::LBracket, start)),
             b']' if next == Some(b'=') => {
                 out.push((Token::HyperClose, start));

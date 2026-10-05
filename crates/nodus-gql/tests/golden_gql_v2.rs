@@ -22,6 +22,7 @@ fn show(fx: &Fx, c: &Cell) -> String {
         Cell::Value(Value::I64(n)) => n.to_string(),
         Cell::Value(Value::F64(x)) => format!("{x:.3}"),
         Cell::Value(other) => format!("{other:?}"),
+        other => format!("{other:?}"),
     }
 }
 
