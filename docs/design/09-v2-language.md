@@ -201,3 +201,16 @@ kernels (`hyperdegree`, `s_components`, clustering) are not exposed through `CAL
 hyperedge properties (none exist in the engine); ordered predicates are not pushed into the
 engine (scan-and-intersect); the planner's statistics are per query (nothing is stored), and
 fan-out for co-membership and long variable-length hops is a heuristic. Python surface not wired.
+
+### Conformance and verification lane
+
+`docs/design/gql-conformance.md` is the feature matrix (ISO/IEC 39075 feature ids where known,
+status, and the exact tests that prove each `supported` row; still **no compatibility claim**),
+including the openCypher-versus-GQL differences and the set-versus-bag semantic difference.
+`crates/nodus-gql/tests/conformance_matrix.rs` parses it and fails if a row names a test that
+does not exist, if an `in progress` row has no lane, or if a refused construct starts being
+accepted without its row being updated. The differential fuzzer (`fuzz_differential.rs`, grammar
+generator and naive evaluator in `fuzz_common/`), the parser robustness fuzzer (`fuzz_parser.rs`)
+and the determinism test (`fuzz_determinism.rs`) run with fixed, documented seeds and a bounded
+default budget; the long run is `#[ignore]`d (command in the matrix document). Status at merge:
+about 92 000 decidable random queries and 200 000 parser mutants, no discrepancy and no panic.

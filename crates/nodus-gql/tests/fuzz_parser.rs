@@ -167,7 +167,7 @@ fn mutate(r: &mut Rng, src: &str) -> String {
 fn soup(r: &mut Rng) -> String {
     let mut s = String::new();
     for _ in 0..1 + r.below(24) {
-        s += &r.pick(ATOMS);
+        s += r.pick(ATOMS);
         if r.chance(3, 4) {
             s.push(' ');
         }
