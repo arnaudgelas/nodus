@@ -671,3 +671,23 @@ fn threshold_sweep_matches_the_oracle() {
         assert_eq!(sorted(rows), sorted(want), "{q}");
     }
 }
+
+// ---------------------------------------------------------------- golden doc answers, pipeline route
+
+#[test]
+fn golden_gq_15_and_gq_23_through_the_pipeline() {
+    let fx = build();
+    // GQ-15 (docs/golden-queries.md): expand(alice, knows, 1) U (Persons in Geneva) = bob, carol, frank, heidi.
+    let (_, rows) = table(
+        &fx,
+        "MATCH (a:Person)-[:knows]->(x) WHERE a.name = 'alice' RETURN x \
+         UNION DISTINCT MATCH (p:Person) WHERE p.city = 'Geneva' RETURN p",
+    );
+    assert_eq!(rows, tab(&[&["bob"], &["carol"], &["frank"], &["heidi"]]), "GQ-15 golden");
+    // GQ-23: Persons in Zurich, carried through a WITH, then expand(knows) = bob, carol, heidi.
+    assert_eq!(
+        verts(&fx, "MATCH (p:Person) WHERE p.city = 'Zurich' WITH p MATCH (p)-[:knows]->(x) RETURN x"),
+        ["bob", "carol", "heidi"],
+        "GQ-23 golden"
+    );
+}

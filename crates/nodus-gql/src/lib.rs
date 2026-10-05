@@ -29,6 +29,10 @@
 //!   `OR` alternatives, `=[m:T {r1: a} OR {r2: d}]=` (a disjunction of role conjunctions,
 //!   the `or_role` of the builder).
 //! * *ext* co-membership hop: `(a)=[:T {r1: a, r2: b} [USING MATRIX [BUDGET n]]]=(b)`.
+//! * *ext* staged pipelines ([`pipeline`]): `MATCH .. WITH v, v.col AS c, COUNT(x) AS n WHERE n > 1
+//!   MATCH (v)-.. OPTIONAL MATCH .. RETURN ..`, any number of `MATCH` / `OPTIONAL MATCH` / `WITH`
+//!   stages, and `UNION [ALL | DISTINCT]` over arbitrary branches (joins, aggregates,
+//!   `OPTIONAL MATCH`, hyperedge constraints).
 //! * *ext* `WITH v.col, ..` between two `MATCH`es: the D-28 `Gather` -> `Collect` bridge,
 //!   `MATCH (p:Person) WHERE .. WITH p.name MATCH (p)-[:knows]->(x) RETURN x`.
 //! * `RETURN var | var.col | COUNT(var) | SUM|AVG|MIN|MAX(var.col)`, *ext* `LIMIT n`;
