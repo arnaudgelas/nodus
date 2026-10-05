@@ -287,6 +287,11 @@ pub(crate) fn lower_join(q: &Query) -> Result<JoinProgram> {
                 ret.push(RetItem::Prop(i, c.clone()));
                 columns.push(format!("{v}.{c}"));
             }
+            ReturnItem::PathFn(f, v) => {
+                return bind_err(format!(
+                    "{f:?}({v}): path functions need a path variable declared as `{v} = (a)-[:r*]->(b)`"
+                ));
+            }
             ReturnItem::Count(v) => {
                 ret.push(RetItem::Count(lookup(v)?));
                 columns.push(format!("COUNT({v})"));
@@ -799,6 +804,7 @@ fn float_key(x: f64) -> i64 {
 fn key(c: &Cell) -> Key {
     match c {
         Cell::Null => Key::Null,
+        Cell::Path(_) | Cell::List(_) | Cell::Step(_) => Key::Other(format!("{c:?}")),
         Cell::Vertex(v) => Key::V(*v),
         Cell::Edge(e) => Key::E(*e),
         Cell::Value(Value::Null) => Key::Null,

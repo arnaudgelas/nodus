@@ -193,8 +193,27 @@ independent naive oracle in `crates/nodus-gql/tests/{common,golden_gql_v2}.rs`):
   Every plan's `Origin` list goes through `verify_scopes`, so a variable's filter is always
   emitted before any hop leaving it, whatever order was chosen
   (`Compiled::plan_origins`, `Compiled::explain`). The set-valued chain stays source order.
+- **Path modes and path values (`crates/nodus-gql/src/paths.rs`)**: `p = [ANY SHORTEST | ALL
+  SHORTEST | ANY k | SHORTEST k] [WALK | TRAIL | ACYCLIC | SIMPLE] (a)-[:r*1..n]->(b)..` binds a
+  path variable; `RETURN p` yields a `Cell::Path` (ordered vertex ids and `PathEdge`s, with the
+  `EdgeId` for identified relations), `length(p)`, `nodes(p)`, `edges(p)` and `COUNT(p)` work, and
+  `Cell::List` / `Cell::Step` carry the lists. This is the path enumeration section 4 said the
+  language does not promise: it exists only behind a path variable, as a separate evaluator over the
+  snapshot read API (no engine internals), and the set semantics of every other query are
+  unchanged. Selectors compose with restrictors (`ANY SHORTEST TRAIL`); `WALK` plus a selector is a
+  pruned level-order search (terminates on cycles), the other modes enumerate exhaustively and
+  select per (start, end) partition. Ties are broken by the canonical path order (length, vertex
+  ids, edge keys), so `ANY k` returns the same paths as `SHORTEST k`. Result and work are capped
+  (`PathBudget`, defaults `PATH_RESULT_BUDGET` 100 000 / `PATH_WORK_BUDGET` 2 000 000, a typed
+  `GqlError::Eval`, overridable with `Compiled::with_path_budget`). Verified against a naive
+  exhaustive enumerator (`tests/common/paths_oracle.rs`) and the golden fixture literals
+  (`tests/golden_gql_paths.rs`). Explicitly unsupported (each a typed error with a test): an
+  unbounded `WALK` with no selector (infinite on cycles), edge variables inside a path pattern,
+  repeated node variables, `WITH`/hyperedge hops, joining a path pattern with other patterns,
+  `UNION`/`OPTIONAL MATCH` with one, `SUM/AVG/MIN/MAX` over it, `WHERE length(p) ..`, `SHORTEST k
+  GROUP`, and a path mode without a path variable.
 
-Remaining gaps: no `ORDER BY`/`DISTINCT`/`SKIP`; `WITH` is only the single-variable
+Remaining gaps (path lane done, see above): no `ORDER BY`/`DISTINCT`/`SKIP`; `WITH` is only the single-variable
 `Gather -> Collect` bridge, not a general projection; no `WITH`, `UNION` or hyperedge constraint
 inside the join evaluator, and no `UNION` of joins; no undirected edges; sssp and the hypergraph
 kernels (`hyperdegree`, `s_components`, clustering) are not exposed through `CALL`; no edge or

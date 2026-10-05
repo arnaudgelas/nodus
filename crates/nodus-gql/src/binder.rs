@@ -34,7 +34,7 @@ use nodus::{
 
 use crate::ast::*;
 use crate::error::{GqlError, Result};
-use crate::{call, join, value};
+use crate::{call, join, paths, value};
 
 /// Why a step is in a lowered chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +149,7 @@ enum Program {
     Hyper(HyperProgram),
     Join(join::JoinProgram),
     Call(call::CallProgram),
+    Path(paths::PathProgram),
 }
 
 /// A bound, lowered query. Run it with [`Compiled::run`].
@@ -166,6 +167,12 @@ pub enum Cell {
     Edge(EdgeId),
     /// A property value or an aggregate.
     Value(Value),
+    /// A path value (`p = (a)-[:r*]->(b)`): ordered vertex and edge ids.
+    Path(crate::paths::Path),
+    /// An ordered list (`nodes(p)`, `edges(p)`).
+    List(Vec<Cell>),
+    /// One edge of a path (an element of `edges(p)`).
+    Step(crate::paths::PathEdge),
     /// No value (an `OPTIONAL MATCH` that did not match, a missing property, an empty
     /// aggregate).
     Null,
@@ -482,7 +489,7 @@ fn is_set_query(q: &Query) -> bool {
                 count = true;
                 v
             }
-            ReturnItem::Agg(..) => return false,
+            ReturnItem::Agg(..) | ReturnItem::PathFn(..) => return false,
         };
         if Some(v) != tvar.as_ref() {
             return false;
@@ -512,6 +519,9 @@ fn check_predicate_vars(q: &Query) -> Result<()> {
 pub fn lower(q: &Query) -> Result<Compiled> {
     if let Some(c) = &q.call {
         return call::lower_call(q, c);
+    }
+    if q.patterns.iter().chain(q.unions.iter().flat_map(|u| &u.patterns)).any(|p| p.path.is_some()) {
+        return paths::lower_paths(q).map(|p| Compiled { program: Program::Path(p) });
     }
     check_predicate_vars(q)?;
     if !q.unions.is_empty() {
@@ -576,7 +586,7 @@ fn lower_set(q: &Query) -> Result<(Branch, Shape)> {
                 }
             }
             ReturnItem::Count(_) => want_count = true,
-            ReturnItem::Agg(..) => unreachable!("is_set_query excludes aggregates"),
+            ReturnItem::Agg(..) | ReturnItem::PathFn(..) => unreachable!("is_set_query excludes aggregates"),
         }
     }
     let _ = want_var;
@@ -609,7 +619,7 @@ fn lower_hyper(q: &Query, ci: usize) -> Result<Compiled> {
     for (pi, p) in q.patterns.iter().enumerate() {
         let single;
         let pat = if pi == ci {
-            single = Pattern { start: p.start.clone(), hops: Vec::new() };
+            single = Pattern { start: p.start.clone(), hops: Vec::new(), path: None };
             &single
         } else {
             p
@@ -735,6 +745,7 @@ impl Compiled {
             }
             Program::Hyper(_) => Ok("hyperedge role constraint (incident / role intersection)".into()),
             Program::Call(_) => Ok("analytics kernel call".into()),
+            Program::Path(p) => Ok(p.explain()),
         }
     }
 
@@ -761,7 +772,16 @@ impl Compiled {
             Program::Hyper(h) => run_hyper(h, snap),
             Program::Join(j) => join::run(j, snap),
             Program::Call(c) => call::run(c, snap),
+            Program::Path(p) => paths::run(p, snap),
         }
+    }
+
+    /// Override the result and work budgets of a path query (no effect on other queries).
+    pub fn with_path_budget(mut self, budget: paths::PathBudget) -> Self {
+        if let Program::Path(p) = &mut self.program {
+            p.set_budget(budget);
+        }
+        self
     }
 }
 

@@ -37,6 +37,10 @@
 //!   connected_components(rel) | pagerank(rel [, damping, tol, iters]) | bfs(rel, seed_var)`
 //!   (`bfs` takes its seed from a preceding `MATCH`, which must yield exactly one vertex).
 //!
+//! * *ext* path variables and modes: `MATCH p = [ANY SHORTEST | ALL SHORTEST | ANY k | SHORTEST k]
+//!   [WALK | TRAIL | ACYCLIC | SIMPLE] (a)-[:r*]->(b) RETURN p, length(p), nodes(p), edges(p)`; see
+//!   [`paths`].
+//!
 //! ## Semantics worth knowing
 //!
 //! * Set semantics throughout. A query whose pattern ends at one named terminal variable and
@@ -60,11 +64,13 @@ pub mod join;
 pub mod error;
 pub mod lexer;
 pub mod parser;
+pub mod paths;
 pub mod value;
 
 pub use binder::{lower, verify_scopes, Cell, Compiled, Origin, Output};
 pub use error::{GqlError, Result};
 pub use parser::parse;
+pub use paths::{Path, PathBudget, PathEdge};
 
 /// Parse and bind `text`.
 pub fn compile(text: &str) -> Result<Compiled> {

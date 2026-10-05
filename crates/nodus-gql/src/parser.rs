@@ -239,6 +239,7 @@ impl Parser {
     }
 
     fn pattern(&mut self) -> Result<Pattern> {
+        let path = self.path_binding()?;
         let start = self.node()?;
         let mut hops = Vec::new();
         loop {
@@ -272,7 +273,7 @@ impl Parser {
                 _ => break,
             }
         }
-        Ok(Pattern { start, hops })
+        Ok(Pattern { start, hops, path })
     }
 
     #[allow(clippy::type_complexity)]
@@ -359,6 +360,15 @@ impl Parser {
 
     fn predicate(&mut self) -> Result<Predicate> {
         let pos = self.pos();
+        if matches!(self.peek(), Token::Ident(s) if ["length", "nodes", "edges"].iter().any(|k| s.eq_ignore_ascii_case(k)))
+            && self.peek_at(1) == &Token::LParen
+        {
+            return Err(GqlError::Unsupported(
+                "predicates on path functions (WHERE length(p) ..) are not supported: bound the hop range \
+                 (`*n..m`) or filter the returned rows"
+                    .into(),
+            ));
+        }
         let var = self.ident("variable")?;
         self.expect(Token::Dot, "'.' (predicates are var.column)")?;
         let column = self.ident("column name")?;
@@ -406,6 +416,15 @@ impl Parser {
             self.expect(Token::RParen, "')'")?;
             return Ok(ReturnItem::Count(v));
         }
+        for (kw, f) in [("LENGTH", PathFn::Length), ("NODES", PathFn::Nodes), ("EDGES", PathFn::Edges)] {
+            if self.is_kw(kw) && self.peek_at(1) == &Token::LParen {
+                self.bump();
+                self.bump();
+                let v = self.ident("path variable")?;
+                self.expect(Token::RParen, "')'")?;
+                return Ok(ReturnItem::PathFn(f, v));
+            }
+        }
         for (kw, f) in [("SUM", AggFn::Sum), ("AVG", AggFn::Avg), ("MIN", AggFn::Min), ("MAX", AggFn::Max)] {
             if self.is_kw(kw) && self.peek_at(1) == &Token::LParen {
                 self.bump();
@@ -423,5 +442,65 @@ impl Parser {
         } else {
             Ok(ReturnItem::Var(v))
         }
+    }
+
+    /// `var = [ANY SHORTEST | ALL SHORTEST | ANY k | SHORTEST k] [WALK | TRAIL | ACYCLIC | SIMPLE]`
+    /// in front of a pattern (`None` when the pattern starts at its first node).
+    fn path_binding(&mut self) -> Result<Option<PathBinding>> {
+        let pos = self.pos();
+        if let Token::Ident(v) = self.peek().clone() {
+            if self.peek_at(1) != &Token::Eq {
+                let modes = ["ANY", "ALL", "SHORTEST", "WALK", "TRAIL", "ACYCLIC", "SIMPLE"];
+                if modes.iter().any(|m| v.eq_ignore_ascii_case(m)) {
+                    return syntax(
+                        pos,
+                        format!("path mode `{v}` needs a path variable: write `p = {v} (a)-[:r*]->(b)`"),
+                    );
+                }
+                return Ok(None);
+            }
+            self.bump();
+            self.bump();
+            let selector = if self.eat_kw("ANY") {
+                if self.eat_kw("SHORTEST") {
+                    PathSelector::AnyShortest
+                } else {
+                    PathSelector::Any(self.positive("a path count after ANY")?)
+                }
+            } else if self.eat_kw("ALL") {
+                self.expect_kw("SHORTEST")?;
+                PathSelector::AllShortest
+            } else if self.eat_kw("SHORTEST") {
+                let k = self.positive("a path count after SHORTEST")?;
+                if self.is_kw("GROUP") || self.is_kw("GROUPS") {
+                    return Err(GqlError::Unsupported("SHORTEST k GROUP is not supported (use SHORTEST k)".into()));
+                }
+                PathSelector::Shortest(k)
+            } else {
+                PathSelector::All
+            };
+            let restrictor = if self.eat_kw("WALK") {
+                PathRestrictor::Walk
+            } else if self.eat_kw("TRAIL") {
+                PathRestrictor::Trail
+            } else if self.eat_kw("ACYCLIC") {
+                PathRestrictor::Acyclic
+            } else if self.eat_kw("SIMPLE") {
+                PathRestrictor::Simple
+            } else {
+                PathRestrictor::Walk
+            };
+            return Ok(Some(PathBinding { var: v, selector, restrictor, pos }));
+        }
+        Ok(None)
+    }
+
+    fn positive(&mut self, what: &str) -> Result<usize> {
+        let pos = self.pos();
+        let n = self.uint(what)?;
+        if n == 0 {
+            return syntax(pos, format!("{what} must be at least 1"));
+        }
+        Ok(n)
     }
 }
