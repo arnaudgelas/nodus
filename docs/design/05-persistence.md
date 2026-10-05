@@ -312,9 +312,19 @@ zero), and transactions may interleave provided Begin and Commit IDs each increa
 latest still-uncommitted Begin may repeat to restart after a crash across a segment boundary;
 its old uncommitted buffer is discarded. Append
 also validates this contract before writing; group append validates the entire group first.
-No format change or segment header is required. Without a durable segment manifest, deleting
-the final segment or duplicating a data-only uncommitted tail cannot always be distinguished
-from a shorter valid log or an ordinary uncommitted tail. A torn tail in an earlier segment
+**Tail manifest (deleted final segments).** Segment files are unchanged (no header). A side
+file `TAIL` (`tail.rs`; `"NDLT"`, version u32, `tail_index` u64, optional `sealed_commit` u64,
+CRC32C) is a durable lower bound on the last segment: `Log::roll` creates the new segment and
+fsyncs the directory, then publishes `TAIL` (write `TAIL.tmp`, fsync, rename, fsync directory),
+and only then appends to the new segment. `open` and `replay` fail with `InvalidData` ("log tail
+truncated ...") if the last present segment is below `tail_index`, or if the log's last commit is
+below `sealed_commit`; a corrupt or newer-version manifest is also rejected. A manifest that lags
+(crash between segment create and publish, or a legacy log) is accepted and caught up by `open`.
+`reset` removes `TAIL` durably first, so any crash leaves a valid prefix. A torn last record is
+still repaired exactly as before (the manifest says nothing about bytes inside a segment).
+Not detectable: deletion of `TAIL` itself, or truncation of a log that never rolled (one
+segment). Duplicating a data-only uncommitted tail cannot be distinguished from an ordinary
+uncommitted tail. A torn tail in an earlier segment
 makes `open` fail rather than repair. `RecoveryPlan::torn_segment` is only populated when damage appears
 after `open`, because `open` already truncated the tail.
 

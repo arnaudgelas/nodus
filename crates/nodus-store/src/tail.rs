@@ -28,6 +28,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// File name of the manifest inside the log directory.
 pub const TAIL_FILE: &str = "TAIL";
 const TAIL_TMP: &str = "TAIL.tmp";
 const MAGIC: &[u8; 4] = b"NDLT";
@@ -36,9 +37,12 @@ const MAGIC: &[u8; 4] = b"NDLT";
 pub const TAIL_VERSION: u32 = 1;
 const LEN: usize = 4 + 4 + 8 + 1 + 8 + 4;
 
+/// Decoded manifest contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tail {
+    /// Lowest acceptable last-segment index.
     pub tail_index: u64,
+    /// Last committed transaction ID in segments below `tail_index`, if any.
     pub sealed_commit: Option<u64>,
 }
 
@@ -47,6 +51,7 @@ fn bad(msg: impl Into<String>) -> io::Error {
 }
 
 impl Tail {
+    /// Serializes to the versioned, CRC-protected wire form.
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(LEN);
         b.extend_from_slice(MAGIC);
@@ -59,6 +64,7 @@ impl Tail {
         b
     }
 
+    /// Parses and validates (magic, version, length, checksum) a manifest.
     pub fn decode(b: &[u8]) -> io::Result<Tail> {
         if b.len() < 8 || &b[..4] != MAGIC {
             return Err(bad("log tail manifest is corrupt (bad magic)"));
