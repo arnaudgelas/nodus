@@ -6,11 +6,11 @@
 //! A *plain* return (bare variables, `var.col`, `COUNT(var)`, `SUM|AVG|MIN|MAX(var.col)`, no
 //! alias, no `DISTINCT`/`ORDER BY`/`SKIP`, no expression `WHERE`) keeps its existing lowering
 //! and output untouched. Anything else is a *shaped* query: the parser records a [`Shaping`] on
-//! the [`Query`](crate::ast::Query), and the binder compiles a **base query** that returns
+//! the [`Query`], and the binder compiles a **base query** that returns
 //! every variable the shaping mentions (through the same set-valued / join machinery as any
 //! other query, so planning, scoping and the row budget are unchanged). This module then
 //! post-processes the base rows: filter, evaluate, group, order, de-duplicate, slice. A shaped
-//! query always yields [`Output::Table`](crate::Output::Table), one column per `RETURN` item,
+//! query always yields [`Output::Table`], one column per `RETURN` item,
 //! named by its alias or by the canonical text of the expression (see
 //! [`Expr`'s `Display`](crate::expr::Expr)).
 //!
@@ -427,7 +427,23 @@ pub(crate) fn lower_if_shaped(q: &Query) -> Result<Option<Compiled>> {
         }
     }
     if vars.is_empty() {
-        return unsupported("a shaped RETURN must mention at least one pattern variable");
+        // A RETURN of constants only (`RETURN 1 + 1 AS two`): range over the first named
+        // variable of the MATCH, so there is one row per (distinct) result, none if no match.
+        let first = q
+            .patterns
+            .iter()
+            .flat_map(|p| {
+                std::iter::once(&p.start).chain(p.hops.iter().filter_map(|h| match h {
+                    Hop::Edge { node, .. } => Some(node),
+                    Hop::Hyper { node, .. } => node.as_ref(),
+                    _ => None,
+                }))
+            })
+            .find_map(|n| n.var.clone());
+        match first {
+            Some(v) => vars.push(v),
+            None => return unsupported("a RETURN that mentions no variable needs a named variable in the MATCH"),
+        }
     }
     let mut base = q.clone();
     base.shape = None;

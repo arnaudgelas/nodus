@@ -872,7 +872,7 @@ fn arith(op: BinOp, a: &Cell, b: &Cell) -> Result<Cell> {
     }
 }
 
-fn want_str<'a>(f: Func, c: &'a Cell) -> Result<&'a str> {
+fn want_str(f: Func, c: &Cell) -> Result<&str> {
     match c {
         Cell::Value(Value::String(s)) => Ok(s),
         other => eval_err(format!("{}() needs a string, found a {}", f.name(), kind(other))),

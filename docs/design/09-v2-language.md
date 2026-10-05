@@ -194,7 +194,45 @@ independent naive oracle in `crates/nodus-gql/tests/{common,golden_gql_v2}.rs`):
   emitted before any hop leaving it, whatever order was chosen
   (`Compiled::plan_origins`, `Compiled::explain`). The set-valued chain stays source order.
 
-Remaining gaps: no `ORDER BY`/`DISTINCT`/`SKIP`; `WITH` is only the single-variable
+- **Result shaping** (`crates/nodus-gql/src/{expr,shape}.rs`, tests `tests/golden_gql_shape.rs`
+  against the independent oracle `tests/common/shape_oracle.rs`): `RETURN [DISTINCT] expr [AS
+  alias], ..  [ORDER BY expr [ASC|DESC] [NULLS FIRST|LAST], ..] [SKIP|OFFSET n] [LIMIT m]`, and
+  scalar expressions in `RETURN`, `WHERE` and `ORDER BY`: `+ - * / %`, string `||` (and `+`),
+  `= <> != < <= > >=`, `IS [NOT] NULL`, `AND OR XOR NOT`, parentheses, and the built-ins `size`,
+  `length`, `char_length`, `abs`, `lower`, `upper`, `trim`, `substring`, `coalesce`, `floor`,
+  `ceil`, `round`, `tostring`, `tointeger`, `tofloat`. Evaluation is three-valued (null
+  propagates, Kleene `AND`/`OR` with short-circuit, `WHERE` keeps exact `true`); arithmetic is
+  checked (overflow, division by zero and non-finite floats are `GqlError::Eval`). Unshaped
+  returns keep their exact old lowering and `Output` shape; a shaped query always yields an
+  `Output::Table`. It is implemented as a base query returning the mentioned variables (through
+  the existing set-valued / join machinery) plus a post-processing pipeline, so planning, scope
+  verification and the row budget are unchanged. Defined semantics:
+  - *Dedup*: results stay **sets** (as everywhere). `DISTINCT` is accepted and explicit but a
+    no-op; rows are de-duplicated after expression evaluation. When `ORDER BY` uses a variable the
+    `RETURN` does not, the surviving row is the best-ordered match.
+  - *Default order* (no `ORDER BY`): exactly the unshaped order (identity of the mentioned
+    variables in first-mention order; grouped output by the historical key order), so
+    `SKIP`/`LIMIT` slice a deterministic order.
+  - *`ORDER BY`*: total order booleans < numbers (int/float as numbers, NaN last) < strings <
+    timestamps < bytes < vertices < edges < **null (greatest)**; `DESC` reverses all of it, so
+    nulls are last ascending and first descending unless `NULLS FIRST|LAST` says otherwise; ties
+    fall through to the next key and then to the default order (stable). Keys may use `RETURN`
+    aliases (the alias wins over a same-named variable). In a grouped query keys must be returned
+    columns or expressions of them (`Bind` error otherwise).
+  - *`WHERE`*: `var.col <op> literal` and `var.col IS [NOT] NULL` conjuncts remain engine
+    predicates (pushed to their scope); any other conjunct is a residual evaluated after matching
+    (it prunes no expansion; first `MATCH` variables only). `OPTIONAL MATCH ... WHERE` accepts
+    only the engine forms.
+  - *Public enums* `Output`, `Cell`, `GqlError`, `Token` and the AST enums are
+    `#[non_exhaustive]`; `nodus-py` gained wildcard arms.
+  - *Explicitly unsupported* (typed `GqlError::Unsupported`, tested): shaping with `UNION`, a
+    `WITH` bridge or a hyperedge role-constraint pattern; expressions over aggregates
+    (`COUNT(p) + 1`), `COUNT(*)`, `COUNT(DISTINCT ..)`, `COUNT(var.col)`; expression conditions
+    in an `OPTIONAL MATCH`'s `WHERE`; a `RETURN` of constants with no named MATCH variable.
+    Not implemented at all: `CASE`, `IN`/list and map values, `STARTS WITH`/`CONTAINS`, string
+    functions beyond those listed, `ORDER BY` after `CALL`, `LIMIT` before `SKIP`.
+
+Remaining gaps: `WITH` is only the single-variable
 `Gather -> Collect` bridge, not a general projection; no `WITH`, `UNION` or hyperedge constraint
 inside the join evaluator, and no `UNION` of joins; no undirected edges; sssp and the hypergraph
 kernels (`hyperdegree`, `s_components`, clustering) are not exposed through `CALL`; no edge or

@@ -33,6 +33,11 @@
 //!   `MATCH (p:Person) WHERE .. WITH p.name MATCH (p)-[:knows]->(x) RETURN x`.
 //! * `RETURN var | var.col | COUNT(var) | SUM|AVG|MIN|MAX(var.col)`, *ext* `LIMIT n`;
 //!   non-aggregate items are the grouping key.
+//! * *ext* result shaping (see [`shape`] and [`expr`]): `RETURN [DISTINCT] expr [AS alias], ..
+//!   [ORDER BY expr [ASC|DESC] [NULLS FIRST|LAST], ..] [SKIP|OFFSET n] [LIMIT m]`, with scalar
+//!   expressions (arithmetic, `||`, comparison, `AND/OR/NOT`, `size/abs/lower/upper/coalesce/..`)
+//!   in `RETURN`, `WHERE` and `ORDER BY`. Shaped queries yield an `Output::Table`; results stay
+//!   sets, nulls are the greatest value, the default order is the unshaped one.
 //! * *ext* `CALL triangle_count(rel) | degree_stats(rel) | degree_summary(rel) |
 //!   connected_components(rel) | pagerank(rel [, damping, tol, iters]) | bfs(rel, seed_var)`
 //!   (`bfs` takes its seed from a preceding `MATCH`, which must yield exactly one vertex).
