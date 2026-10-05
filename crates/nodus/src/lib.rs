@@ -94,7 +94,7 @@ pub use analytics::{
     Bfs, DegreeStats, DegreeSummary, EdgeWeights, HyperClustering, HyperDegrees, LiveView, PageRank, PageRankOptions,
     SComponents, Side, Sssp, WeightSide,
 };
-pub use database::{label_column, Database, DurableOptions, RelationKind, WriteTxn, LABEL_COLUMN_PREFIX};
+pub use database::{label_column, Database, DurableOptions, GroupCommitStats, RelationKind, WriteTxn, LABEL_COLUMN_PREFIX};
 pub use error::{Error, Result};
 pub use hif::{export_hif, export_hif_string, import_hif, import_hif_str, HifImport};
 pub use io::csv::{export_csv, export_csv_strings, import_csv, import_csv_str, CsvImport, CsvOptions, CsvType};

@@ -631,3 +631,241 @@ fn replay_publishes_once_per_batch_not_once_per_transaction() {
     assert_matches_model(&ro, &model, "batched replay, read-only");
     let _ = fs::remove_dir_all(&dir);
 }
+
+// --- group commit -------------------------------------------------------------------------
+
+fn group_opts() -> DurableOptions {
+    DurableOptions { group_commit: true, ..small_opts() }
+}
+
+#[test]
+fn group_commit_with_one_writer_matches_the_oracle_across_checkpoints_and_reopens() {
+    for seed in 40..=43u64 {
+        let dir = temp_dir("group-oracle");
+        let mut rng = Rng::new(seed);
+        let mut run = Run::new(Database::open_with(&dir, group_opts()).unwrap());
+        for round in 0..4 {
+            drive(&mut run, &mut rng, 10);
+            assert_matches_model(&run.db, &run.model, &format!("seed {seed} round {round} live"));
+            if round % 2 == 1 {
+                run.db.checkpoint().unwrap();
+                assert_eq!(run.db.wal_bytes(), Some(0));
+                drive(&mut run, &mut rng, 3);
+            }
+            let Run { db, model, verts, hedges } = run;
+            let stats = db.group_commit_stats().unwrap();
+            assert!(stats.groups >= 1 && stats.groups <= stats.transactions);
+            drop(db);
+            let db = Database::open_with(&dir, group_opts()).unwrap();
+            assert_matches_model(&db, &model, &format!("seed {seed} round {round} recovered"));
+            run = Run { db, model, verts, hedges };
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn group_commit_log_bound_checkpoints_on_the_leader() {
+    let dir = temp_dir("group-bound");
+    let opts = DurableOptions { min_log_bound_bytes: 4 * 1024, segment_size_bytes: 1024, ..group_opts() };
+    let mut rng = Rng::new(22);
+    let mut run = Run::new(Database::open_with(&dir, opts.clone()).unwrap());
+    let (mut prev, mut shrank, mut max_wal) = (0, 0, 0);
+    for _ in 0..80 {
+        drive(&mut run, &mut rng, 1);
+        let now = run.db.wal_bytes().unwrap();
+        shrank += usize::from(now < prev);
+        prev = now;
+        max_wal = max_wal.max(now);
+    }
+    assert!(shrank >= 1, "no checkpoint was forced (max wal {max_wal})");
+    assert!(max_wal < 4 * 1024 + 4096, "log grew unbounded: {max_wal}");
+    let Run { db, model, .. } = run;
+    drop(db);
+    let db = Database::open_with(&dir, opts).unwrap();
+    assert_matches_model(&db, &model, "after bounded group-commit run");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Declares the column/relation the group tests use, and returns the live vertex values.
+fn group_setup(dir: &Path) -> Database {
+    let db = Database::open_with(dir, group_opts()).unwrap();
+    db.commit(|t| {
+        t.declare_column("v")?;
+        Ok(())
+    })
+    .unwrap();
+    db
+}
+
+fn one_txn(db: &Database, value: i64) -> crate::Result<()> {
+    db.commit(|t| {
+        let v = t.add_vertex()?;
+        t.set_property(v, "v", Value::I64(value))
+    })
+    .map(|_| ())
+}
+
+/// The sorted property values of every vertex; a vertex without one would show as `None`.
+fn values(db: &Database) -> Vec<Option<i64>> {
+    let snap = db.snapshot();
+    let mut out: Vec<Option<i64>> = snap
+        .vertices()
+        .iter()
+        .map(|&v| match snap.get_property(v, "v").unwrap() {
+            Some(Value::I64(x)) => Some(x),
+            _ => None,
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn pending_len(db: &Database) -> usize {
+    db.test_pending_len()
+}
+
+/// A leader gate: the first flush blocks until opened, later flushes pass. Records every
+/// batch size and the log segment length at each flush.
+fn install_gate(db: &Database, dir: &Path) -> (std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>, std::sync::Arc<std::sync::Mutex<Vec<(usize, u64)>>>) {
+    use std::sync::{Arc, Condvar, Mutex};
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (g, s, d) = (Arc::clone(&gate), Arc::clone(&seen), dir.to_path_buf());
+    db.test_set_flush_hook(Arc::new(move |n| {
+        let first = {
+            let mut s = s.lock().unwrap();
+            let len = fs::metadata(last_segment(&d)).unwrap().len();
+            s.push((n, len));
+            s.len() == 1
+        };
+        if first {
+            let (m, cv) = &*g;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+    }));
+    (gate, seen)
+}
+
+fn open_gate(gate: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+}
+
+/// Runs `n` concurrent commits behind a blocked leader: the first commit leads and blocks,
+/// the other `n - 1` queue up and must be flushed together afterwards. Returns the batch
+/// sizes seen and the log length at each flush.
+fn run_gated_group(db: &Database, dir: &Path, n: usize) -> Vec<(usize, u64)> {
+    let (gate, seen) = install_gate(db, dir);
+    std::thread::scope(|s| {
+        let leader = s.spawn(|| one_txn(db, 1000).unwrap());
+        // Wait for the leader to be blocked in its flush before queueing the others.
+        let start = std::time::Instant::now();
+        while seen.lock().unwrap().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(30), "leader never flushed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let followers: Vec<_> = (1..n).map(|i| s.spawn(move || one_txn(db, 1000 + i as i64).unwrap())).collect();
+        while pending_len(db) < n - 1 {
+            assert!(start.elapsed() < Duration::from_secs(30), "followers never queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Committed but not yet durable: invisible to readers.
+        assert!(values(db).is_empty() || values(db).iter().all(|v| v.is_some_and(|x| x < 1000)));
+        assert_eq!(values(db).iter().filter(|v| v.is_some_and(|x| x >= 1000)).count(), 0);
+        open_gate(&gate);
+        leader.join().unwrap();
+        for f in followers {
+            f.join().unwrap();
+        }
+    });
+    let out = seen.lock().unwrap().clone();
+    out
+}
+
+#[test]
+fn queued_commits_share_one_flush_and_are_invisible_until_durable() {
+    let dir = temp_dir("group-gate");
+    let db = group_setup(&dir);
+    let batches = run_gated_group(&db, &dir, 5);
+    assert_eq!(batches.iter().map(|b| b.0).collect::<Vec<_>>(), vec![1, 4], "leader alone, then the other four together");
+    let stats = db.group_commit_stats().unwrap();
+    assert_eq!(stats.transactions, 6, "declare + 5");
+    assert_eq!(stats.groups, 3, "declare, leader, the group of four");
+    let mut want: Vec<Option<i64>> = (0..5).map(|i| Some(1000 + i)).collect();
+    want.sort_unstable();
+    assert_eq!(values(&db), want);
+    drop(db);
+    let db = Database::open_with(&dir, group_opts()).unwrap();
+    assert_eq!(values(&db), want, "recovered after the group");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_torn_group_exposes_a_prefix_of_whole_transactions_at_every_byte() {
+    let dir = temp_dir("group-torn");
+    let db = group_setup(&dir);
+    let batches = run_gated_group(&db, &dir, 4);
+    assert_eq!(batches.iter().map(|b| b.0).collect::<Vec<_>>(), vec![1, 3]);
+    drop(db);
+    let seg = last_segment(&dir);
+    let full = fs::read(&seg).unwrap();
+    // Log length when the 3-transaction group was about to be written.
+    let group_start = batches[1].1 as usize;
+    assert!(group_start < full.len());
+    let mut previous = 0usize;
+    let mut distinct = std::collections::BTreeSet::new();
+    for cut in group_start..=full.len() {
+        let case = temp_dir("group-torn-case");
+        copy_dir(&dir, &case);
+        fs::write(last_segment(&case), &full[..cut]).unwrap();
+        let db = Database::open_with(&case, group_opts()).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+        let vals = values(&db);
+        // Every vertex has its property: a transaction is applied whole or not at all.
+        assert!(vals.iter().all(Option::is_some), "cut {cut}: a half-applied transaction ({vals:?})");
+        // The first transaction (the leader's) is always there; the group adds 0..=3 more.
+        let visible = vals.len();
+        assert!((1..=4).contains(&visible), "cut {cut}: {visible} transactions visible");
+        assert!(visible >= previous && visible <= previous + 1, "cut {cut}: not a growing prefix ({previous} -> {visible})");
+        previous = visible;
+        distinct.insert(visible);
+        let _ = fs::remove_dir_all(&case);
+    }
+    assert_eq!(distinct.into_iter().collect::<Vec<_>>(), vec![1, 2, 3, 4], "each prefix length was observed");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_committers_are_all_durable_and_every_commit_is_seen_by_its_own_thread() {
+    let dir = temp_dir("group-stress");
+    let db = group_setup(&dir);
+    let threads = 8usize;
+    let per = 20usize;
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let db = db.clone();
+            s.spawn(move || {
+                for i in 0..per {
+                    let value = (t * 1000 + i) as i64;
+                    one_txn(&db, value).unwrap();
+                    // Read-your-writes: once `commit` returned, the commit is published.
+                    assert!(values(&db).contains(&Some(value)));
+                }
+            });
+        }
+    });
+    let mut want: Vec<Option<i64>> =
+        (0..threads).flat_map(|t| (0..per).map(move |i| Some((t * 1000 + i) as i64))).collect();
+    want.sort_unstable();
+    assert_eq!(values(&db), want);
+    let stats = db.group_commit_stats().unwrap();
+    assert_eq!(stats.transactions, (threads * per + 1) as u64);
+    assert!(stats.groups <= stats.transactions);
+    drop(db);
+    let db = Database::open_with(&dir, group_opts()).unwrap();
+    assert_eq!(values(&db), want, "every acknowledged commit survived reopen");
+    let _ = fs::remove_dir_all(&dir);
+}

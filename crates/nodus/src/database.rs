@@ -80,6 +80,55 @@ struct Inner {
     read_only: AtomicBool,
     /// The shared directory lock a read-only database holds for its lifetime.
     read_lock: Mutex<Option<std::fs::File>>,
+    /// Group-commit queue; set once, after replay, for a database opened with
+    /// [`DurableOptions::group_commit`].
+    group: std::sync::OnceLock<GroupQueue>,
+    /// Test hook run by a group-commit leader after it took its batch and before it writes
+    /// it; receives the batch size.
+    #[cfg(test)]
+    flush_hook: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
+}
+
+/// Counters of the group-commit pipeline ([`Database::group_commit_stats`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GroupCommitStats {
+    /// Log writes (each one `write` + one fsync) the pipeline has made.
+    pub groups: u64,
+    /// Committed transactions those writes carried. `transactions / groups` is the mean
+    /// group size; equal counts mean no batching ever happened.
+    pub transactions: u64,
+}
+
+/// One commit waiting for (or in) a group flush. Its snapshot is fully built but not visible
+/// to readers until its group is durable.
+struct PendingCommit {
+    seq: u64,
+    /// The encoded transaction; `None` for a transaction that changed nothing (it is ordered
+    /// behind earlier commits but writes no record).
+    body: Option<Vec<u8>>,
+    snapshot: Arc<CoreSnapshot>,
+}
+
+struct GroupState {
+    pending: Vec<PendingCommit>,
+    /// Sequence number of the most recently enqueued commit.
+    last_seq: u64,
+    /// Highest sequence number that is durable and installed as the current snapshot.
+    durable_seq: u64,
+    /// A leader is writing a batch.
+    flushing: bool,
+    /// The newest enqueued snapshot while some commit is not yet durable: the base the next
+    /// writer builds on (it is the committed state; readers see only durable states).
+    head: Option<Arc<CoreSnapshot>>,
+    /// Set once a flush failed: the in-memory head is ahead of the log, so every later commit
+    /// and every waiter in the failed batch is refused ([`Error::NeedsReopen`]).
+    failed: Option<String>,
+    stats: GroupCommitStats,
+}
+
+struct GroupQueue {
+    state: Mutex<GroupState>,
+    cv: Condvar,
 }
 
 /// One compaction pass over `inner`'s current snapshot (plan off-lock, compare-and-swap).
@@ -130,13 +179,27 @@ impl Inner {
 
     /// Makes `published` the current snapshot and records it in the reader-epoch ledger.
     fn install(&self, published: CoreSnapshot) {
-        let published = Arc::new(published);
+        self.install_arc(Arc::new(published));
+    }
+
+    fn install_arc(&self, published: Arc<CoreSnapshot>) {
         self.registry.register(&published);
         *self.current.lock().expect("snapshot lock poisoned") = published;
     }
 
+    /// The state a new writer builds on: the newest committed snapshot. With group commit
+    /// that can be ahead of the readers' current snapshot (committed, flush pending).
+    fn writer_base(&self) -> Arc<CoreSnapshot> {
+        if let Some(g) = self.group.get() {
+            if let Some(head) = &g.state.lock().expect("group lock poisoned").head {
+                return Arc::clone(head);
+            }
+        }
+        Arc::clone(&self.current.lock().expect("snapshot lock poisoned"))
+    }
+
     fn begin_txn(self: &Arc<Self>, recording: bool) -> WriteTxn {
-        let base = Snapshot::from_arc(Arc::clone(&self.current.lock().expect("snapshot lock poisoned")));
+        let base = Snapshot::from_arc(self.writer_base());
         let core = base.core();
         let structural: Vec<String> = core.structural_iter().map(|(n, _)| n.to_string()).collect();
         let identified: Vec<String> = core.identified_iter().map(|(n, _)| n.to_string()).collect();
@@ -211,6 +274,9 @@ impl Database {
                 failed: Mutex::new(None),
                 read_only: AtomicBool::new(false),
                 read_lock: Mutex::new(None),
+                group: std::sync::OnceLock::new(),
+                #[cfg(test)]
+                flush_hook: Mutex::new(None),
             }),
         }
     }
@@ -331,7 +397,22 @@ impl Database {
         // A log already past its bound (a crash before the checkpoint that would have
         // truncated it) is checkpointed right away.
         let over_bound = wal.log.total_bytes() > wal.bound();
+        let group = wal.opts.group_commit;
         *db.inner.wal.lock().expect("wal lock poisoned") = Some(wal);
+        if group {
+            let _ = db.inner.group.set(GroupQueue {
+                state: Mutex::new(GroupState {
+                    pending: Vec::new(),
+                    last_seq: 0,
+                    durable_seq: 0,
+                    flushing: false,
+                    head: None,
+                    failed: None,
+                    stats: GroupCommitStats::default(),
+                }),
+                cv: Condvar::new(),
+            });
+        }
         db.inner.durable.store(true, Ordering::Release);
         if over_bound {
             db.checkpoint()?;
@@ -432,6 +513,21 @@ impl Database {
         let published = working.publish_with_policy(&self.inner.ctx, &mut CommitStats::default(), policy)?;
         self.inner.install(published);
         Ok(())
+    }
+
+    /// Group-commit counters, or `None` unless opened with [`DurableOptions::group_commit`].
+    pub fn group_commit_stats(&self) -> Option<GroupCommitStats> {
+        self.inner.group.get().map(|g| g.state.lock().expect("group lock poisoned").stats)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_len(&self) -> usize {
+        self.inner.group.get().expect("group commit").state.lock().unwrap().pending.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_flush_hook(&self, hook: Arc<dyn Fn(usize) + Send + Sync>) {
+        *self.inner.flush_hook.lock().unwrap() = Some(hook);
     }
 
     /// `true` for a database opened read-only ([`Database::open_read_only`]).
@@ -689,6 +785,24 @@ pub struct DurableOptions {
     /// is not a guarantee of byte-for-byte unmodified files. The in-memory view is the state
     /// at open time; it does not follow a writer that opens afterwards.
     pub read_only: bool,
+    /// Group commit (default `false`): concurrent committers share log writes and fsyncs.
+    ///
+    /// Still a single writer: transactions are built one at a time, but a committer no longer
+    /// holds the writer slot while its record is flushed. It enqueues its (fully built)
+    /// snapshot, releases the slot, and waits; the next writer builds on that committed state
+    /// while one waiter -- the leader -- writes every queued record with one write and one
+    /// fsync. A commit returns `Ok` only after its record is flushed *and* its snapshot is
+    /// published, so durable-before-publish still holds, and readers only ever see durable
+    /// states (intermediate states of a group are skipped). One writer sees no benefit and
+    /// pays one extra queue hop; the gain needs several threads committing at once.
+    ///
+    /// Differences from the default path: the snapshot is built *before* the record is
+    /// written (a build failure aborts that transaction cleanly instead of using the
+    /// retry-then-`NeedsReopen` path); a failed flush puts the database in
+    /// [`Error::NeedsReopen`] for every commit in or behind the failed group; the log-bound
+    /// checkpoint runs on the leader (other writers keep building meanwhile). Combining this
+    /// with [`SlotReusePolicy::EpochRetired`] is not tested.
+    pub group_commit: bool,
 }
 
 impl Default for DurableOptions {
@@ -700,6 +814,7 @@ impl Default for DurableOptions {
             recovery_memory_limit: MemoryLimit::default().0,
             drain_wait: Duration::from_millis(100),
             read_only: false,
+            group_commit: false,
         }
     }
 }
@@ -880,6 +995,81 @@ fn rebuild_from_ops(db: &Arc<Inner>, ops: &[WalOp]) -> Result<WorkingSnapshot> {
 }
 
 impl Inner {
+    /// Blocks until commit `seq` is durable and published, becoming the flush leader when no
+    /// one else is flushing. Returns [`Error::NeedsReopen`] if a flush failed first.
+    fn wait_durable(&self, seq: u64) -> Result<()> {
+        let g = self.group.get().expect("group queue installed");
+        let mut st = g.state.lock().expect("group lock poisoned");
+        loop {
+            if st.durable_seq >= seq {
+                return Ok(());
+            }
+            if let Some(reason) = &st.failed {
+                return Err(Error::NeedsReopen(format!("this commit's group was not made durable: {reason}")));
+            }
+            if st.flushing {
+                st = g.cv.wait(st).expect("group lock poisoned");
+                continue;
+            }
+            st.flushing = true;
+            let batch = std::mem::take(&mut st.pending);
+            drop(st);
+            self.flush_group(g, batch);
+            st = g.state.lock().expect("group lock poisoned");
+        }
+    }
+
+    /// Leader: writes `batch` with one write and one fsync, then publishes the newest of its
+    /// snapshots and wakes the waiters. Holds the wal lock throughout, so a checkpoint sees
+    /// the installed snapshot and the next transaction ID in agreement.
+    fn flush_group(&self, g: &GroupQueue, batch: Vec<PendingCommit>) {
+        #[cfg(test)]
+        {
+            let hook = self.flush_hook.lock().expect("hook lock poisoned").clone();
+            if let Some(hook) = hook {
+                hook(batch.len());
+            }
+        }
+        let outcome = (|| -> std::result::Result<(), String> {
+            let mut guard = self.wal.lock().expect("wal lock poisoned");
+            let wal = guard.as_mut().ok_or_else(|| "write-ahead log is not installed".to_string())?;
+            let first_id = wal.next_txn;
+            let mut txns: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
+            let mut incoming = 0u64;
+            for p in &batch {
+                if let Some(body) = &p.body {
+                    incoming += body.len() as u64;
+                    txns.push((first_id + txns.len() as u64, vec![body.clone()]));
+                }
+            }
+            if !txns.is_empty() {
+                self.enforce_log_bound(wal, incoming).map_err(|e| format!("log-bound checkpoint failed: {e}"))?;
+                wal.log.append_group(&txns).map_err(|e| format!("log append failed: {e}"))?;
+                wal.next_txn += txns.len() as u64;
+            }
+            let last = batch.last().expect("flush of a non-empty batch");
+            let mut st = g.state.lock().expect("group lock poisoned");
+            self.install_arc(Arc::clone(&last.snapshot));
+            st.durable_seq = last.seq;
+            if !txns.is_empty() {
+                st.stats.groups += 1;
+                st.stats.transactions += txns.len() as u64;
+            }
+            if st.durable_seq == st.last_seq {
+                st.head = None;
+            }
+            Ok(())
+        })();
+        let mut st = g.state.lock().expect("group lock poisoned");
+        st.flushing = false;
+        if let Err(reason) = outcome {
+            self.mark_failed(reason.clone());
+            st.failed = Some(reason);
+        }
+        drop(st);
+        g.cv.notify_all();
+    }
+
     /// Waits (bounded) until nobody but the database itself holds the current snapshot.
     fn wait_for_readers(&self, max: Duration) {
         let start = Instant::now();
@@ -1016,9 +1206,47 @@ impl WriteTxn {
     pub fn commit(mut self) -> Result<CommitStats> {
         self.db.check_fork()?;
         let working = self.working.take().ok_or(Error::TransactionFinished)?;
+        if self.db.group.get().is_some() {
+            // Releases the writer slot itself, before waiting for durability.
+            return self.commit_grouped(working);
+        }
         let result = self.commit_working(working);
         self.release_writer();
         result
+    }
+
+    /// Group-commit lifecycle: build the snapshot, enqueue it behind earlier commits, release
+    /// the writer slot, then wait until a leader has flushed and published it.
+    fn commit_grouped(&mut self, working: WorkingSnapshot) -> Result<CommitStats> {
+        let db = Arc::clone(&self.db);
+        let policy = *db.policy.lock().expect("policy lock poisoned");
+        let mut stats = CommitStats::default();
+        let enqueued = (|| -> Result<u64> {
+            db.refuse_if_failed()?;
+            if self.tainted {
+                return Err(Error::Internal(
+                    "a mutation failed with an engine fault part-way through this transaction; \
+                     it cannot be made durable and was not committed"
+                        .into(),
+                ));
+            }
+            let snapshot = Arc::new(publish_attempt(&db, working, policy, &mut stats)?);
+            let body = (!self.ops.is_empty()).then(|| encode_ops(&self.ops));
+            let g = db.group.get().expect("group queue installed");
+            let mut st = g.state.lock().expect("group lock poisoned");
+            if let Some(reason) = &st.failed {
+                return Err(Error::NeedsReopen(reason.clone()));
+            }
+            st.last_seq += 1;
+            let seq = st.last_seq;
+            st.head = Some(Arc::clone(&snapshot));
+            st.pending.push(PendingCommit { seq, body, snapshot });
+            Ok(seq)
+        })();
+        // The next writer may now build on this commit; our own wait happens without the slot.
+        self.release_writer();
+        db.wait_durable(enqueued?)?;
+        Ok(stats)
     }
 
     /// The commit lifecycle. In-memory: build the new snapshot, swap it in. Durable
