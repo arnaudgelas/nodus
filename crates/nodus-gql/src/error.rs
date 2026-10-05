@@ -18,6 +18,10 @@ pub enum GqlError {
     /// Well-formed and supported in principle, but ill-scoped (unbound variable, a variable
     /// bound twice, a `RETURN` of a variable the plan cannot project).
     Bind(String),
+    /// Evaluation of a bound query failed for a reason the engine did not raise: a type
+    /// mismatch in an aggregate, a join result over its row budget, a kernel seed that is not
+    /// exactly one vertex.
+    Eval(String),
     /// The engine refused the lowered query (unknown relation, guard exceeded, ...).
     Engine(nodus::Error),
 }
@@ -28,6 +32,7 @@ impl fmt::Display for GqlError {
             GqlError::Syntax { pos, message } => write!(f, "syntax error at byte {pos}: {message}"),
             GqlError::Unsupported(m) => write!(f, "unsupported: {m}"),
             GqlError::Bind(m) => write!(f, "binding error: {m}"),
+            GqlError::Eval(m) => write!(f, "evaluation error: {m}"),
             GqlError::Engine(e) => write!(f, "engine error: {e}"),
         }
     }

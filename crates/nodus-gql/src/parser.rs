@@ -55,9 +55,6 @@ impl Parser {
     fn is_kw(&self, kw: &str) -> bool {
         matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case(kw))
     }
-    fn is_kw_at(&self, n: usize, kw: &str) -> bool {
-        matches!(self.peek_at(n), Token::Ident(s) if s.eq_ignore_ascii_case(kw))
-    }
     fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
             self.bump();
@@ -93,11 +90,58 @@ impl Parser {
     }
 
     fn query(&mut self) -> Result<Query> {
-        self.expect_kw("MATCH")?;
+        let mut q = self.single()?;
+        while self.eat_kw("UNION") {
+            q.unions.push(self.single()?);
+        }
+        Ok(q)
+    }
+
+    fn single(&mut self) -> Result<Query> {
+        let mut q = Query {
+            patterns: Vec::new(),
+            predicates: Vec::new(),
+            optionals: Vec::new(),
+            returns: Vec::new(),
+            limit: None,
+            call: None,
+            unions: Vec::new(),
+        };
+        if !self.is_kw("CALL") {
+            self.expect_kw("MATCH")?;
+            let (patterns, predicates) = self.match_part()?;
+            q.patterns = patterns;
+            q.predicates = predicates;
+            while self.is_kw("OPTIONAL") {
+                self.bump();
+                self.expect_kw("MATCH")?;
+                let patterns = self.patterns()?;
+                let predicates = self.where_clause()?;
+                q.optionals.push(OptionalClause { patterns, predicates });
+            }
+        }
+        if self.is_kw("CALL") {
+            q.call = Some(self.call()?);
+            return Ok(q);
+        }
+        self.expect_kw("RETURN")?;
+        q.returns.push(self.return_item()?);
+        while self.eat(&Token::Comma) {
+            q.returns.push(self.return_item()?);
+        }
+        q.limit = if self.eat_kw("LIMIT") { Some(self.uint("a row count")?) } else { None };
+        Ok(q)
+    }
+
+    fn patterns(&mut self) -> Result<Vec<Pattern>> {
         let mut patterns = vec![self.pattern()?];
         while self.eat(&Token::Comma) {
             patterns.push(self.pattern()?);
         }
+        Ok(patterns)
+    }
+
+    fn where_clause(&mut self) -> Result<Vec<Predicate>> {
         let mut predicates = Vec::new();
         if self.eat_kw("WHERE") {
             predicates.push(self.predicate()?);
@@ -105,13 +149,84 @@ impl Parser {
                 predicates.push(self.predicate()?);
             }
         }
-        self.expect_kw("RETURN")?;
-        let mut returns = vec![self.return_item()?];
-        while self.eat(&Token::Comma) {
-            returns.push(self.return_item()?);
+        Ok(predicates)
+    }
+
+    /// `patterns [WHERE ..] { WITH v.col, .. MATCH (v).. [WHERE ..] }`. A `WITH` is the D-28
+    /// `Gather` -> `Collect` bridge: the stages are merged into one pattern with a
+    /// [`Hop::Bridge`] where the stages meet.
+    fn match_part(&mut self) -> Result<(Vec<Pattern>, Vec<Predicate>)> {
+        let mut patterns = self.patterns()?;
+        let mut predicates = self.where_clause()?;
+        while self.is_kw("WITH") {
+            let wpos = self.pos();
+            self.bump();
+            let mut var: Option<String> = None;
+            let mut columns = Vec::new();
+            loop {
+                let v = self.ident("variable")?;
+                self.expect(Token::Dot, "'.' (WITH takes var.column items)")?;
+                columns.push(self.ident("column name")?);
+                if var.get_or_insert_with(|| v.clone()) != &v {
+                    return Err(GqlError::Unsupported("WITH carries one variable".into()));
+                }
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            let var = var.expect("at least one WITH item");
+            if patterns.len() != 1 {
+                return Err(GqlError::Unsupported(
+                    "WITH needs a single preceding pattern (the bridge continues one chain)".into(),
+                ));
+            }
+            let tail = match patterns[0].hops.last() {
+                Some(Hop::Edge { node, .. }) => node,
+                Some(Hop::Hyper { node: Some(n), .. }) => n,
+                _ => &patterns[0].start,
+            };
+            if tail.var.as_deref() != Some(var.as_str()) {
+                return syntax(wpos, format!("WITH must carry the preceding pattern's terminal variable, not `{var}`"));
+            }
+            self.expect_kw("MATCH")?;
+            let mut next = self.patterns()?;
+            let more = self.where_clause()?;
+            let first = next.remove(0);
+            if first.start.var.as_deref() != Some(var.as_str()) || first.start.label.is_some() {
+                return syntax(
+                    first.start.pos,
+                    format!("the MATCH after WITH must start at the carried variable `({var})`, without a label"),
+                );
+            }
+            patterns[0].hops.push(Hop::Bridge { columns });
+            patterns[0].hops.extend(first.hops);
+            patterns.extend(next);
+            predicates.extend(more);
         }
-        let limit = if self.eat_kw("LIMIT") { Some(self.uint("a row count")?) } else { None };
-        Ok(Query { patterns, predicates, returns, limit })
+        Ok((patterns, predicates))
+    }
+
+    fn call(&mut self) -> Result<Call> {
+        let pos = self.pos();
+        self.expect_kw("CALL")?;
+        let name = self.ident("kernel name")?.to_ascii_lowercase();
+        self.expect(Token::LParen, "'('")?;
+        let mut args = Vec::new();
+        if self.peek() != &Token::RParen {
+            loop {
+                args.push(match self.peek() {
+                    Token::Ident(s) if !s.eq_ignore_ascii_case("true") && !s.eq_ignore_ascii_case("false") => {
+                        CallArg::Name(self.ident("argument")?)
+                    }
+                    _ => CallArg::Lit(self.literal()?),
+                });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(Token::RParen, "')'")?;
+        Ok(Call { name, args, pos })
     }
 
     fn node(&mut self) -> Result<NodePattern> {
@@ -130,7 +245,7 @@ impl Parser {
             match self.peek() {
                 Token::Dash => {
                     self.bump();
-                    let (relations, var_len) = self.edge_spec()?;
+                    let (edge_var, relations, var_len) = self.edge_spec()?;
                     match self.peek() {
                         Token::Arrow => {
                             self.bump();
@@ -144,14 +259,14 @@ impl Parser {
                         t => return syntax(self.pos(), format!("expected '->', found {t:?}")),
                     }
                     let node = self.node()?;
-                    hops.push(Hop::Edge { dir: HopDir::Out, relations, var_len, node });
+                    hops.push(Hop::Edge { dir: HopDir::Out, edge_var, relations, var_len, node });
                 }
                 Token::LArrow => {
                     self.bump();
-                    let (relations, var_len) = self.edge_spec()?;
+                    let (edge_var, relations, var_len) = self.edge_spec()?;
                     self.expect(Token::Dash, "'-' closing a reverse hop")?;
                     let node = self.node()?;
-                    hops.push(Hop::Edge { dir: HopDir::In, relations, var_len, node });
+                    hops.push(Hop::Edge { dir: HopDir::In, edge_var, relations, var_len, node });
                 }
                 Token::HyperOpen => hops.push(self.hyper_hop()?),
                 _ => break,
@@ -160,8 +275,10 @@ impl Parser {
         Ok(Pattern { start, hops })
     }
 
-    fn edge_spec(&mut self) -> Result<(Vec<String>, Option<VarLen>)> {
+    #[allow(clippy::type_complexity)]
+    fn edge_spec(&mut self) -> Result<(Option<String>, Vec<String>, Option<VarLen>)> {
         self.expect(Token::LBracket, "'[' starting an edge spec")?;
+        let edge_var = if matches!(self.peek(), Token::Ident(_)) { Some(self.ident("edge variable")?) } else { None };
         self.expect(Token::Colon, "':' before the relation name")?;
         let mut relations = vec![self.ident("relation name")?];
         while self.eat(&Token::Pipe) {
@@ -182,15 +299,10 @@ impl Parser {
             None
         };
         self.expect(Token::RBracket, "']'")?;
-        Ok((relations, var_len))
+        Ok((edge_var, relations, var_len))
     }
 
-    fn hyper_hop(&mut self) -> Result<Hop> {
-        let pos = self.pos();
-        self.expect(Token::HyperOpen, "'=['")?;
-        let edge_var = if matches!(self.peek(), Token::Ident(_)) { Some(self.ident("edge variable")?) } else { None };
-        self.expect(Token::Colon, "':' before the hyper-relation name")?;
-        let hyper = self.ident("hyper-relation name")?;
+    fn role_group(&mut self) -> Result<Vec<RoleBinding>> {
         self.expect(Token::LBrace, "'{' starting role bindings")?;
         let mut roles = Vec::new();
         loop {
@@ -203,6 +315,20 @@ impl Parser {
             }
         }
         self.expect(Token::RBrace, "'}'")?;
+        Ok(roles)
+    }
+
+    fn hyper_hop(&mut self) -> Result<Hop> {
+        let pos = self.pos();
+        self.expect(Token::HyperOpen, "'=['")?;
+        let edge_var = if matches!(self.peek(), Token::Ident(_)) { Some(self.ident("edge variable")?) } else { None };
+        self.expect(Token::Colon, "':' before the hyper-relation name")?;
+        let hyper = self.ident("hyper-relation name")?;
+        let roles = self.role_group()?;
+        let mut alternatives = Vec::new();
+        while self.eat_kw("OR") {
+            alternatives.push(self.role_group()?);
+        }
         let matrix = if self.eat_kw("USING") {
             self.expect_kw("MATRIX")?;
             if self.eat_kw("BUDGET") {
@@ -215,7 +341,7 @@ impl Parser {
         };
         self.expect(Token::HyperClose, "']='")?;
         let node = if self.peek() == &Token::LParen { Some(self.node()?) } else { None };
-        Ok(Hop::Hyper { edge_var, hyper, roles, matrix, node, pos })
+        Ok(Hop::Hyper { edge_var, hyper, roles, alternatives, matrix, node, pos })
     }
 
     fn literal(&mut self) -> Result<Literal> {
@@ -246,10 +372,14 @@ impl Parser {
                 Cmp::Ne(self.literal()?)
             }
             Token::Ordered(op) => {
-                return Err(GqlError::Unsupported(format!(
-                    "ordered comparison `{op}`: the engine's Predicate has exactly Eq, Ne, IsNull, IsNotNull \
-                     (docs/golden-queries.md section 4, gap 1)"
-                )))
+                self.bump();
+                let o = match op.as_str() {
+                    "<" => OrdOp::Lt,
+                    "<=" => OrdOp::Le,
+                    ">" => OrdOp::Gt,
+                    _ => OrdOp::Ge,
+                };
+                Cmp::Ord(o, self.literal()?)
             }
             Token::Ident(s) if s.eq_ignore_ascii_case("IS") => {
                 self.bump();
@@ -261,19 +391,31 @@ impl Parser {
                     Cmp::IsNull
                 }
             }
-            t => return syntax(self.pos(), format!("expected =, <>, or IS [NOT] NULL, found {t:?}")),
+            t => {
+                return syntax(self.pos(), format!("expected =, <>, <, <=, >, >=, or IS [NOT] NULL, found {t:?}"))
+            }
         };
         Ok(Predicate { var, column, cmp, pos })
     }
 
     fn return_item(&mut self) -> Result<ReturnItem> {
         if self.is_kw("COUNT") && self.peek_at(1) == &Token::LParen {
-            let _ = self.is_kw_at(0, "COUNT");
             self.bump();
             self.bump();
             let v = self.ident("variable")?;
             self.expect(Token::RParen, "')'")?;
             return Ok(ReturnItem::Count(v));
+        }
+        for (kw, f) in [("SUM", AggFn::Sum), ("AVG", AggFn::Avg), ("MIN", AggFn::Min), ("MAX", AggFn::Max)] {
+            if self.is_kw(kw) && self.peek_at(1) == &Token::LParen {
+                self.bump();
+                self.bump();
+                let v = self.ident("variable")?;
+                self.expect(Token::Dot, "'.' (aggregates take var.column)")?;
+                let c = self.ident("column name")?;
+                self.expect(Token::RParen, "')'")?;
+                return Ok(ReturnItem::Agg(f, v, c));
+            }
         }
         let v = self.ident("variable")?;
         if self.eat(&Token::Dot) {
