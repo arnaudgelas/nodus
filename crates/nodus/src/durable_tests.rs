@@ -869,3 +869,167 @@ fn concurrent_committers_are_all_durable_and_every_commit_is_seen_by_its_own_thr
     assert_eq!(values(&db), want, "every acknowledged commit survived reopen");
     let _ = fs::remove_dir_all(&dir);
 }
+
+// --- concurrent (background) checkpoint -----------------------------------------------------
+
+/// Recovers a byte copy of `dir` and checks it against `model`: what a crash at this instant
+/// would leave. Valid only while nothing is writing to `dir`.
+fn check_copy(dir: &Path, opts: &DurableOptions, model: &Model, tag: &str) {
+    let case = temp_dir("ckc-case");
+    copy_dir(dir, &case);
+    let db = Database::open_with(&case, opts.clone()).unwrap_or_else(|e| panic!("{tag}: open failed: {e}"));
+    assert_matches_model(&db, model, tag);
+    drop(db);
+    let _ = fs::remove_dir_all(&case);
+}
+
+/// Aborts the process if a scenario that must not block does not finish: a blocked writer
+/// would otherwise hang the test run instead of failing it.
+struct Watchdog(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Watchdog {
+    fn start(what: &'static str, secs: u64) -> Self {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&done);
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(secs) {
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            eprintln!("watchdog: {what} did not finish in {secs}s (writers blocked?)");
+            std::process::abort();
+        });
+        Watchdog(done)
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn concurrent_checkpoint_scenario(opts: DurableOptions) {
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    let dir = temp_dir("ckc");
+    let mut rng = Rng::new(61);
+    let mut run = Run::new(Database::open_with(&dir, opts.clone()).unwrap());
+    drive(&mut run, &mut rng, 10);
+
+    let (tx_reached, rx_reached) = mpsc::channel::<&'static str>();
+    let (tx_go, rx_go) = mpsc::channel::<()>();
+    let (tx_reached, rx_go) = (Mutex::new(tx_reached), Mutex::new(rx_go));
+    run.db.test_set_ckpt_hook(Some(Arc::new(move |phase| {
+        tx_reached.lock().unwrap().send(phase).unwrap();
+        rx_go.lock().unwrap().recv().unwrap();
+    })));
+    let handle = run.db.spawn_checkpoint();
+    assert_eq!(rx_reached.recv_timeout(Duration::from_secs(30)).unwrap(), "captured");
+
+    // Crash now: the checkpoint has captured its snapshot but written nothing.
+    check_copy(&dir, &opts, &run.model, "crash before the save");
+
+    // The checkpoint is parked mid-flight; writers must not be blocked by it.
+    {
+        let _w = Watchdog::start("commits during a concurrent checkpoint", 60);
+        drive(&mut run, &mut rng, 6);
+    }
+    let after_commits = run.model.clone();
+    tx_go.send(()).unwrap();
+    assert_eq!(rx_reached.recv_timeout(Duration::from_secs(30)).unwrap(), "saved");
+
+    // Crash now: the new checkpoint is published but the log still holds everything,
+    // including six transactions the checkpoint does not cover.
+    check_copy(&dir, &opts, &after_commits, "crash after the save, before the log decision");
+    drive(&mut run, &mut rng, 3);
+    let at_finish = run.model.clone();
+    tx_go.send(()).unwrap();
+    let outcome = handle.join().unwrap().unwrap();
+    assert!(!outcome.log_reset, "commits landed during the checkpoint, so the log must be kept");
+    assert!(run.db.wal_bytes().unwrap() > 0);
+    check_copy(&dir, &opts, &at_finish, "crash after a checkpoint that kept the log");
+    assert_matches_model(&run.db, &at_finish, "live after the checkpoint");
+
+    // Later commits continue above the watermark and survive reopen.
+    run.db.test_set_ckpt_hook(None);
+    drive(&mut run, &mut rng, 4);
+    let Run { db, model, verts, hedges } = run;
+    drop(db);
+    let db = Database::open_with(&dir, opts.clone()).unwrap();
+    assert_matches_model(&db, &model, "reopened after continuing");
+    let mut run = Run { db, model, verts, hedges };
+
+    // With nothing committing, the same call also discards the log.
+    let outcome = run.db.checkpoint_concurrent().unwrap();
+    assert!(outcome.log_reset);
+    assert_eq!(run.db.wal_bytes(), Some(0));
+    drive(&mut run, &mut rng, 3);
+    let Run { db, model, .. } = run;
+    drop(db);
+    let db = Database::open_with(&dir, opts).unwrap();
+    assert_matches_model(&db, &model, "after a quiescent concurrent checkpoint");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_concurrent_checkpoint_does_not_block_writers_and_every_crash_point_recovers() {
+    concurrent_checkpoint_scenario(small_opts());
+}
+
+#[test]
+fn a_concurrent_checkpoint_under_group_commit_does_not_block_writers_either() {
+    concurrent_checkpoint_scenario(group_opts());
+}
+
+#[test]
+fn checkpoints_racing_committing_threads_lose_nothing() {
+    for opts in [small_opts(), group_opts()] {
+        let dir = temp_dir("ckc-race");
+        let db = Database::open_with(&dir, opts.clone()).unwrap();
+        db.commit(|t| t.declare_column("v")).unwrap();
+        let (threads, per) = (4usize, 25usize);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let writers: Vec<_> = (0..threads)
+                .map(|t| {
+                    let db = db.clone();
+                    s.spawn(move || {
+                        for i in 0..per {
+                            one_txn(&db, (t * 1000 + i) as i64).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            let checkpointer = s.spawn(|| {
+                let mut n = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Alternate the concurrent and the synchronous kind: they must exclude each other.
+                    if n % 2 == 0 {
+                        db.checkpoint_concurrent().unwrap();
+                    } else {
+                        db.checkpoint().unwrap();
+                    }
+                    n += 1;
+                }
+                n
+            });
+            for w in writers {
+                w.join().unwrap();
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(checkpointer.join().unwrap() >= 1);
+        });
+        let mut want: Vec<Option<i64>> =
+            (0..threads).flat_map(|t| (0..per).map(move |i| Some((t * 1000 + i) as i64))).collect();
+        want.sort_unstable();
+        assert_eq!(values(&db), want);
+        drop(db);
+        let db = Database::open_with(&dir, opts).unwrap();
+        assert_eq!(values(&db), want, "recovered after racing checkpoints");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

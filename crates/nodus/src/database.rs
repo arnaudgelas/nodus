@@ -83,6 +83,16 @@ struct Inner {
     /// Group-commit queue; set once, after replay, for a database opened with
     /// [`DurableOptions::group_commit`].
     group: std::sync::OnceLock<GroupQueue>,
+    /// `true` while a checkpoint is being written. Two saves must never interleave: an older
+    /// checkpoint published after a newer one, with the log already reset, would lose commits.
+    /// Taken (in order) *before* the writer slot and the wal lock, never while holding either
+    /// except by `try`.
+    ckpt_busy: Mutex<bool>,
+    ckpt_cv: Condvar,
+    /// Test hook for [`Database::checkpoint_concurrent`]: called with the phase name
+    /// (`"captured"`, `"saved"`) outside every lock.
+    #[cfg(test)]
+    ckpt_hook: Mutex<Option<Arc<dyn Fn(&'static str) + Send + Sync>>>,
     /// Test hook run by a group-commit leader after it took its batch and before it writes
     /// it; receives the batch size.
     #[cfg(test)]
@@ -131,6 +141,30 @@ struct GroupQueue {
     cv: Condvar,
 }
 
+/// Holds [`Inner::ckpt_busy`] until dropped.
+struct CkptToken<'a>(&'a Inner);
+
+impl Drop for CkptToken<'_> {
+    fn drop(&mut self) {
+        *self.0.ckpt_busy.lock().expect("checkpoint lock poisoned") = false;
+        self.0.ckpt_cv.notify_one();
+    }
+}
+
+/// What a [`Database::checkpoint_concurrent`] run did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConcurrentCheckpoint {
+    /// The checkpoint's sequence number.
+    pub id: u64,
+    /// The last transaction the checkpoint covers (recovery replays only IDs above it).
+    pub watermark: u64,
+    /// `true` if the log was discarded afterwards. `false` means commits landed while the
+    /// checkpoint was being written, so the log still holds them (and, redundantly, the
+    /// transactions the checkpoint already covers); it is shortened by the next checkpoint
+    /// that finds the log fully covered, which the log-bound path takes synchronously.
+    pub log_reset: bool,
+}
+
 /// One compaction pass over `inner`'s current snapshot (plan off-lock, compare-and-swap).
 fn compact_inner(inner: &Arc<Inner>, policy: CompactionPolicy) -> std::result::Result<CompactionReport, nodus_core::SnapshotError> {
     compact_pass(
@@ -161,6 +195,32 @@ impl Inner {
         let mut f = self.failed.lock().expect("failed lock poisoned");
         if f.is_none() {
             *f = Some(reason);
+        }
+    }
+
+    fn ckpt_acquire(&self) -> CkptToken<'_> {
+        let mut busy = self.ckpt_busy.lock().expect("checkpoint lock poisoned");
+        while *busy {
+            busy = self.ckpt_cv.wait(busy).expect("checkpoint lock poisoned");
+        }
+        *busy = true;
+        CkptToken(self)
+    }
+
+    fn ckpt_try_acquire(&self) -> Option<CkptToken<'_>> {
+        let mut busy = self.ckpt_busy.lock().expect("checkpoint lock poisoned");
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(CkptToken(self))
+    }
+
+    #[cfg(test)]
+    fn ckpt_phase(&self, phase: &'static str) {
+        let hook = self.ckpt_hook.lock().expect("hook lock poisoned").clone();
+        if let Some(hook) = hook {
+            hook(phase);
         }
     }
 
@@ -275,6 +335,10 @@ impl Database {
                 read_only: AtomicBool::new(false),
                 read_lock: Mutex::new(None),
                 group: std::sync::OnceLock::new(),
+                ckpt_busy: Mutex::new(false),
+                ckpt_cv: Condvar::new(),
+                #[cfg(test)]
+                ckpt_hook: Mutex::new(None),
                 #[cfg(test)]
                 flush_hook: Mutex::new(None),
             }),
@@ -393,7 +457,7 @@ impl Database {
         let db = Self::from_core(snapshot, CompactionPolicy::EveryCommit, ctx);
         db.replay_records(plan.records())?;
         let checkpoint_bytes = dir_size(&root.join("snap"));
-        let wal = Wal { log, store, root, opts, next_txn: last_txn + 1, checkpoint_bytes, _lock: lock };
+        let wal = Wal { log, store: Arc::new(store), root, opts, next_txn: last_txn + 1, checkpoint_bytes, _lock: lock };
         // A log already past its bound (a crash before the checkpoint that would have
         // truncated it) is checkpointed right away.
         let over_bound = wal.log.total_bytes() > wal.bound();
@@ -526,6 +590,11 @@ impl Database {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_set_ckpt_hook(&self, hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>) {
+        *self.inner.ckpt_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_set_flush_hook(&self, hook: Arc<dyn Fn(usize) + Send + Sync>) {
         *self.inner.flush_hook.lock().unwrap() = Some(hook);
     }
@@ -568,6 +637,8 @@ impl Database {
             return Err(Error::Recovery("not a durable database; use `save(path)` or open with `Database::open`".into()));
         }
         self.inner.refuse_if_failed()?;
+        // Waits for a running concurrent checkpoint first, holding nothing meanwhile.
+        let _token = self.inner.ckpt_acquire();
         self.inner.acquire_writer();
         let result = {
             let mut guard = self.inner.wal.lock().expect("wal lock poisoned");
@@ -578,6 +649,74 @@ impl Database {
         };
         self.inner.release_writer();
         result
+    }
+
+    /// Checkpoints without blocking writers for the duration of the save.
+    ///
+    /// Takes a consistent `(snapshot, watermark)` pair under the log lock (a moment, not the
+    /// save), writes the checkpoint with **no** writer slot and no log lock held -- commits,
+    /// group flushes and readers proceed meanwhile -- and then, under the log lock again,
+    /// discards the log **only if** no commit landed in between
+    /// ([`ConcurrentCheckpoint::log_reset`]). Otherwise the log is left whole: recovery loads
+    /// the new checkpoint and skips every logged transaction at or below its watermark, so
+    /// nothing is lost or applied twice, but the log is not shortened.
+    ///
+    /// This is deliberately weaker than the design's per-segment watermark: removing only the
+    /// covered prefix of the log needs the log to tolerate missing leading segments, which
+    /// is a log-format change this lane does not make. Under sustained writes the log is
+    /// still bounded by the synchronous log-bound checkpoint, which does reset it. At most
+    /// one checkpoint of any kind runs at a time; a second caller waits for the first, and the
+    /// log-bound path skips its checkpoint while one is in flight (the log may then briefly
+    /// exceed its bound).
+    pub fn checkpoint_concurrent(&self) -> Result<ConcurrentCheckpoint> {
+        self.check_fork()?;
+        if self.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
+        if !self.is_durable() {
+            return Err(Error::Recovery("not a durable database; use `save(path)` or open with `Database::open`".into()));
+        }
+        self.inner.refuse_if_failed()?;
+        let _token = self.inner.ckpt_acquire();
+        let (snap, watermark, store) = {
+            let guard = self.inner.wal.lock().expect("wal lock poisoned");
+            let wal = guard.as_ref().ok_or_else(|| Error::Recovery("write-ahead log is not installed".into()))?;
+            self.inner.refuse_if_failed()?;
+            // Under the log lock the current snapshot and `next_txn` agree: the commit paths
+            // install a snapshot and advance the counter without releasing it.
+            let snap = Snapshot::from_arc(Arc::clone(&self.inner.current.lock().expect("snapshot lock poisoned")));
+            (snap, wal.next_txn - 1, Arc::clone(&wal.store))
+        };
+        #[cfg(test)]
+        self.inner.ckpt_phase("captured");
+        // A failed save changes nothing: the previous checkpoint and the whole log stay.
+        let id = store.save(snap.core(), watermark)?;
+        drop(snap);
+        #[cfg(test)]
+        self.inner.ckpt_phase("saved");
+        let mut guard = self.inner.wal.lock().expect("wal lock poisoned");
+        let wal = guard.as_mut().ok_or_else(|| Error::Recovery("write-ahead log is not installed".into()))?;
+        wal.checkpoint_bytes = dir_size(&wal.root.join("snap"));
+        let log_reset = wal.next_txn - 1 == watermark;
+        if log_reset {
+            if let Err(e) = wal.log.reset() {
+                let reason = format!("log reset failed after checkpoint {id}: {e}");
+                self.inner.mark_failed(reason.clone());
+                return Err(Error::NeedsReopen(reason));
+            }
+        }
+        Ok(ConcurrentCheckpoint { id, watermark, log_reset })
+    }
+
+    /// [`Database::checkpoint_concurrent`] on a new thread, so the caller does not wait for
+    /// the save either. Join the handle for the outcome. The thread keeps the database (and
+    /// its directory lock) alive until it finishes.
+    pub fn spawn_checkpoint(&self) -> std::thread::JoinHandle<Result<ConcurrentCheckpoint>> {
+        let db = self.clone();
+        std::thread::Builder::new()
+            .name("nodus-checkpoint".into())
+            .spawn(move || db.checkpoint_concurrent())
+            .expect("spawn checkpoint thread")
     }
 
     /// The compaction policy every commit applies. Panics on inherited child use
@@ -823,7 +962,7 @@ impl Default for DurableOptions {
 /// by the holder of the writer slot.
 pub(crate) struct Wal {
     log: Log,
-    store: CheckpointStore,
+    store: Arc<CheckpointStore>,
     root: PathBuf,
     opts: DurableOptions,
     /// ID the next committed transaction gets; always above the checkpoint watermark and
@@ -1087,7 +1226,11 @@ impl Inner {
     fn enforce_log_bound(&self, wal: &mut Wal, incoming: u64) -> Result<()> {
         let used = wal.log.total_bytes();
         if used > 0 && used + incoming + 64 > wal.bound() {
-            self.checkpoint_locked(wal)?;
+            // Skipped (not waited for) while a concurrent checkpoint is mid-save: waiting
+            // here would hold the log lock the checkpoint needs to finish.
+            if let Some(_token) = self.ckpt_try_acquire() {
+                self.checkpoint_locked(wal)?;
+            }
         }
         Ok(())
     }
