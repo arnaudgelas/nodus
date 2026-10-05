@@ -37,6 +37,10 @@
 //!   connected_components(rel) | pagerank(rel [, damping, tol, iters]) | bfs(rel, seed_var)`
 //!   (`bfs` takes its seed from a preceding `MATCH`, which must yield exactly one vertex).
 //!
+//! * *ext* data modification (see [`mod@write`]): `INSERT`, `MERGE`, `SET`, `REMOVE`, `DELETE` /
+//!   `DETACH DELETE`, optionally after a `MATCH` prefix, via [`execute_write`] /
+//!   [`execute_write_in`].
+//!
 //! ## Semantics worth knowing
 //!
 //! * Set semantics throughout. A query whose pattern ends at one named terminal variable and

@@ -258,10 +258,23 @@ pub(crate) fn read_rows(p: &Prepared, stmt: &WriteStatement, snap: &Snapshot) ->
             sets.remove(0).1.into_iter().map(|x| vec![Cell::Vertex(x)]).collect()
         }
         Output::Table { columns, rows } if columns == cols => rows,
+        // Independent vertex sets are rows only when none has more than one vertex (then the
+        // single combination is exactly what matched); otherwise a row would invent pairings.
+        Output::VertexSets(sets) if sets.iter().all(|(_, vs)| vs.len() <= 1) => {
+            if sets.iter().any(|(_, vs)| vs.is_empty()) {
+                Vec::new()
+            } else {
+                let by_name: BTreeMap<&str, VertexId> = sets.iter().map(|(n, vs)| (n.as_str(), vs[0])).collect();
+                match cols.iter().map(|c| by_name.get(c.as_str()).map(|v| Cell::Vertex(*v))).collect::<Option<Vec<_>>>() {
+                    Some(row) => vec![row],
+                    None => return Err(GqlError::Eval("a hyperedge constraint result lacks a requested variable".into())),
+                }
+            }
+        }
         Output::VertexSets(_) => {
             return unsupported(
                 "several variables of a hyperedge constraint denote independent vertex sets, not rows: bind the \
-                 hyperedge (`=[h:T {..}]=`) and write through `h`, or name fewer variables",
+                 hyperedge (`=[h:T {..}]=`) and write through `h`, or restrict the variables to one vertex each",
             )
         }
         other => return Err(GqlError::Eval(format!("unexpected shape of the MATCH result: {other:?}"))),

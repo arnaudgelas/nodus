@@ -94,7 +94,7 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    fn node(&mut self, n: &InsNode, merge: bool) -> Result<()> {
+    fn node(&mut self, n: &InsNode) -> Result<()> {
         for (_, e) in &n.props {
             self.expr(e)?;
         }
@@ -106,7 +106,6 @@ impl<'a> Checker<'a> {
                         "variable `{v}` is already bound: a reference takes no labels or properties here (use SET)"
                     ));
                 }
-                let _ = merge;
                 Ok(())
             }
             Some(v) => self.fresh(v, Kind::Vertex),
@@ -179,7 +178,7 @@ impl<'a> Checker<'a> {
     fn insert_pattern(&mut self, p: &InsPattern) -> Result<()> {
         match p {
             InsPattern::Path { start, hops } => {
-                self.node(start, false)?;
+                self.node(start)?;
                 for h in hops {
                     let kind = self.binary(&h.relation)?;
                     if let Some(ev) = &h.var {
@@ -191,7 +190,7 @@ impl<'a> Checker<'a> {
                         }
                         self.fresh(ev, Kind::IdEdge)?;
                     }
-                    self.node(&h.node, false)?;
+                    self.node(&h.node)?;
                 }
             }
             InsPattern::Hyper { var, hyper, roles } => {
@@ -244,7 +243,7 @@ impl<'a> Checker<'a> {
                         return bind_err(format!("MERGE key property `{k}` cannot be null"));
                     }
                 }
-                self.node(start, true)
+                self.node(start)
             }
             1 => {
                 let h = &hops[0];
@@ -263,7 +262,7 @@ impl<'a> Checker<'a> {
                             "MERGE of an edge needs both endpoints bound: `{v}` is not (MERGE the vertices first)"
                         ));
                     }
-                    self.node(n, true)?;
+                    self.node(n)?;
                 }
                 Ok(())
             }
