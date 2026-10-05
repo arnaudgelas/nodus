@@ -980,9 +980,9 @@ fn write_generations(
     write_checked_stream(path, |mut w| {
         write_header(&mut w, MAGIC_GENERATIONS, FORMAT_VERSION)?;
         write_u32_vec(&mut w, vertices.gens())?;
-        write_u64_vec(&mut w, vertices.free_list())?;
+        write_u64_vec(&mut w, &vertices.free_list_for_checkpoint())?;
         write_u32_vec(&mut w, edges.gens())?;
-        write_u64_vec(&mut w, edges.free_list())?;
+        write_u64_vec(&mut w, &edges.free_list_for_checkpoint())?;
         Ok(())
     })?;
     Ok(())
@@ -2043,6 +2043,59 @@ mod tests {
         assert_eq!(loaded.watermark_txn_id(), 42);
 
         assert_equivalent(&original, loaded.snapshot(), &ids);
+    }
+
+    /// A checkpoint written while slots are pending epoch retirement must not strand them:
+    /// the file holds no readers, so on reload they are reusable, and the allocator state
+    /// matches the oracle (the live allocator after its pending slots are released).
+    #[test]
+    fn save_with_pending_retired_slots_reloads_them_reusable() {
+        use nodus_core::{CompactionPolicy, SlotReusePolicy};
+        let db = Database::with_options(CompactionPolicy::EveryCommit, SlotReusePolicy::EpochRetired);
+        let mut ids = Vec::new();
+        db.commit(|snap| {
+            for _ in 0..5 {
+                ids.push(snap.vertex_allocator_mut().allocate_id());
+            }
+            Ok(())
+        })
+        .unwrap();
+        // A pre-existing immediately-free slot is impossible under EpochRetired, so pending
+        // slots are the only free ones; free two in one commit.
+        db.commit(|snap| {
+            for &id in &[ids[1], ids[3]] {
+                let slot = snap.vertex_allocator().resolve(id).unwrap();
+                snap.vertex_allocator_mut().free(slot);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let original = db.read();
+        let pending: Vec<u64> = original.vertex_allocator().retired_slots().iter().map(|&(s, _)| s).collect();
+        assert_eq!(pending.len(), 2, "fixture must leave slots pending retirement");
+        assert!(original.vertex_allocator().free_list().is_empty());
+
+        let dir = temp_dir("pending-retired");
+        let store = CheckpointStore::open(&dir).unwrap();
+        store.save(&original, 7).unwrap();
+        let ctx = Context::new();
+        let loaded = store.load(&ctx).unwrap().expect("saved");
+        let mut got = loaded.snapshot().vertex_allocator().clone();
+
+        // Oracle: the original allocator with every pending slot released.
+        let mut oracle = original.vertex_allocator().clone();
+        oracle.release_retired(u64::MAX);
+        assert_eq!(got.gens(), oracle.gens());
+        assert_eq!(got.free_list(), oracle.free_list());
+        // And reuse works: the two freed slots come back (most recently retired first).
+        let a = got.allocate_id();
+        let b = got.allocate_id();
+        let mut reused = vec![a.slot(), b.slot()];
+        reused.sort_unstable();
+        let mut want = pending.clone();
+        want.sort_unstable();
+        assert_eq!(reused, want, "pending slots must be reusable after reload");
+        assert_eq!(got.slot_count(), oracle.slot_count(), "no growth needed");
     }
 
     /// Every file is larger than the 64 KiB streaming window (so windows refill mid-array and
