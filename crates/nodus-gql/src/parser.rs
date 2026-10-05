@@ -5,9 +5,9 @@ use crate::ast::*;
 use crate::error::{syntax, GqlError, Result};
 use crate::lexer::{lex, Token};
 
-struct Parser {
-    toks: Vec<(Token, usize)>,
-    i: usize,
+pub(crate) struct Parser {
+    pub(crate) toks: Vec<(Token, usize)>,
+    pub(crate) i: usize,
 }
 
 /// Parse query text into an AST.
@@ -21,23 +21,23 @@ pub fn parse(src: &str) -> Result<Query> {
 }
 
 impl Parser {
-    fn peek(&self) -> &Token {
+    pub(crate) fn peek(&self) -> &Token {
         &self.toks[self.i].0
     }
-    fn peek_at(&self, n: usize) -> &Token {
+    pub(crate) fn peek_at(&self, n: usize) -> &Token {
         &self.toks[(self.i + n).min(self.toks.len() - 1)].0
     }
-    fn pos(&self) -> usize {
+    pub(crate) fn pos(&self) -> usize {
         self.toks[self.i].1
     }
-    fn bump(&mut self) -> Token {
+    pub(crate) fn bump(&mut self) -> Token {
         let t = self.toks[self.i].0.clone();
         if self.i + 1 < self.toks.len() {
             self.i += 1;
         }
         t
     }
-    fn eat(&mut self, t: &Token) -> bool {
+    pub(crate) fn eat(&mut self, t: &Token) -> bool {
         if self.peek() == t {
             self.bump();
             true
@@ -45,17 +45,17 @@ impl Parser {
             false
         }
     }
-    fn expect(&mut self, t: Token, what: &str) -> Result<()> {
+    pub(crate) fn expect(&mut self, t: Token, what: &str) -> Result<()> {
         if self.eat(&t) {
             Ok(())
         } else {
             syntax(self.pos(), format!("expected {what}, found {:?}", self.peek()))
         }
     }
-    fn is_kw(&self, kw: &str) -> bool {
+    pub(crate) fn is_kw(&self, kw: &str) -> bool {
         matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case(kw))
     }
-    fn eat_kw(&mut self, kw: &str) -> bool {
+    pub(crate) fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
             self.bump();
             true
@@ -63,14 +63,14 @@ impl Parser {
             false
         }
     }
-    fn expect_kw(&mut self, kw: &str) -> Result<()> {
+    pub(crate) fn expect_kw(&mut self, kw: &str) -> Result<()> {
         if self.eat_kw(kw) {
             Ok(())
         } else {
             syntax(self.pos(), format!("expected keyword {kw}, found {:?}", self.peek()))
         }
     }
-    fn ident(&mut self, what: &str) -> Result<String> {
+    pub(crate) fn ident(&mut self, what: &str) -> Result<String> {
         match self.peek().clone() {
             Token::Ident(s) => {
                 self.bump();
@@ -79,7 +79,7 @@ impl Parser {
             t => syntax(self.pos(), format!("expected {what}, found {t:?}")),
         }
     }
-    fn uint(&mut self, what: &str) -> Result<usize> {
+    pub(crate) fn uint(&mut self, what: &str) -> Result<usize> {
         match self.peek().clone() {
             Token::Int(n) if n >= 0 => {
                 self.bump();
@@ -106,12 +106,14 @@ impl Parser {
             limit: None,
             call: None,
             unions: Vec::new(),
+            exists: Vec::new(),
         };
         if !self.is_kw("CALL") {
             self.expect_kw("MATCH")?;
-            let (patterns, predicates) = self.match_part()?;
+            let (patterns, predicates, exists) = self.match_part()?;
             q.patterns = patterns;
             q.predicates = predicates;
+            q.exists = exists;
             while self.is_kw("OPTIONAL") {
                 self.bump();
                 self.expect_kw("MATCH")?;
@@ -133,7 +135,7 @@ impl Parser {
         Ok(q)
     }
 
-    fn patterns(&mut self) -> Result<Vec<Pattern>> {
+    pub(crate) fn patterns(&mut self) -> Result<Vec<Pattern>> {
         let mut patterns = vec![self.pattern()?];
         while self.eat(&Token::Comma) {
             patterns.push(self.pattern()?);
@@ -141,23 +143,25 @@ impl Parser {
         Ok(patterns)
     }
 
+    /// The `WHERE` of an `OPTIONAL MATCH`: plain predicates only (a pattern predicate there is
+    /// refused with a reason).
     fn where_clause(&mut self) -> Result<Vec<Predicate>> {
-        let mut predicates = Vec::new();
-        if self.eat_kw("WHERE") {
-            predicates.push(self.predicate()?);
-            while self.eat_kw("AND") {
-                predicates.push(self.predicate()?);
-            }
+        let (preds, exists) = self.where_ext()?;
+        if let Some(e) = exists.first() {
+            return Err(GqlError::Unsupported(format!(
+                "a pattern predicate (byte {}) in the WHERE of an OPTIONAL MATCH: put EXISTS in the WHERE of the main MATCH",
+                e.pos
+            )));
         }
-        Ok(predicates)
+        Ok(preds)
     }
 
     /// `patterns [WHERE ..] { WITH v.col, .. MATCH (v).. [WHERE ..] }`. A `WITH` is the D-28
     /// `Gather` -> `Collect` bridge: the stages are merged into one pattern with a
     /// [`Hop::Bridge`] where the stages meet.
-    fn match_part(&mut self) -> Result<(Vec<Pattern>, Vec<Predicate>)> {
+    fn match_part(&mut self) -> Result<(Vec<Pattern>, Vec<Predicate>, Vec<ExistsPred>)> {
         let mut patterns = self.patterns()?;
-        let mut predicates = self.where_clause()?;
+        let (mut predicates, mut exists) = self.where_ext()?;
         while self.is_kw("WITH") {
             let wpos = self.pos();
             self.bump();
@@ -181,7 +185,7 @@ impl Parser {
                 ));
             }
             let tail = match patterns[0].hops.last() {
-                Some(Hop::Edge { node, .. }) => node,
+                Some(Hop::Edge { node, .. } | Hop::Ext { node, .. } | Hop::Group { node, .. }) => node,
                 Some(Hop::Hyper { node: Some(n), .. }) => n,
                 _ => &patterns[0].start,
             };
@@ -190,7 +194,7 @@ impl Parser {
             }
             self.expect_kw("MATCH")?;
             let mut next = self.patterns()?;
-            let more = self.where_clause()?;
+            let (more, more_exists) = self.where_ext()?;
             let first = next.remove(0);
             if first.start.var.as_deref() != Some(var.as_str()) || first.start.label.is_some() {
                 return syntax(
@@ -202,8 +206,9 @@ impl Parser {
             patterns[0].hops.extend(first.hops);
             patterns.extend(next);
             predicates.extend(more);
+            exists.extend(more_exists);
         }
-        Ok((patterns, predicates))
+        Ok((patterns, predicates, exists))
     }
 
     fn call(&mut self) -> Result<Call> {
@@ -229,77 +234,33 @@ impl Parser {
         Ok(Call { name, args, pos })
     }
 
-    fn node(&mut self) -> Result<NodePattern> {
+    pub(crate) fn node(&mut self) -> Result<NodePattern> {
         let pos = self.pos();
         self.expect(Token::LParen, "'(' starting a node pattern")?;
         let var = if matches!(self.peek(), Token::Ident(_)) { Some(self.ident("variable")?) } else { None };
-        let label = if self.eat(&Token::Colon) { Some(self.ident("label")?) } else { None };
+        let (mut label, mut label_expr) = (None, None);
+        if self.eat(&Token::Colon) {
+            match self.label_expr()? {
+                LabelExpr::Name(n) => label = Some(n),
+                e => label_expr = Some(e),
+            }
+        }
         self.expect(Token::RParen, "')'")?;
-        Ok(NodePattern { var, label, pos })
+        Ok(NodePattern { var, label, label_expr, pos })
     }
 
-    fn pattern(&mut self) -> Result<Pattern> {
+    pub(crate) fn pattern(&mut self) -> Result<Pattern> {
         let start = self.node()?;
         let mut hops = Vec::new();
         loop {
             match self.peek() {
-                Token::Dash => {
-                    self.bump();
-                    let (edge_var, relations, var_len) = self.edge_spec()?;
-                    match self.peek() {
-                        Token::Arrow => {
-                            self.bump();
-                        }
-                        Token::Dash => {
-                            return Err(GqlError::Unsupported(
-                                "undirected edges `-[..]-` are not supported: every relation is directed (use -> or <-)"
-                                    .into(),
-                            ))
-                        }
-                        t => return syntax(self.pos(), format!("expected '->', found {t:?}")),
-                    }
-                    let node = self.node()?;
-                    hops.push(Hop::Edge { dir: HopDir::Out, edge_var, relations, var_len, node });
-                }
-                Token::LArrow => {
-                    self.bump();
-                    let (edge_var, relations, var_len) = self.edge_spec()?;
-                    self.expect(Token::Dash, "'-' closing a reverse hop")?;
-                    let node = self.node()?;
-                    hops.push(Hop::Edge { dir: HopDir::In, edge_var, relations, var_len, node });
-                }
+                Token::Dash | Token::LArrow => hops.push(self.edge_hop()?),
+                Token::LParen if self.peek_at(1) == &Token::LParen => hops.push(self.group_hop()?),
                 Token::HyperOpen => hops.push(self.hyper_hop()?),
                 _ => break,
             }
         }
         Ok(Pattern { start, hops })
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn edge_spec(&mut self) -> Result<(Option<String>, Vec<String>, Option<VarLen>)> {
-        self.expect(Token::LBracket, "'[' starting an edge spec")?;
-        let edge_var = if matches!(self.peek(), Token::Ident(_)) { Some(self.ident("edge variable")?) } else { None };
-        self.expect(Token::Colon, "':' before the relation name")?;
-        let mut relations = vec![self.ident("relation name")?];
-        while self.eat(&Token::Pipe) {
-            relations.push(self.ident("relation name")?);
-        }
-        let var_len = if self.eat(&Token::Star) {
-            let min = if matches!(self.peek(), Token::Int(_)) { Some(self.uint("a bound")?) } else { None };
-            if self.eat(&Token::DotDot) {
-                let max = if matches!(self.peek(), Token::Int(_)) { Some(self.uint("a bound")?) } else { None };
-                Some(VarLen { min, max, exact: false })
-            } else {
-                match min {
-                    Some(n) => Some(VarLen { min: Some(n), max: Some(n), exact: true }),
-                    None => Some(VarLen { min: None, max: None, exact: false }),
-                }
-            }
-        } else {
-            None
-        };
-        self.expect(Token::RBracket, "']'")?;
-        Ok((edge_var, relations, var_len))
     }
 
     fn role_group(&mut self) -> Result<Vec<RoleBinding>> {
@@ -344,7 +305,7 @@ impl Parser {
         Ok(Hop::Hyper { edge_var, hyper, roles, alternatives, matrix, node, pos })
     }
 
-    fn literal(&mut self) -> Result<Literal> {
+    pub(crate) fn literal(&mut self) -> Result<Literal> {
         let neg = self.eat(&Token::Dash);
         let pos = self.pos();
         match self.bump() {
@@ -357,7 +318,7 @@ impl Parser {
         }
     }
 
-    fn predicate(&mut self) -> Result<Predicate> {
+    pub(crate) fn predicate(&mut self) -> Result<Predicate> {
         let pos = self.pos();
         let var = self.ident("variable")?;
         self.expect(Token::Dot, "'.' (predicates are var.column)")?;

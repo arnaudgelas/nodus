@@ -237,7 +237,7 @@ fn what_is_still_refused_has_a_reason() {
         Err(GqlError::Unsupported(m)) => m,
         other => panic!("{t}: {other:?}"),
     };
-    assert!(refused("MATCH (a:Person)-[:knows]-(b) RETURN b").contains("undirected"));
+    // (undirected `-[:knows]-` is supported now: see tests/golden_gql_patterns.rs)
     assert!(refused("MATCH (a:Person)-[e:knows*1..2]->(b) RETURN b").contains("single relation"));
     assert!(refused("MATCH (a:Person) =[:meeting {organizer: a}]= OPTIONAL MATCH (a)-[:knows]->(b) RETURN a")
         .contains("OPTIONAL"));

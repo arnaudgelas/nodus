@@ -110,6 +110,7 @@ pub(crate) fn lower_call(q: &Query, c: &Call) -> Result<Compiled> {
                 limit: None,
                 call: None,
                 unions: Vec::new(),
+                exists: q.exists.clone(),
             };
             (Kernel::Bfs, Some(Box::new(lower(&sub)?)))
         }

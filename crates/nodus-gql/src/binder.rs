@@ -352,6 +352,9 @@ fn lower_chain(p: &Pattern, preds: &[Predicate]) -> Result<ChainPlan> {
                     "a hyperedge constraint `=[..]=` (no trailing node) must be the only hop of its pattern",
                 )
             }
+            Hop::Ext { .. } | Hop::Group { .. } => {
+                return unsupported("undirected / wildcard edges and quantified groups run on the join evaluator only")
+            }
         }
     }
     verify_scopes(&c.origins).map_err(|m| GqlError::Bind(format!("internal scope violation: {m}")))?;
@@ -398,7 +401,7 @@ pub(crate) fn comembership_roles(
 pub(crate) fn terminal(p: &Pattern) -> &NodePattern {
     for h in p.hops.iter().rev() {
         match h {
-            Hop::Edge { node, .. } => return node,
+            Hop::Edge { node, .. } | Hop::Ext { node, .. } | Hop::Group { node, .. } => return node,
             Hop::Hyper { node: Some(n), .. } => return n,
             _ => {}
         }
@@ -410,7 +413,7 @@ pub(crate) fn nodes_of(p: &Pattern) -> Vec<&NodePattern> {
     let mut v = vec![&p.start];
     for h in &p.hops {
         match h {
-            Hop::Edge { node, .. } => v.push(node),
+            Hop::Edge { node, .. } | Hop::Ext { node, .. } | Hop::Group { node, .. } => v.push(node),
             Hop::Hyper { node: Some(n), .. } => v.push(n),
             _ => {}
         }
@@ -444,7 +447,7 @@ fn with_combined(primary: &ChainPlan, others: &[ChainPlan], snap: &Snapshot) -> 
 /// the terminal returned, no edge variables, no `OPTIONAL MATCH`, no aggregates other than a
 /// lone `COUNT`. Everything else needs the binding-table evaluator.
 fn is_set_query(q: &Query) -> bool {
-    if !q.optionals.is_empty() || q.patterns.iter().any(is_constraint) {
+    if crate::ext::uses_ext(q) || !q.optionals.is_empty() || q.patterns.iter().any(is_constraint) {
         return false;
     }
     let edge_vars = q.patterns.iter().flat_map(|p| &p.hops).any(|h| matches!(h, Hop::Edge { edge_var: Some(_), .. }));
@@ -523,6 +526,12 @@ pub fn lower(q: &Query) -> Result<Compiled> {
         return unsupported("at most one hyperedge constraint pattern per query");
     }
     if let Some(&ci) = constraint.first() {
+        if crate::ext::uses_ext(q) {
+            return unsupported(
+                "undirected / wildcard edges, label expressions, quantified groups and EXISTS cannot be combined with \
+                 a hyperedge constraint pattern",
+            );
+        }
         if !q.optionals.is_empty() {
             return unsupported("OPTIONAL MATCH next to a hyperedge constraint pattern");
         }
