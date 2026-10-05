@@ -131,13 +131,22 @@ def test_gql_query_rows_and_counts():
     assert len(db.query("MATCH (x:Person) RETURN x LIMIT 2")) == 2
 
 
+def test_gql_shaping_ordering_and_ordered_predicates():
+    db = nodus.Database()
+    populate(db)
+    rows = db.query("MATCH (x:Person) WHERE x.age > 29 RETURN x.name AS n, x.age ORDER BY x.age DESC")
+    assert rows == [{"n": "bob", "x.age": 41}, {"n": "alice", "x.age": 30}]
+    rows = db.query("MATCH (x:Person) RETURN x.name AS n ORDER BY n SKIP 1 LIMIT 1")
+    assert rows == [{"n": "bob"}]
+
+
 def test_gql_errors():
     db = nodus.Database()
     populate(db)
     with pytest.raises(nodus.GqlError):
         db.query("MATCH (x RETURN x")  # syntax
     with pytest.raises(nodus.GqlError):
-        db.query("MATCH (x:Person) WHERE x.age > 3 RETURN x")  # unsupported predicate
+        db.query("MATCH (x:Person) RETURN COUNT(*)")  # unsupported: write COUNT(var)
     with pytest.raises(KeyError):
         db.query("MATCH (x:Person)-[:nosuch]->(y) RETURN y")  # engine UnknownName
 
