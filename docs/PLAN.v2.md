@@ -1,5 +1,7 @@
 # nodus — Plan: an embedded graph/hypergraph database on SuiteSparse:GraphBLAS
 
+> **Superseded plan version.** Task lines carry `[superseded definition; in force: <ID> <status>]`: the status shown is that of the definition currently in force (see `PLAN.md` and `PLAN.v4.md`), audited 2026-10-05. Evidence is in [`PLAN-STATUS.md`](PLAN-STATUS.md). The plan text itself is unchanged.
+
 Status: **draft v2 (2026-09-19)**. v1 is kept at `docs/PLAN.v1.md`. v2 incorporates a
 hostile external review; §A records what was accepted, what was rejected, and why.
 Input: `guidelines.md` (advisory; corrected in §1).
@@ -164,90 +166,90 @@ Efforts assume one experienced systems engineer working on nothing else; multipl
 `docs/decisions/`.
 
 ### WS0 — Repository and policy (≈ 7–9 w)
-- **T-001** Workspace skeleton (`graphblas-sys, graphblas, nodus-core, nodus-store, nodus-txn, nodus-query, nodus-algo, nodus, nodus-cli`) · 0.5 · — · builds.
-- **T-002** `cargo-deny` + `cargo-about`, CI gate · 0.5 · T-001 · NC crate in a test branch fails CI.
-- **T-003** CI matrix (Linux gcc/clang x86-64, Linux aarch64, macOS arm64), sanitizers, Miri for pure-Rust crates · 2 · T-010.
-- **T-005** Benchmark harness + dataset fetcher (SNAP, LDBC Graphalytics, MatrixMarket, HIF hypergraphs) · 2 · T-025.
+- **T-001** `[superseded definition; in force: T-001 DONE]` Workspace skeleton (`graphblas-sys, graphblas, nodus-core, nodus-store, nodus-txn, nodus-query, nodus-algo, nodus, nodus-cli`) · 0.5 · — · builds.
+- **T-002** `[superseded definition; in force: T-002 EXTERNAL]` `cargo-deny` + `cargo-about`, CI gate · 0.5 · T-001 · NC crate in a test branch fails CI.
+- **T-003** `[superseded definition; in force: T-003 EXTERNAL]` CI matrix (Linux gcc/clang x86-64, Linux aarch64, macOS arm64), sanitizers, Miri for pure-Rust crates · 2 · T-010.
+- **T-005** `[superseded definition; in force: T-005 PARTIAL]` Benchmark harness + dataset fetcher (SNAP, LDBC Graphalytics, MatrixMarket, HIF hypergraphs) · 2 · T-025.
 
 ### WS1 — GraphBLAS FFI (≈ 14–18 w)
-- **T-010** `graphblas-sys`: submodule @ v10.5.1, CMake in `build.rs`, bindgen allow-list, `system` feature · 2 · T-001 · init/finalize round-trip on all CI targets.
-- **T-011** Committed bindings + regeneration diff check · 0.5 · T-010.
-- **T-012** Safe core: `Context` (init once, JIT off, error → `Result`), type markers, `Matrix<T>`/`Vector<T>`/`Scalar<T>` with `Drop`, `Send` not `Sync` · 2 · T-010 · ASan/valgrind leak-free.
-- **T-013** Ops surface (descriptors, built-in ops/monoids/semirings incl. positional, `mxm/mxv/vxm`, eWise, apply, select, reduce, assign/extract, transpose, element ops, build, extractTuples, resize, wait, dup, clear) · 3–5 · T-012 · per-op tests vs hand-computed results.
-- **T-014** Bulk I/O: `GxB_Container` load/unload (32/64-bit), serialize/deserialize, iterators · 2 · T-012 · round-trip proptest.
-- **T-015** Shared-read contract test: N threads reading one materialised matrix under TSan/ASan (all ops we use, incl. iterators and `extract`); documented failure mode if reads mutate · 1 · T-013 · **gate for D-14**; fallback = per-snapshot `dup`.
-- **T-016 (new)** `GxB_Context` wrapper: per-thread engage/disengage, thread budget semaphore, nthreads/chunk settings · 1 · T-012 · oversubscription test: 8 readers on 16 cores never exceed 16 OpenMP threads total.
-- **T-017 (new)** Packaging policy: detect OpenMP at build time with actionable errors; dynamic runtime linking; document macOS (`libomp`) and Linux (gcc vs clang) paths; CLI static build; verify no dual-runtime symbols in a test host that also loads NumPy · 1–2 · T-010.
-- **T-018 (new)** JIT-off cliff audit: benchmark every semiring/op in the planner allow-list JIT-off vs JIT-on; any > 2× gap gets a PreJIT kernel or is removed from the allow-list · 1 · T-013, T-005.
-- **S-01** Fork/exec and multi-process behaviour (JIT off, `GxB_atfork_*`, child calling GraphBLAS after fork under libomp and libgomp) · 0.5 · T-012 · decision record; if unsafe, document "no fork after init".
+- **T-010** `[superseded definition; in force: T-010 PARTIAL]` `graphblas-sys`: submodule @ v10.5.1, CMake in `build.rs`, bindgen allow-list, `system` feature · 2 · T-001 · init/finalize round-trip on all CI targets.
+- **T-011** `[superseded definition; in force: T-011 DONE]` Committed bindings + regeneration diff check · 0.5 · T-010.
+- **T-012** `[superseded definition; in force: T-012 PARTIAL]` Safe core: `Context` (init once, JIT off, error → `Result`), type markers, `Matrix<T>`/`Vector<T>`/`Scalar<T>` with `Drop`, `Send` not `Sync` · 2 · T-010 · ASan/valgrind leak-free.
+- **T-013** `[superseded definition; in force: T-013 PARTIAL]` Ops surface (descriptors, built-in ops/monoids/semirings incl. positional, `mxm/mxv/vxm`, eWise, apply, select, reduce, assign/extract, transpose, element ops, build, extractTuples, resize, wait, dup, clear) · 3–5 · T-012 · per-op tests vs hand-computed results.
+- **T-014** `[superseded definition; in force: T-014 PARTIAL]` Bulk I/O: `GxB_Container` load/unload (32/64-bit), serialize/deserialize, iterators · 2 · T-012 · round-trip proptest.
+- **T-015** `[superseded definition; in force: T-015 DONE]` Shared-read contract test: N threads reading one materialised matrix under TSan/ASan (all ops we use, incl. iterators and `extract`); documented failure mode if reads mutate · 1 · T-013 · **gate for D-14**; fallback = per-snapshot `dup`.
+- **T-016 `[superseded definition; in force: T-016 PARTIAL]` (new)** `GxB_Context` wrapper: per-thread engage/disengage, thread budget semaphore, nthreads/chunk settings · 1 · T-012 · oversubscription test: 8 readers on 16 cores never exceed 16 OpenMP threads total.
+- **T-017 `[superseded definition; in force: T-017 PARTIAL]` (new)** Packaging policy: detect OpenMP at build time with actionable errors; dynamic runtime linking; document macOS (`libomp`) and Linux (gcc vs clang) paths; CLI static build; verify no dual-runtime symbols in a test host that also loads NumPy · 1–2 · T-010.
+- **T-018 `[superseded definition; in force: T-018 PARTIAL]` (new)** JIT-off cliff audit: benchmark every semiring/op in the planner allow-list JIT-off vs JIT-on; any > 2× gap gets a PreJIT kernel or is removed from the allow-list · 1 · T-013, T-005.
+- **S-01** `[superseded definition; in force: S-01 PARTIAL]` Fork/exec and multi-process behaviour (JIT off, `GxB_atfork_*`, child calling GraphBLAS after fork under libomp and libgomp) · 0.5 · T-012 · decision record; if unsafe, document "no fork after init".
 
 ### WS2 — In-memory kernel (≈ 18–24 w)
-- **T-020'** Generation-tagged ids, slot allocator with epoch retirement queue, `Vec<u32>` generations; proptest (stale id never resolves) · 1 · T-001.
-- **S-02'** Dimension/growth: doubling capacity from 2¹⁶; measure `resize` cost, hypersparse vs sparse transitions, 32-bit index retention · 1 · T-013, T-005.
-- **S-03'** Transposes for adjacency **and** incidence: eager / lazy / none under inbound-heavy and delete-heavy mixes · 1–2 · S-02'.
-- **S-05 (new)** Binary edges as 2-role incidence: memory, traversal, and **gather** (edge property materialisation) vs `Identified` adjacency + side table · 2 · T-023, T-026 · decision record; may replace D-06' `Identified`.
-- **T-021'** `Relation` (`Structural` and `Identified` kinds), multi-edge side tables (both orders), neighbours/degree/edge lookup · 3 · T-020', S-02', S-03' · oracle differential tests, 50 seeds.
-- **T-022** Vertex delete across relations/incidences with configurable hyperedge cascade · 1 · T-021', T-023.
-- **T-023** `HyperRelation` (roles), CRUD, membership queries · 3 · T-020', S-02' · oracle tests.
-- **T-024** Traversal primitives (set-frontier `vxm/mxv`, masked BFS, k-hop, `mxm` chains) with semiring parameter and the type rule of D-06' · 2 · T-021', T-023 · equals oracle; BFS levels equal LAGraph.
-- **T-025** Batch build path (COO → build / container) for import and replay · 1 · T-021', T-023, T-014.
-- **T-026 (new, replaces T-065)** Materialisation/gather operator: container unload of result pattern (zero-copy indices) → ids by shift → batched column gathers (vertex and edge properties, multi-edge expansion) → typed row batches · 3 · T-021', T-030 · benchmark: rows/s for 1-hop with 3 properties; reported separately from matrix time.
-- **T-027 (new)** Small-frontier fast path (D-21'): direct row iteration for ≤ k slots; crossover measured · 1 · T-024.
+- **T-020'** `[superseded definition; in force: T-020 DONE]` Generation-tagged ids, slot allocator with epoch retirement queue, `Vec<u32>` generations; proptest (stale id never resolves) · 1 · T-001.
+- **S-02'** `[superseded definition; in force: S-02 DONE]` Dimension/growth: doubling capacity from 2¹⁶; measure `resize` cost, hypersparse vs sparse transitions, 32-bit index retention · 1 · T-013, T-005.
+- **S-03'** `[superseded definition; in force: S-03 DONE]` Transposes for adjacency **and** incidence: eager / lazy / none under inbound-heavy and delete-heavy mixes · 1–2 · S-02'.
+- **S-05 `[superseded definition; in force: S-05 DONE]` (new)** Binary edges as 2-role incidence: memory, traversal, and **gather** (edge property materialisation) vs `Identified` adjacency + side table · 2 · T-023, T-026 · decision record; may replace D-06' `Identified`.
+- **T-021'** `[superseded definition; in force: T-021 DONE]` `Relation` (`Structural` and `Identified` kinds), multi-edge side tables (both orders), neighbours/degree/edge lookup · 3 · T-020', S-02', S-03' · oracle differential tests, 50 seeds.
+- **T-022** `[superseded definition; in force: T-022 PARTIAL]` Vertex delete across relations/incidences with configurable hyperedge cascade · 1 · T-021', T-023.
+- **T-023** `[superseded definition; in force: T-023 DONE]` `HyperRelation` (roles), CRUD, membership queries · 3 · T-020', S-02' · oracle tests.
+- **T-024** `[superseded definition; in force: T-024 PARTIAL]` Traversal primitives (set-frontier `vxm/mxv`, masked BFS, k-hop, `mxm` chains) with semiring parameter and the type rule of D-06' · 2 · T-021', T-023 · equals oracle; BFS levels equal LAGraph.
+- **T-025** `[superseded definition; in force: T-025 DONE]` Batch build path (COO → build / container) for import and replay · 1 · T-021', T-023, T-014.
+- **T-026 `[superseded definition; in force: T-026 PARTIAL]` (new, replaces T-065)** Materialisation/gather operator: container unload of result pattern (zero-copy indices) → ids by shift → batched column gathers (vertex and edge properties, multi-edge expansion) → typed row batches · 3 · T-021', T-030 · benchmark: rows/s for 1-hop with 3 properties; reported separately from matrix time.
+- **T-027 `[superseded definition; in force: T-027 DONE]` (new)** Small-frontier fast path (D-21'): direct row iteration for ≤ k slots; crossover measured · 1 · T-024.
 
 ### WS3 — Properties (≈ 7–9 w)
-- **T-030** `Value`, interner, chunked (2¹⁶) typed columns with validity bitmaps; vertex/edge families · 2 · T-020'.
-- **T-031** Predicate → mask, vectorised · 2 · T-030, T-013.
-- **T-032** Hash / ordered indexes · 2 · T-030.
-- **T-033'** Catalog + schema rules (widening, `Any`, optional declarations, staged import validation) · 1–2 · T-030.
+- **T-030** `[superseded definition; in force: T-030 PARTIAL]` `Value`, interner, chunked (2¹⁶) typed columns with validity bitmaps; vertex/edge families · 2 · T-020'.
+- **T-031** `[superseded definition; in force: T-031 PARTIAL]` Predicate → mask, vectorised · 2 · T-030, T-013.
+- **T-032** `[superseded definition; in force: T-032 NOT STARTED]` Hash / ordered indexes · 2 · T-030.
+- **T-033'** `[superseded definition; in force: T-033 PARTIAL]` Catalog + schema rules (widening, `Any`, optional declarations, staged import validation) · 1–2 · T-030.
 
 ### WS4 — Transactions (≈ 12–16 w; **first in M2 if Q-02 = OLTP**)
-- **S-04'** Fold policy: implement (b) threshold fold + Δ⁺ composition + Δ⁻ column recheck, and (d) row-chunked relations; baseline (a) per-commit fold. Workloads: 10⁶ and 10⁸ base edges; 10⁵ commits of 1–10 mutations (10 % deletions) interleaved with BFS and 2-hop reads; report commit p50/p99, read slowdown vs folded, memory · 3 · T-021', T-024 · decision record.
-- **T-040** `Snapshot` (immutable matrices, columns, generations), `read()` / `write()` · 2 · T-021', T-023, T-030 · TSan-clean readers vs writer.
-- **T-041** `WriteTxn`: mutation buffer, read-your-writes over `Base ⊕ Δ`, constraints, commit/rollback · 3 · T-040, S-04'.
-- **T-042'** Commit pipeline: KV transaction (log + columns + generations) → fold per policy → publish snapshot; failure leaves the old snapshot intact · 2 · T-041, T-050'.
-- **T-043** COW chunk versioning for columns · 2 · T-040 · 1 000 commits do not multiply column memory.
-- **T-044 (new)** Epoch-based slot reclamation: snapshot registry, oldest-live-epoch, retire queue drain · 1 · T-040, T-020' · proptest: no slot reused while an older snapshot is alive.
+- **S-04'** `[superseded definition; in force: S-04 SUPERSEDED]` Fold policy: implement (b) threshold fold + Δ⁺ composition + Δ⁻ column recheck, and (d) row-chunked relations; baseline (a) per-commit fold. Workloads: 10⁶ and 10⁸ base edges; 10⁵ commits of 1–10 mutations (10 % deletions) interleaved with BFS and 2-hop reads; report commit p50/p99, read slowdown vs folded, memory · 3 · T-021', T-024 · decision record.
+- **T-040** `[superseded definition; in force: T-040 DONE]` `Snapshot` (immutable matrices, columns, generations), `read()` / `write()` · 2 · T-021', T-023, T-030 · TSan-clean readers vs writer.
+- **T-041** `[superseded definition; in force: T-041 DONE]` `WriteTxn`: mutation buffer, read-your-writes over `Base ⊕ Δ`, constraints, commit/rollback · 3 · T-040, S-04'.
+- **T-042'** `[superseded definition; in force: T-042 DONE]` Commit pipeline: KV transaction (log + columns + generations) → fold per policy → publish snapshot; failure leaves the old snapshot intact · 2 · T-041, T-050'.
+- **T-043** `[superseded definition; in force: T-043 NOT STARTED]` COW chunk versioning for columns · 2 · T-040 · 1 000 commits do not multiply column memory.
+- **T-044 `[superseded definition; in force: T-044 PARTIAL]` (new)** Epoch-based slot reclamation: snapshot registry, oldest-live-epoch, retire queue drain · 1 · T-040, T-020' · proptest: no slot reused while an older snapshot is alive.
 
 ### WS5 — Durability (≈ 6–8 w, down from v1)
-- **T-050'** KV evaluation and integration (`redb` default; `fjall`, `heed`/LMDB compared on commit latency, size, licence) · 2 · T-030.
-- **T-051'** Checkpoint writer: serialize relations one at a time from a read snapshot, fsync blob, then KV reference; peak memory bounded by the largest relation · 2 · T-040, T-014.
-- **T-052'** Recovery: KV open → blobs → batched replay (one `wait` per matrix) → indexes → invariants; 10⁷-edge recovery timed · 2 · T-050', T-051', T-025.
-- **T-053** Checkpoint policy, log truncation, format-version fields · 0.5 · T-052'.
-- **T-054** `docs/format.md` · 1 · T-053.
+- **T-050'** `[superseded definition; in force: T-050 DONE]` KV evaluation and integration (`redb` default; `fjall`, `heed`/LMDB compared on commit latency, size, licence) · 2 · T-030.
+- **T-051'** `[superseded definition; in force: T-051 PARTIAL]` Checkpoint writer: serialize relations one at a time from a read snapshot, fsync blob, then KV reference; peak memory bounded by the largest relation · 2 · T-040, T-014.
+- **T-052'** `[superseded definition; in force: T-052 PARTIAL]` Recovery: KV open → blobs → batched replay (one `wait` per matrix) → indexes → invariants; 10⁷-edge recovery timed · 2 · T-050', T-051', T-025.
+- **T-053** `[superseded definition; in force: T-053 DONE]` Checkpoint policy, log truncation, format-version fields · 0.5 · T-052'.
+- **T-054** `[superseded definition; in force: T-054 PARTIAL]` `docs/format.md` · 1 · T-053.
 
 ### WS6 — Query IR, planner, executor (≈ 16–22 w)
-- **T-060** Logical IR + typed builder + validation · 2 · T-033'.
-- **T-061'** Physical operators: label scan, index lookup, mask filter, set-frontier expand/hyper-expand, mask, reduce, gather (T-026), hash join, project, limit, aggregate · 4–5 · T-024, T-031, T-040.
-- **T-062** Rule-based lowering: filter pushdown, start-side selection, set- vs binding-frontier choice, transpose use, semiring choice · 3–4 · T-060, T-061'.
-- **T-063'** Variable-length reachability (`*min..max`, type alternation via cached structural unions, WALK semantics) · 2 · T-061'.
-- **T-064** Statistics at commit; planner uses them · 2 · T-062.
-- **T-066 (new)** Binding-frontier operators (`F : bindings × V`, `mxm`, masked `mxm` for cyclic patterns, row-explosion guard) · 2 · T-061'.
-- **T-067 (new)** Shortest-path operators via positional semirings (parents, single path reconstruction) · 1 · T-024.
+- **T-060** `[superseded definition; in force: T-060 DONE]` Logical IR + typed builder + validation · 2 · T-033'.
+- **T-061'** `[superseded definition; in force: T-061 PARTIAL]` Physical operators: label scan, index lookup, mask filter, set-frontier expand/hyper-expand, mask, reduce, gather (T-026), hash join, project, limit, aggregate · 4–5 · T-024, T-031, T-040.
+- **T-062** `[superseded definition; in force: T-062 PARTIAL]` Rule-based lowering: filter pushdown, start-side selection, set- vs binding-frontier choice, transpose use, semiring choice · 3–4 · T-060, T-061'.
+- **T-063'** `[superseded definition; in force: T-063 PARTIAL]` Variable-length reachability (`*min..max`, type alternation via cached structural unions, WALK semantics) · 2 · T-061'.
+- **T-064** `[superseded definition; in force: T-064 PARTIAL]` Statistics at commit; planner uses them · 2 · T-062.
+- **T-066 `[superseded definition; in force: T-066 PARTIAL]` (new)** Binding-frontier operators (`F : bindings × V`, `mxm`, masked `mxm` for cyclic patterns, row-explosion guard) · 2 · T-061'.
+- **T-067 `[superseded definition; in force: T-067 PARTIAL]` (new)** Shortest-path operators via positional semirings (parents, single path reconstruction) · 1 · T-024.
 
 ### WS7 — Algorithms (≈ 6–8 w)
-- **T-070'** BFS, SSSP (on weight matrices), CC, PageRank, TC, degree stats via LAGraph on live-induced views, plus native equivalents where LAGraph's interface does not fit · 3–4 · T-024, T-072 · ε-equal to LAGraph on ≥ 5 graphs; within 2× runtime on the same view.
-- **T-071** Hypergraph analytics (hyperdegree, s-components via `H Hᵀ`, clustering coefficient) · 2 · T-023.
-- **T-072 (new)** Live-induced subgraph view: `GrB_extract` on live slots, structural `BOOL` copy, cached per snapshot, result remap · 1 · T-021'.
+- **T-070'** `[superseded definition; in force: T-070 PARTIAL]` BFS, SSSP (on weight matrices), CC, PageRank, TC, degree stats via LAGraph on live-induced views, plus native equivalents where LAGraph's interface does not fit · 3–4 · T-024, T-072 · ε-equal to LAGraph on ≥ 5 graphs; within 2× runtime on the same view.
+- **T-071** `[superseded definition; in force: T-071 DONE]` Hypergraph analytics (hyperdegree, s-components via `H Hᵀ`, clustering coefficient) · 2 · T-023.
+- **T-072 `[superseded definition; in force: T-072 PARTIAL]` (new)** Live-induced subgraph view: `GrB_extract` on live slots, structural `BOOL` copy, cached per snapshot, result remap · 1 · T-021'.
 
 ### WS8 — Verification & validation (≈ 13–17 w)
-- **T-080** Oracle differential testing framework (naive reference graph; same proptest op sequences) · 2 · T-021'.
-- **T-081'** Crash injection: fail points at blob write/fsync, KV commit, checkpoint reference; reopen and compare with oracle · 2–3 · T-042', T-052'.
-- **T-082** Invariant checker (`Database::check()`; incl. no pending work in snapshot objects, generation consistency, multi-edge tables ↔ matrices) · 1.5 · T-021', T-023, T-030.
-- **T-083** Fuzzing: mutation-log decoder, checkpoint loader, mutated GraphBLAS blobs must error not crash · 1.5 · T-051'.
-- **T-084** Concurrency: TSan + `loom` on snapshot swap, epoch registry, context budget · 1.5 · T-040, T-044.
-- **T-085'** Benchmarks as regression gates **and a published memory model**: measured B/vertex and B/edge per relation kind, with/without transposes, at 10⁶/10⁷/10⁸ edges; commit latency; recovery time · 2 · T-070', T-042', T-052'.
-- **T-086** Validation datasets: LDBC SNB SF0.1–1; a real hypergraph (DBLP co-authorship via HIF); 20 golden queries · 2 · T-025, T-061'.
-- **T-087** `unsafe` audit, ASan/Miri, `cargo geiger` · 1 · T-013, T-040.
+- **T-080** `[superseded definition; in force: T-080 DONE]` Oracle differential testing framework (naive reference graph; same proptest op sequences) · 2 · T-021'.
+- **T-081'** `[superseded definition; in force: T-081 PARTIAL]` Crash injection: fail points at blob write/fsync, KV commit, checkpoint reference; reopen and compare with oracle · 2–3 · T-042', T-052'.
+- **T-082** `[superseded definition; in force: T-082 DONE]` Invariant checker (`Database::check()`; incl. no pending work in snapshot objects, generation consistency, multi-edge tables ↔ matrices) · 1.5 · T-021', T-023, T-030.
+- **T-083** `[superseded definition; in force: T-083 DONE]` Fuzzing: mutation-log decoder, checkpoint loader, mutated GraphBLAS blobs must error not crash · 1.5 · T-051'.
+- **T-084** `[superseded definition; in force: T-084 PARTIAL]` Concurrency: TSan + `loom` on snapshot swap, epoch registry, context budget · 1.5 · T-040, T-044.
+- **T-085'** `[superseded definition; in force: T-085 PARTIAL]` Benchmarks as regression gates **and a published memory model**: measured B/vertex and B/edge per relation kind, with/without transposes, at 10⁶/10⁷/10⁸ edges; commit latency; recovery time · 2 · T-070', T-042', T-052'.
+- **T-086** `[superseded definition; in force: T-086 PARTIAL]` Validation datasets: LDBC SNB SF0.1–1; a real hypergraph (DBLP co-authorship via HIF); 20 golden queries · 2 · T-025, T-061'.
+- **T-087** `[superseded definition; in force: T-087 PARTIAL]` `unsafe` audit, ASan/Miri, `cargo geiger` · 1 · T-013, T-040.
 
 ### WS9 — API, CLI, bindings, docs (≈ 7–9 w)
-- **T-090** `nodus` facade (no GraphBLAS types in the public API; checked by a compile test) · 2 · T-041, T-061', T-070'.
-- **T-091** Import/export (CSV, Parquet, MatrixMarket, HIF) with staged validation · 2 · T-025, T-090.
-- **T-092'** CLI: `create, import, export, stats, check, bench`. **No JSON query DSL.** `query` arrives with the v2 language. · 1 · T-090.
-- **T-093** Docs: architecture, data model, transaction guarantees, format, memory model, API guide · 2 · T-090.
-- **T-094 (new, v1.1 or v1 per Q-08)** Python bindings (PyO3/maturin): open, CRUD, query builder, algorithms, NumPy/SciPy sparse export of relation matrices · 3 · T-090.
+- **T-090** `[superseded definition; in force: T-090 DONE]` `nodus` facade (no GraphBLAS types in the public API; checked by a compile test) · 2 · T-041, T-061', T-070'.
+- **T-091** `[superseded definition; in force: T-091 PARTIAL]` Import/export (CSV, Parquet, MatrixMarket, HIF) with staged validation · 2 · T-025, T-090.
+- **T-092'** `[superseded definition; in force: T-092 NOT STARTED]` CLI: `create, import, export, stats, check, bench`. **No JSON query DSL.** `query` arrives with the v2 language. · 1 · T-090.
+- **T-093** `[superseded definition; in force: T-093 DONE]` Docs: architecture, data model, transaction guarantees, format, memory model, API guide · 2 · T-090.
+- **T-094 `[superseded definition; in force: T-094 PARTIAL]` (new, v1.1 or v1 per Q-08)** Python bindings (PyO3/maturin): open, CRUD, query builder, algorithms, NumPy/SciPy sparse export of relation matrices · 3 · T-090.
 
 ### v2 (not scheduled)
-- **T-100** GQL-subset grammar + hyperedge extension spec; **T-101** parser; **T-102** AST → IR; **T-103** guidelines' acceptance queries pass; **T-104** grammar fuzzing; **T-105** path enumeration (TRAIL/SIMPLE, bounded).
+- **T-100** `[superseded definition; in force: T-100 PARTIAL]` GQL-subset grammar + hyperedge extension spec; **T-101** parser; **T-102** AST → IR; **T-103** guidelines' acceptance queries pass; **T-104** grammar fuzzing; **T-105** path enumeration (TRAIL/SIMPLE, bounded).
 
 ---
 
@@ -336,6 +338,6 @@ graph LR
 ## 6. What would change this plan
 
 - **Q-02 = OLTP**: S-04' first in M2; row-chunking likely mandatory; v0 excludes transactions entirely.
-- **S-05 wins**: `Identified` relations become derived views over incidence matrices; multi-edge side tables are deleted; D-06' rewritten.
-- **T-015 fails**: snapshots `dup` touched matrices per commit; memory model and fold policy re-measured.
+- **S-05 `[superseded definition; in force: S-05 DONE]` wins**: `Identified` relations become derived views over incidence matrices; multi-edge side tables are deleted; D-06' rewritten.
+- **T-015 `[superseded definition; in force: T-015 DONE]` fails**: snapshots `dup` touched matrices per commit; memory model and fold policy re-measured.
 - **Q-08 = Python**: T-094 moves into v0.

@@ -1,5 +1,7 @@
 # nodus — Plan: an embedded graph/hypergraph engine on SuiteSparse:GraphBLAS
 
+> **Superseded plan version.** Task lines carry `[superseded definition; in force: <ID> <status>]`: the status shown is that of the definition currently in force (see `PLAN.md` and `PLAN.v4.md`), audited 2026-10-05. Evidence is in [`PLAN-STATUS.md`](PLAN-STATUS.md). The plan text itself is unchanged.
+
 Status: **draft v3 (2026-09-19)**. History: `docs/PLAN.v1.md` (initial),
 `docs/PLAN.v2.md` (after review 1). v3 responds to review 2 (§B) and reverses two v2
 decisions (durability substrate, binding-preserving execution). Input: `guidelines.md`
@@ -125,45 +127,45 @@ Effort in focused weeks (ranges). Unchanged tasks keep their v2 definitions.
 
 ### WS1 — GraphBLAS FFI (15–19 w)
 - T-010–T-014, T-016, T-017, T-018, S-01 unchanged.
-- **T-015''** Shared-read gate, extended: (a) read `GB_wait.c` / `GB_hyper_hash_build.c` and every kernel entry we use to confirm no input mutation after MATERIALIZE on non-hypersparse inputs; (b) TSan/ASan test with N readers × (all ops, iterators, `extract`) on one materialised sparse matrix; (c) the same test on a hypersparse matrix to document the `A->Y` hazard explicitly · 1.5 · T-013 · gate for D-14; fallback = per-relation `RwLock`.
+- **T-015''** `[superseded definition; in force: T-015 DONE]` Shared-read gate, extended: (a) read `GB_wait.c` / `GB_hyper_hash_build.c` and every kernel entry we use to confirm no input mutation after MATERIALIZE on non-hypersparse inputs; (b) TSan/ASan test with N readers × (all ops, iterators, `extract`) on one materialised sparse matrix; (c) the same test on a hypersparse matrix to document the `A->Y` hazard explicitly · 1.5 · T-013 · gate for D-14; fallback = per-relation `RwLock`.
 
 ### WS2 — In-memory kernel (19–25 w)
 - T-020', S-02', S-03', S-05, T-021'–T-027 unchanged.
-- **T-028 (new)** Sparsity control per object (`GxB_HYPER_SWITCH`, `GxB_SPARSITY_CONTROL`) in the safe wrapper; snapshot publication forces D-32 · 0.5 · T-013.
-- **T-029 (new)** Batched adjacency access: `ExpandRows` primitive = `GrB_extract A(I,:)` with duplicate `I` + unroll to (row, nbr) pairs; direct-iteration fallback for small `I`; benchmark vs naive per-row iteration at |I| ∈ {1, 10², 10⁴, 10⁶} · 1.5 · T-021', T-014.
+- **T-028 `[superseded definition; in force: T-028 SUPERSEDED]` (new)** Sparsity control per object (`GxB_HYPER_SWITCH`, `GxB_SPARSITY_CONTROL`) in the safe wrapper; snapshot publication forces D-32 · 0.5 · T-013.
+- **T-029 `[superseded definition; in force: T-029 DONE]` (new)** Batched adjacency access: `ExpandRows` primitive = `GrB_extract A(I,:)` with duplicate `I` + unroll to (row, nbr) pairs; direct-iteration fallback for small `I`; benchmark vs naive per-row iteration at |I| ∈ {1, 10², 10⁴, 10⁶} · 1.5 · T-021', T-014.
 
 ### WS3 — Properties (7–9 w): T-030–T-033' unchanged.
 
 ### WS4 — Transactions (13–17 w)
-- **S-04''** Fold policy, re-ordered: (1) `GrB_wait` cost curve vs `k` and `nnz` (sparse and hypersparse delta); (2) in-place vs copy fold rate under realistic reader lifetimes; (3) Δ⁺-composed reads; (4) Δ⁻ recheck; (5) only if (1) is O(nnz): column-blocked prototype with corrected concat/reduce algebra · 3 · T-021', T-024 · decision record with curves.
+- **S-04''** `[superseded definition; in force: S-04 SUPERSEDED]` Fold policy, re-ordered: (1) `GrB_wait` cost curve vs `k` and `nnz` (sparse and hypersparse delta); (2) in-place vs copy fold rate under realistic reader lifetimes; (3) Δ⁺-composed reads; (4) Δ⁻ recheck; (5) only if (1) is O(nnz): column-blocked prototype with corrected concat/reduce algebra · 3 · T-021', T-024 · decision record with curves.
 - T-040, T-041, T-043, T-044 unchanged.
-- **T-042''** Commit pipeline: log append + fsync (group commit optional) → apply to writer copies → fold per policy → publish; `NeedsReopen` state on apply failure · 2 · T-041, T-050''.
+- **T-042''** `[superseded definition; in force: T-042 DONE]` Commit pipeline: log append + fsync (group commit optional) → apply to writer copies → fold per policy → publish; `NeedsReopen` state on apply failure · 2 · T-041, T-050''.
 
 ### WS5 — Durability (9–11 w, own log again)
-- **T-050''** Append-only log: record encoding, CRC32C, framing, torn-write detection, fsync/group commit; decoder fuzzed; property test: any prefix replays to a prefix of committed txns · 2.5 · T-030.
-- **T-051''** Streaming checkpoint writer from container views + column chunks + generations + catalog; `MANIFEST`; peak-memory test (≤ container view + 64 MB) · 2.5 · T-040, T-014.
-- **T-052''** Recovery + replay strategy measurement (batched `setElement`+`wait` vs container append+rebuild) at 10⁷ and 10⁸ edges; open-time model published · 2 · T-050'', T-051'', T-025.
+- **T-050''** `[superseded definition; in force: T-050 DONE]` Append-only log: record encoding, CRC32C, framing, torn-write detection, fsync/group commit; decoder fuzzed; property test: any prefix replays to a prefix of committed txns · 2.5 · T-030.
+- **T-051''** `[superseded definition; in force: T-051 PARTIAL]` Streaming checkpoint writer from container views + column chunks + generations + catalog; `MANIFEST`; peak-memory test (≤ container view + 64 MB) · 2.5 · T-040, T-014.
+- **T-052''** `[superseded definition; in force: T-052 PARTIAL]` Recovery + replay strategy measurement (batched `setElement`+`wait` vs container append+rebuild) at 10⁷ and 10⁸ edges; open-time model published · 2 · T-050'', T-051'', T-025.
 - T-053, T-054 unchanged.
 
 ### WS6 — Query execution (20–27 w, up from v2)
 - T-060 unchanged.
-- **T-061''** Relational pipeline: morsel-driven vectorised executor (batches, selection vectors), `LabelScan`, `IndexLookup`, `Filter`, `ExpandRows` (T-029), `HashJoin`, `Project`, `Aggregate`, `Limit`, `Gather` · 6–8 · T-029, T-031, T-040, T-026.
-- **T-062''** Planner: filter-before-expand (mandatory), start-side selection, **bound/unbound variable analysis** deciding `Collect`/`Bind` placement, transpose use, semiring choice · 4 · T-060, T-061'', T-068.
+- **T-061''** `[superseded definition; in force: T-061 PARTIAL]` Relational pipeline: morsel-driven vectorised executor (batches, selection vectors), `LabelScan`, `IndexLookup`, `Filter`, `ExpandRows` (T-029), `HashJoin`, `Project`, `Aggregate`, `Limit`, `Gather` · 6–8 · T-029, T-031, T-040, T-026.
+- **T-062''** `[superseded definition; in force: T-062 PARTIAL]` Planner: filter-before-expand (mandatory), start-side selection, **bound/unbound variable analysis** deciding `Collect`/`Bind` placement, transpose use, semiring choice · 4 · T-060, T-061'', T-068.
 - T-063', T-064, T-067 unchanged.
-- **T-066''** Algebraic sub-plan operators: `SetExpand`, `Reach`, `HyperExpand`, `CoMembership`, `MaskedMxM` (set-valued cyclic patterns), `Collect`, `Bind` · 2 · T-024, T-061''.
-- **T-068 (new)** Golden semantics suite: 30 patterns with hand-derived answers covering bound/unbound mixes, multi-edges, hyperedges, WALK-mode reachability; both executors must agree where both apply · 1.5 · T-061'', T-066''.
+- **T-066''** `[superseded definition; in force: T-066 PARTIAL]` Algebraic sub-plan operators: `SetExpand`, `Reach`, `HyperExpand`, `CoMembership`, `MaskedMxM` (set-valued cyclic patterns), `Collect`, `Bind` · 2 · T-024, T-061''.
+- **T-068 `[superseded definition; in force: T-068 PARTIAL]` (new)** Golden semantics suite: 30 patterns with hand-derived answers covering bound/unbound mixes, multi-edges, hyperedges, WALK-mode reachability; both executors must agree where both apply · 1.5 · T-061'', T-066''.
 
 ### WS7 — Algorithms (6–8 w): T-070', T-071, T-072 unchanged.
 
 ### WS8 — Verification & validation (14–18 w)
 - T-080, T-082, T-084, T-086, T-087 unchanged.
-- **T-081''** Crash injection at log append/fsync, checkpoint file writes, `MANIFEST` rename · 2–3 · T-042'', T-052''.
-- **T-083''** Fuzzing: log decoder, checkpoint loader, container-view files · 1.5 · T-050'', T-051''.
-- **T-085''** Benchmarks + published memory model + **traversal/gather split** reported per query class (1-hop+props, 3-hop, variable-length, co-membership, PageRank) · 2.5 · T-070', T-042'', T-052''.
+- **T-081''** `[superseded definition; in force: T-081 PARTIAL]` Crash injection at log append/fsync, checkpoint file writes, `MANIFEST` rename · 2–3 · T-042'', T-052''.
+- **T-083''** `[superseded definition; in force: T-083 DONE]` Fuzzing: log decoder, checkpoint loader, container-view files · 1.5 · T-050'', T-051''.
+- **T-085''** `[superseded definition; in force: T-085 PARTIAL]` Benchmarks + published memory model + **traversal/gather split** reported per query class (1-hop+props, 3-hop, variable-length, co-membership, PageRank) · 2.5 · T-070', T-042'', T-052''.
 
 ### WS9 — API, CLI, bindings, docs (10–13 w)
 - T-090, T-091, T-092', T-093 unchanged.
-- **T-094''** Python bindings **in v0**: PyO3/maturin; open/save/load; CRUD; traversal and hypergraph operators; analytics; zero-copy export of relation/incidence matrices to SciPy CSR; HIF and HyperNetX import · 3–4 · T-090 (v0 subset).
+- **T-094''** `[superseded definition; in force: T-094 PARTIAL]` Python bindings **in v0**: PyO3/maturin; open/save/load; CRUD; traversal and hypergraph operators; analytics; zero-copy export of relation/incidence matrices to SciPy CSR; HIF and HyperNetX import · 3–4 · T-090 (v0 subset).
 
 ### v2: T-100–T-105 unchanged.
 
@@ -206,7 +208,7 @@ Dependency graph: as in `docs/PLAN.v2.md` §4 with these edges changed: `T-050�
 ## 6. What would change this plan
 
 - **Q-08 = Rust application developers**: T-094'' leaves v0; a v0 Rust API + save/load ships instead; nothing else changes.
-- **T-015'' fails even on sparse inputs**: per-relation `RwLock`; fold latency becomes reader-visible; memory model unchanged.
-- **S-04'' shows `GrB_wait` is O(touched rows)**: blocked relations are deleted from the plan entirely.
-- **S-05 wins**: `Identified` relations become views over incidence; multi-edge tables deleted.
+- **T-015 `[superseded definition; in force: T-015 DONE]`'' fails even on sparse inputs**: per-relation `RwLock`; fold latency becomes reader-visible; memory model unchanged.
+- **S-04 `[superseded definition; in force: S-04 SUPERSEDED]`'' shows `GrB_wait` is O(touched rows)**: blocked relations are deleted from the plan entirely.
+- **S-05 `[superseded definition; in force: S-05 DONE]` wins**: `Identified` relations become views over incidence; multi-edge tables deleted.
 - **Owner wants Cypher/LPG first**: stop; fork LadybugDB.

@@ -1,5 +1,7 @@
 # nodus — Plan: an embedded graph/hypergraph database on SuiteSparse:GraphBLAS
 
+> **Superseded plan version.** Task lines carry `[superseded definition; in force: <ID> <status>]`: the status shown is that of the definition currently in force (see `PLAN.md` and `PLAN.v4.md`), audited 2026-10-05. Evidence is in [`PLAN-STATUS.md`](PLAN-STATUS.md). The plan text itself is unchanged.
+
 Status: draft v1 (2026-09-19). Input: `guidelines.md`. This document is the
 plan of record; `guidelines.md` is advisory and is corrected below where it is
 wrong or under-specified.
@@ -118,80 +120,80 @@ Task fields: **id · title · size (S≤1d, M≤1w, L>1w of focused work) · dep
 Spikes (S-xx) are time-boxed experiments that must end in a written decision in `docs/decisions/`.
 
 ### WS0 — Repository, build, policy
-- **T-001** Cargo workspace skeleton: `crates/{graphblas-sys, graphblas, nodus-core, nodus-storage, nodus-txn, nodus-query, nodus-algo, nodus, nodus-cli}` · S · — · compiles empty · `cargo build` green.
-- **T-003** CI matrix (Linux x86-64 gcc/clang, Linux aarch64, macOS arm64), with libomp; sanitizers job (ASan/UBSan on the C build + `-Zsanitizer=address` for the FFI crate); Miri for pure-Rust crates · M · T-001, T-010 · all jobs green.
-- **T-005** Benchmark harness (`criterion` + dataset fetcher for LDBC Graphalytics / SNAP graphs; MatrixMarket loader) · M · T-020 · reproducible numbers with `cargo bench`, results committed as CSV under `bench/results/`.
+- **T-001** `[superseded definition; in force: T-001 DONE]` Cargo workspace skeleton: `crates/{graphblas-sys, graphblas, nodus-core, nodus-storage, nodus-txn, nodus-query, nodus-algo, nodus, nodus-cli}` · S · — · compiles empty · `cargo build` green.
+- **T-003** `[superseded definition; in force: T-003 EXTERNAL]` CI matrix (Linux x86-64 gcc/clang, Linux aarch64, macOS arm64), with libomp; sanitizers job (ASan/UBSan on the C build + `-Zsanitizer=address` for the FFI crate); Miri for pure-Rust crates · M · T-001, T-010 · all jobs green.
+- **T-005** `[superseded definition; in force: T-005 PARTIAL]` Benchmark harness (`criterion` + dataset fetcher for LDBC Graphalytics / SNAP graphs; MatrixMarket loader) · M · T-020 · reproducible numbers with `cargo bench`, results committed as CSV under `bench/results/`.
 
 ### WS1 — GraphBLAS FFI (`graphblas-sys`, `graphblas`)
-- **T-010** `graphblas-sys`: submodule pin GraphBLAS v10.5.1; `build.rs` builds via CMake (JIT off, OpenMP on, static lib), `system` feature for pkg-config; bindgen over `GraphBLAS.h` with an allowlist (no `GxB_*` JIT/experimental symbols unless used) · M · T-001 · `GrB_init`/`GrB_finalize` round-trip test; builds on all CI targets.
-- **T-011** Bindgen determinism: commit generated bindings (`bindings.rs`) and add a CI check that regenerating yields no diff · S · T-010.
-- **T-012** Safe core: `Context` (init/finalize once, `GxB_JIT_CONTROL=off`, thread count, error → `Result<_, GrbError>` with the `GrB_error` string), `Type` markers for the 11 built-in types, `Matrix<T>`, `Vector<T>`, `Scalar<T>` with `Drop`, `Send` (not `Sync`) · M · T-010 · every `GrB_Info` ≠ success becomes an `Err`; leak test under valgrind/ASan.
-- **T-013** Ops surface: descriptors, built-in unary/binary/index-unary ops, monoids, semirings as zero-sized types; `mxm/mxv/vxm`, `eWiseAdd/Mult/Union`, `apply`, `select`, `reduce` (to vector/scalar), `assign/subassign/extract`, `transpose`, `setElement/removeElement/extractElement`, `build`, `extractTuples`, `nvals`, `resize`, `wait(COMPLETE|MATERIALIZE)`, `dup`, `clear` · L · T-012 · each op has a unit test against a tiny hand-computed matrix.
-- **T-014** Bulk I/O: `GxB_Container` load/unload (CSR/CSC/COO with 32/64-bit indices), `serialize/deserialize` (ZSTD level configurable), `GxB_Iterator` row/entry iterators wrapped as Rust iterators · M · T-012 · round-trip property test (random sparse → container → matrix → container).
-- **T-015** Thread-safety contract doc + tests: (a) two threads reading one *materialised* matrix concurrently for 10⁶ ops under TSan/ASan; (b) demonstrate that reading while another thread does `setElement` **is** a data race (documentation of why D-14/D-17 exist) · M · T-013.
-- **S-01 (spike)** Fork/exec and multi-process behaviour with JIT off; confirm no `~/.SuiteSparse` writes; `GxB_atfork_*` usage · S · T-012 · decision record.
+- **T-010** `[superseded definition; in force: T-010 PARTIAL]` `graphblas-sys`: submodule pin GraphBLAS v10.5.1; `build.rs` builds via CMake (JIT off, OpenMP on, static lib), `system` feature for pkg-config; bindgen over `GraphBLAS.h` with an allowlist (no `GxB_*` JIT/experimental symbols unless used) · M · T-001 · `GrB_init`/`GrB_finalize` round-trip test; builds on all CI targets.
+- **T-011** `[superseded definition; in force: T-011 DONE]` Bindgen determinism: commit generated bindings (`bindings.rs`) and add a CI check that regenerating yields no diff · S · T-010.
+- **T-012** `[superseded definition; in force: T-012 PARTIAL]` Safe core: `Context` (init/finalize once, `GxB_JIT_CONTROL=off`, thread count, error → `Result<_, GrbError>` with the `GrB_error` string), `Type` markers for the 11 built-in types, `Matrix<T>`, `Vector<T>`, `Scalar<T>` with `Drop`, `Send` (not `Sync`) · M · T-010 · every `GrB_Info` ≠ success becomes an `Err`; leak test under valgrind/ASan.
+- **T-013** `[superseded definition; in force: T-013 PARTIAL]` Ops surface: descriptors, built-in unary/binary/index-unary ops, monoids, semirings as zero-sized types; `mxm/mxv/vxm`, `eWiseAdd/Mult/Union`, `apply`, `select`, `reduce` (to vector/scalar), `assign/subassign/extract`, `transpose`, `setElement/removeElement/extractElement`, `build`, `extractTuples`, `nvals`, `resize`, `wait(COMPLETE|MATERIALIZE)`, `dup`, `clear` · L · T-012 · each op has a unit test against a tiny hand-computed matrix.
+- **T-014** `[superseded definition; in force: T-014 PARTIAL]` Bulk I/O: `GxB_Container` load/unload (CSR/CSC/COO with 32/64-bit indices), `serialize/deserialize` (ZSTD level configurable), `GxB_Iterator` row/entry iterators wrapped as Rust iterators · M · T-012 · round-trip property test (random sparse → container → matrix → container).
+- **T-015** `[superseded definition; in force: T-015 DONE]` Thread-safety contract doc + tests: (a) two threads reading one *materialised* matrix concurrently for 10⁶ ops under TSan/ASan; (b) demonstrate that reading while another thread does `setElement` **is** a data race (documentation of why D-14/D-17 exist) · M · T-013.
+- **S-01 `[superseded definition; in force: S-01 PARTIAL]` (spike)** Fork/exec and multi-process behaviour with JIT off; confirm no `~/.SuiteSparse` writes; `GxB_atfork_*` usage · S · T-012 · decision record.
 
 ### WS2 — Core graph kernel (`nodus-core`), in-memory
-- **T-020** IDs and maps: `VertexId`, `EdgeId`, `Slot`, free-list allocator, `IdMap` (slot→id vec, id→slot index) with tombstone semantics; property tests (never reuse an id; slot reuse only after delete) · M · T-001.
-- **S-02 (spike)** Dimension policy (D-10): build 10⁶-vertex random graph under (A) fixed 2⁴⁰ hypersparse vs (B) resize-doubling; measure memory, `vxm` BFS time, `setElement` throughput, `resize` cost · M · T-013, T-005 · decision record.
-- **S-03 (spike)** Transpose policy (D-08): inbound traversal and vertex deletion cost with eager `Aᵀ`, lazy `Aᵀ`, and none; on 10⁶–10⁷ edges · M · S-02 · decision record.
-- **T-021** `Relation` (binary): `A_R : UINT64` per type, multi-edge side table, insert/delete edge, `edge_id(s,t)`, `edges_between(s,t)`, in/out neighbours, degree; label vectors; `alive` vector · L · T-020, S-02, S-03 · differential tests against a naive `HashMap<(s,t),Vec<EdgeId>>` oracle (proptest, 10⁴ random ops).
-- **T-022** Vertex delete: clear row/col across all relations and incidence matrices, detach from hyperedges (policy: cascade delete of hyperedge vs remove membership — configurable, default cascade only when the hyperedge becomes empty in a required role), free slot · M · T-021, T-023 · oracle tests.
-- **T-023** `HyperRelation`: `H_{T,role}` matrices (D-11), create/delete hyperedge, add/remove member, `members(e, role)`, `incident(v, T, role)`, degree; hyperedge slot allocator · L · T-020, S-02 · differential tests vs a naive set-of-sets oracle.
-- **T-024** Traversal primitives (semiring-parametrised): `expand(frontier, R, dir, semiring)`, `hyper_expand(frontier, T, from, to, semiring)`, k-hop, masked (visited) BFS level-sync, `mxm` chain for 2-hop pattern · M · T-021, T-023 · results equal the oracle BFS; LAGraph BFS parent/level equality on SNAP graphs.
-- **T-025** Batch build path: `build_from_tuples` for relations/incidences (COO → `GrB_Matrix_build` / Container), used by bulk import and recovery · M · T-021, T-023, T-014 · 10⁷ edges load-time benchmark recorded.
+- **T-020** `[superseded definition; in force: T-020 DONE]` IDs and maps: `VertexId`, `EdgeId`, `Slot`, free-list allocator, `IdMap` (slot→id vec, id→slot index) with tombstone semantics; property tests (never reuse an id; slot reuse only after delete) · M · T-001.
+- **S-02 `[superseded definition; in force: S-02 DONE]` (spike)** Dimension policy (D-10): build 10⁶-vertex random graph under (A) fixed 2⁴⁰ hypersparse vs (B) resize-doubling; measure memory, `vxm` BFS time, `setElement` throughput, `resize` cost · M · T-013, T-005 · decision record.
+- **S-03 `[superseded definition; in force: S-03 DONE]` (spike)** Transpose policy (D-08): inbound traversal and vertex deletion cost with eager `Aᵀ`, lazy `Aᵀ`, and none; on 10⁶–10⁷ edges · M · S-02 · decision record.
+- **T-021** `[superseded definition; in force: T-021 DONE]` `Relation` (binary): `A_R : UINT64` per type, multi-edge side table, insert/delete edge, `edge_id(s,t)`, `edges_between(s,t)`, in/out neighbours, degree; label vectors; `alive` vector · L · T-020, S-02, S-03 · differential tests against a naive `HashMap<(s,t),Vec<EdgeId>>` oracle (proptest, 10⁴ random ops).
+- **T-022** `[superseded definition; in force: T-022 PARTIAL]` Vertex delete: clear row/col across all relations and incidence matrices, detach from hyperedges (policy: cascade delete of hyperedge vs remove membership — configurable, default cascade only when the hyperedge becomes empty in a required role), free slot · M · T-021, T-023 · oracle tests.
+- **T-023** `[superseded definition; in force: T-023 DONE]` `HyperRelation`: `H_{T,role}` matrices (D-11), create/delete hyperedge, add/remove member, `members(e, role)`, `incident(v, T, role)`, degree; hyperedge slot allocator · L · T-020, S-02 · differential tests vs a naive set-of-sets oracle.
+- **T-024** `[superseded definition; in force: T-024 PARTIAL]` Traversal primitives (semiring-parametrised): `expand(frontier, R, dir, semiring)`, `hyper_expand(frontier, T, from, to, semiring)`, k-hop, masked (visited) BFS level-sync, `mxm` chain for 2-hop pattern · M · T-021, T-023 · results equal the oracle BFS; LAGraph BFS parent/level equality on SNAP graphs.
+- **T-025** `[superseded definition; in force: T-025 DONE]` Batch build path: `build_from_tuples` for relations/incidences (COO → `GrB_Matrix_build` / Container), used by bulk import and recovery · M · T-021, T-023, T-014 · 10⁷ edges load-time benchmark recorded.
 
 ### WS3 — Properties (`nodus-core` / `nodus-storage`)
-- **T-030** `Value` type, string interner (persisted), typed `Column` with validity bitmap and slot alignment, per-entity-kind column families (vertex / edge / hyperedge) · M · T-020 · proptest: set/get/unset/delete-slot round-trips.
-- **T-031** Predicate → mask: `Expr` (comparisons, boolean ops, `IS NULL`, `IN`, string prefix) evaluated column-wise into `GrB_Vector<bool>`; vectorised over the column (no per-row GraphBLAS calls) · M · T-030, T-013 · equal to a scalar-evaluated oracle; benchmark 10⁷ rows.
-- **T-032** Indexes: hash equality index per (label, prop); optional BTree range index; maintained under writer, rebuilt on recovery · M · T-030 · oracle tests; lookup ≪ scan in benchmark.
-- **T-033** Schema catalog: labels, relation types, hyperedge types + roles, property columns + types; catalog versioning · M · T-030.
+- **T-030** `[superseded definition; in force: T-030 PARTIAL]` `Value` type, string interner (persisted), typed `Column` with validity bitmap and slot alignment, per-entity-kind column families (vertex / edge / hyperedge) · M · T-020 · proptest: set/get/unset/delete-slot round-trips.
+- **T-031** `[superseded definition; in force: T-031 PARTIAL]` Predicate → mask: `Expr` (comparisons, boolean ops, `IS NULL`, `IN`, string prefix) evaluated column-wise into `GrB_Vector<bool>`; vectorised over the column (no per-row GraphBLAS calls) · M · T-030, T-013 · equal to a scalar-evaluated oracle; benchmark 10⁷ rows.
+- **T-032** `[superseded definition; in force: T-032 NOT STARTED]` Indexes: hash equality index per (label, prop); optional BTree range index; maintained under writer, rebuilt on recovery · M · T-030 · oracle tests; lookup ≪ scan in benchmark.
+- **T-033** `[superseded definition; in force: T-033 PARTIAL]` Schema catalog: labels, relation types, hyperedge types + roles, property columns + types; catalog versioning · M · T-030.
 
 ### WS4 — Transactions (`nodus-txn`)
-- **S-04 (spike)** Delta/fold policy (D-16): implement (a) fold-per-commit and (b) threshold fold with delta-aware reads on a prototype; workload = 10⁶ base edges, 10⁵ commits of 1–10 edges each interleaved with BFS reads · L · T-021 · decision record with numbers; **critical path if Q-02 = OLTP**.
-- **T-040** `Snapshot` (immutable, `Arc`) holding materialised matrices, columns (COW or versioned), id maps; `Database::read()` returns a snapshot; `Database::write()` takes the writer lock · M · T-021, T-023, T-030 · TSan-clean test: N readers hammering BFS while a writer commits.
-- **T-041** `WriteTxn`: mutation buffer (Rust-side), read-your-own-writes views (`Base ⊕ Δ`), constraint checks (dangling endpoints, type/role validity), `commit()` / `rollback()` · L · T-040, S-04.
-- **T-042** Commit pipeline: WAL append + fsync → fold deltas into new matrices (per S-04) → publish snapshot → release lock; failure at any step leaves the previous snapshot intact · M · T-041, T-050 · crash-injection tests (T-072).
-- **T-043** COW for columns: per-column versioned chunks so a snapshot does not copy all properties per commit · M · T-040 · memory benchmark: 1000 commits do not multiply column memory.
+- **S-04 `[superseded definition; in force: S-04 SUPERSEDED]` (spike)** Delta/fold policy (D-16): implement (a) fold-per-commit and (b) threshold fold with delta-aware reads on a prototype; workload = 10⁶ base edges, 10⁵ commits of 1–10 edges each interleaved with BFS reads · L · T-021 · decision record with numbers; **critical path if Q-02 = OLTP**.
+- **T-040** `[superseded definition; in force: T-040 DONE]` `Snapshot` (immutable, `Arc`) holding materialised matrices, columns (COW or versioned), id maps; `Database::read()` returns a snapshot; `Database::write()` takes the writer lock · M · T-021, T-023, T-030 · TSan-clean test: N readers hammering BFS while a writer commits.
+- **T-041** `[superseded definition; in force: T-041 DONE]` `WriteTxn`: mutation buffer (Rust-side), read-your-own-writes views (`Base ⊕ Δ`), constraint checks (dangling endpoints, type/role validity), `commit()` / `rollback()` · L · T-040, S-04.
+- **T-042** `[superseded definition; in force: T-042 DONE]` Commit pipeline: WAL append + fsync → fold deltas into new matrices (per S-04) → publish snapshot → release lock; failure at any step leaves the previous snapshot intact · M · T-041, T-050 · crash-injection tests (T-072).
+- **T-043** `[superseded definition; in force: T-043 NOT STARTED]` COW for columns: per-column versioned chunks so a snapshot does not copy all properties per commit · M · T-040 · memory benchmark: 1000 commits do not multiply column memory.
 
 ### WS5 — Persistence (`nodus-storage`)
-- **T-050** WAL: segment files, record encoding (D-24), CRC32C, `Begin/Commit` framing, torn-write detection, fsync/group-commit options · M · T-030 · fuzz the decoder (`cargo-fuzz`); property test: any prefix of a valid log replays to a prefix of committed txns.
-- **T-051** Snapshot writer: serialize matrices (T-014), columns, id maps, catalog, into `snap/NNNN/`, then `MANIFEST` atomic rename; runs from a read snapshot · M · T-040, T-014.
-- **T-052** Recovery: manifest → snapshot load → WAL replay via T-025 batch path → index rebuild → invariant check · M · T-050, T-051, T-025 · recovery of 10⁷-edge DB timed and recorded.
-- **T-053** Checkpoint policy + WAL truncation + `MANIFEST` versioning/format-version field; upgrade path stub · S · T-052.
-- **T-054** Format documentation `docs/format.md` (all on-disk structures, byte-exact) · S · T-053.
+- **T-050** `[superseded definition; in force: T-050 DONE]` WAL: segment files, record encoding (D-24), CRC32C, `Begin/Commit` framing, torn-write detection, fsync/group-commit options · M · T-030 · fuzz the decoder (`cargo-fuzz`); property test: any prefix of a valid log replays to a prefix of committed txns.
+- **T-051** `[superseded definition; in force: T-051 PARTIAL]` Snapshot writer: serialize matrices (T-014), columns, id maps, catalog, into `snap/NNNN/`, then `MANIFEST` atomic rename; runs from a read snapshot · M · T-040, T-014.
+- **T-052** `[superseded definition; in force: T-052 PARTIAL]` Recovery: manifest → snapshot load → WAL replay via T-025 batch path → index rebuild → invariant check · M · T-050, T-051, T-025 · recovery of 10⁷-edge DB timed and recorded.
+- **T-053** `[superseded definition; in force: T-053 DONE]` Checkpoint policy + WAL truncation + `MANIFEST` versioning/format-version field; upgrade path stub · S · T-052.
+- **T-054** `[superseded definition; in force: T-054 PARTIAL]` Format documentation `docs/format.md` (all on-disk structures, byte-exact) · S · T-053.
 
 ### WS6 — Query IR, planner, executor (`nodus-query`)
-- **T-060** Logical IR (D-27) + typed Rust builder; validation (types/roles exist, variables bound) · M · T-033.
-- **T-061** Physical operators over snapshots: `LabelScan`, `IndexLookup`, `ColumnFilter→Mask`, `VxM/MxV/MxM` expand, `HyperExpand`, `Mask`, `Reduce`, `Materialize(rows)`, `HashJoin` (for multi-variable patterns that do not chain), `Project`, `Limit`, `Aggregate(count/sum/min/max)` · L · T-024, T-031, T-040.
-- **T-062** Rule-based lowering: filter pushdown to masks, start-side selection (smallest frontier), vector-vs-matrix choice (`vxm` when frontier is a single/known set, `mxm` for pattern joins), direction/transposes per D-08, semiring selection · L · T-060, T-061.
-- **T-063** Variable-length paths: bounded `*min..max` via iterated masked `vxm` with union accumulate; type alternation via `eWiseAdd` of relation matrices (materialised union cached per snapshot); cycle handling semantics documented (walks vs simple paths — v1 = walks) · M · T-061.
-- **T-064** Statistics (nnz per relation, label cardinalities, column NDV) collected at commit; planner uses them for start-side/ordering · M · T-062.
-- **T-065** Result model: row-oriented `Rows` with typed columns; entity handles resolve ids ↔ slots · S · T-061.
+- **T-060** `[superseded definition; in force: T-060 DONE]` Logical IR (D-27) + typed Rust builder; validation (types/roles exist, variables bound) · M · T-033.
+- **T-061** `[superseded definition; in force: T-061 PARTIAL]` Physical operators over snapshots: `LabelScan`, `IndexLookup`, `ColumnFilter→Mask`, `VxM/MxV/MxM` expand, `HyperExpand`, `Mask`, `Reduce`, `Materialize(rows)`, `HashJoin` (for multi-variable patterns that do not chain), `Project`, `Limit`, `Aggregate(count/sum/min/max)` · L · T-024, T-031, T-040.
+- **T-062** `[superseded definition; in force: T-062 PARTIAL]` Rule-based lowering: filter pushdown to masks, start-side selection (smallest frontier), vector-vs-matrix choice (`vxm` when frontier is a single/known set, `mxm` for pattern joins), direction/transposes per D-08, semiring selection · L · T-060, T-061.
+- **T-063** `[superseded definition; in force: T-063 PARTIAL]` Variable-length paths: bounded `*min..max` via iterated masked `vxm` with union accumulate; type alternation via `eWiseAdd` of relation matrices (materialised union cached per snapshot); cycle handling semantics documented (walks vs simple paths — v1 = walks) · M · T-061.
+- **T-064** `[superseded definition; in force: T-064 PARTIAL]` Statistics (nnz per relation, label cardinalities, column NDV) collected at commit; planner uses them for start-side/ordering · M · T-062.
+- **T-065** `[superseded definition; in force: T-065 SUPERSEDED]` Result model: row-oriented `Rows` with typed columns; entity handles resolve ids ↔ slots · S · T-061.
 
 ### WS7 — Algorithms (`nodus-algo`)
-- **T-070** BFS (levels/parents), SSSP (min-plus), connected components (FastSV-style), PageRank, triangle count, degree stats — all over snapshot matrices, semiring-based · L · T-024 · results bit-equal/ε-equal to LAGraph on ≥ 5 SNAP graphs; runtime within 2× of LAGraph (record numbers).
-- **T-071** Hypergraph analytics: hyperdegree, s-connected components (via `H Hᵀ` co-membership with threshold), hypergraph clustering coefficient; oracle = naive Rust · M · T-023 · tests.
-- **T-072 → moved to WS8**.
+- **T-070** `[superseded definition; in force: T-070 PARTIAL]` BFS (levels/parents), SSSP (min-plus), connected components (FastSV-style), PageRank, triangle count, degree stats — all over snapshot matrices, semiring-based · L · T-024 · results bit-equal/ε-equal to LAGraph on ≥ 5 SNAP graphs; runtime within 2× of LAGraph (record numbers).
+- **T-071** `[superseded definition; in force: T-071 DONE]` Hypergraph analytics: hyperdegree, s-connected components (via `H Hᵀ` co-membership with threshold), hypergraph clustering coefficient; oracle = naive Rust · M · T-023 · tests.
+- **T-072 `[superseded definition; in force: T-072 PARTIAL]` → moved to WS8**.
 
 ### WS8 — Verification & validation
-- **T-080** Oracle differential testing framework: naive reference graph (`HashMap`-based, in `tests/oracle`) exercised with the same proptest operation sequences as nodus; compare after every op · M · T-021 · runs in CI with ≥ 10⁴ ops per seed, 50 seeds.
-- **T-081** Crash-injection: fail-point at each fsync/rename/write in commit and checkpoint; after each injected crash, reopen and assert (i) DB opens, (ii) state equals oracle at last committed txn, (iii) invariants hold · L · T-042, T-052 · matrix of ≥ 30 fail points × 20 seeds green.
-- **T-082** Invariant checker (`Database::check()`): every nonzero in `A_R` refers to a live edge with matching endpoints; every edge appears exactly once (or in the multi-table); incidence columns ↔ hyperedge records; slot maps consistent; column lengths = capacity; no pending work in snapshot objects · M · T-021, T-023, T-030 · used by T-080/T-081 and `nodus-cli check`.
-- **T-083** Fuzzing: WAL decoder, snapshot loader, serialized matrix blobs (mutate ZSTD blob → must error, never UB) · M · T-050, T-051 · 24h fuzz run clean before each release.
-- **T-084** Concurrency tests under TSan + `loom` for the snapshot swap/refcount logic · M · T-040.
-- **T-085** Benchmarks (T-005) as regression gates: BFS/PageRank/CC vs LAGraph; insert throughput; commit latency p50/p99; recovery time; memory per edge · M · T-070, T-042, T-052 · CI perf job with ±10% alert.
-- **T-086** Validation datasets: LDBC SNB scale factor 0.1–1 loaded via bulk import; a hypergraph dataset (e.g. co-authorship from DBLP / HIF format) loaded natively; a set of 20 golden queries via the Rust builder with checked answers · M · T-025, T-061.
-- **T-087** Memory-safety review of all `unsafe` (FFI crate + any raw pointer in snapshot machinery); ASan/Miri clean; `cargo geiger` report · S · T-013, T-040.
+- **T-080** `[superseded definition; in force: T-080 DONE]` Oracle differential testing framework: naive reference graph (`HashMap`-based, in `tests/oracle`) exercised with the same proptest operation sequences as nodus; compare after every op · M · T-021 · runs in CI with ≥ 10⁴ ops per seed, 50 seeds.
+- **T-081** `[superseded definition; in force: T-081 PARTIAL]` Crash-injection: fail-point at each fsync/rename/write in commit and checkpoint; after each injected crash, reopen and assert (i) DB opens, (ii) state equals oracle at last committed txn, (iii) invariants hold · L · T-042, T-052 · matrix of ≥ 30 fail points × 20 seeds green.
+- **T-082** `[superseded definition; in force: T-082 DONE]` Invariant checker (`Database::check()`): every nonzero in `A_R` refers to a live edge with matching endpoints; every edge appears exactly once (or in the multi-table); incidence columns ↔ hyperedge records; slot maps consistent; column lengths = capacity; no pending work in snapshot objects · M · T-021, T-023, T-030 · used by T-080/T-081 and `nodus-cli check`.
+- **T-083** `[superseded definition; in force: T-083 DONE]` Fuzzing: WAL decoder, snapshot loader, serialized matrix blobs (mutate ZSTD blob → must error, never UB) · M · T-050, T-051 · 24h fuzz run clean before each release.
+- **T-084** `[superseded definition; in force: T-084 PARTIAL]` Concurrency tests under TSan + `loom` for the snapshot swap/refcount logic · M · T-040.
+- **T-085** `[superseded definition; in force: T-085 PARTIAL]` Benchmarks (T-005) as regression gates: BFS/PageRank/CC vs LAGraph; insert throughput; commit latency p50/p99; recovery time; memory per edge · M · T-070, T-042, T-052 · CI perf job with ±10% alert.
+- **T-086** `[superseded definition; in force: T-086 PARTIAL]` Validation datasets: LDBC SNB scale factor 0.1–1 loaded via bulk import; a hypergraph dataset (e.g. co-authorship from DBLP / HIF format) loaded natively; a set of 20 golden queries via the Rust builder with checked answers · M · T-025, T-061.
+- **T-087** `[superseded definition; in force: T-087 PARTIAL]` Memory-safety review of all `unsafe` (FFI crate + any raw pointer in snapshot machinery); ASan/Miri clean; `cargo geiger` report · S · T-013, T-040.
 
 ### WS9 — Public API, CLI, docs
-- **T-090** `nodus` facade: `Database::open/create`, `read()`, `write()`, vertex/edge/hyperedge CRUD builders, property get/set, query builder entry, algorithm entry; **no GraphBLAS type leaks** (compile-time check: `graphblas` is not a public dependency) · M · T-041, T-061, T-070.
-- **T-091** Bulk import (CSV/Parquet/MatrixMarket/HIF) and export · M · T-025, T-090.
-- **T-092** `nodus-cli`: `create`, `import`, `stats`, `check`, `bench`, `query` (builder DSL in JSON until v2 syntax exists) · M · T-090.
-- **T-093** Docs: architecture (this plan condensed), data model with hypergraph roles, transaction guarantees (exactly what a reader sees; durability settings), format (T-054), API guide with the guidelines' example rewritten to the real API · M · T-090.
+- **T-090** `[superseded definition; in force: T-090 DONE]` `nodus` facade: `Database::open/create`, `read()`, `write()`, vertex/edge/hyperedge CRUD builders, property get/set, query builder entry, algorithm entry; **no GraphBLAS type leaks** (compile-time check: `graphblas` is not a public dependency) · M · T-041, T-061, T-070.
+- **T-091** `[superseded definition; in force: T-091 PARTIAL]` Bulk import (CSV/Parquet/MatrixMarket/HIF) and export · M · T-025, T-090.
+- **T-092** `[superseded definition; in force: T-092 NOT STARTED]` `nodus-cli`: `create`, `import`, `stats`, `check`, `bench`, `query` (builder DSL in JSON until v2 syntax exists) · M · T-090.
+- **T-093** `[superseded definition; in force: T-093 DONE]` Docs: architecture (this plan condensed), data model with hypergraph roles, transaction guarantees (exactly what a reader sees; durability settings), format (T-054), API guide with the guidelines' example rewritten to the real API · M · T-090.
 
 ### v2 (planned, not scheduled): query language
-- **T-100** Grammar spec incl. hyperedge patterns (Q-06); **T-101** lexer/parser (`logos` + handwritten or `chumsky`); **T-102** AST → logical IR; **T-103** MVP acceptance queries from `guidelines.md` pass; **T-104** grammar fuzzing.
+- **T-100** `[superseded definition; in force: T-100 PARTIAL]` Grammar spec incl. hyperedge patterns (Q-06); **T-101** lexer/parser (`logos` + handwritten or `chumsky`); **T-102** AST → logical IR; **T-103** MVP acceptance queries from `guidelines.md` pass; **T-104** grammar fuzzing.
 
 ---
 

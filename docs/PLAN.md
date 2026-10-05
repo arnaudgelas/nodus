@@ -1,5 +1,7 @@
 # nodus — Plan v5: a hypergraph engine on SuiteSparse:GraphBLAS
 
+> **Task status (audited 2026-10-05):** task lines carry an inline `[DONE|PARTIAL|NOT STARTED|SUPERSEDED|EXTERNAL]` tag. Each status was established from code, tests and commands and independently re-verified; evidence, unmet criteria and plan-text drift are in [`PLAN-STATUS.md`](PLAN-STATUS.md). The plan text itself is unchanged.
+
 Status: **draft v5 (2026-09-20)**. Supersedes v1–v4 (`docs/PLAN.v{1..4}.md`). v5 responds
 to review 4 (§R5) and to the two companion critiques already folded into v4, and makes
 one structural change: **a funded 10–12-week prototype phase (P) now precedes v0**, and
@@ -81,17 +83,17 @@ Language: Python. Stack: `python-graphblas` (Apache-2.0) over `suitesparse-graph
 wheels; HyperNetX / XGI for comparison; HIF loaders; SciPy. Throwaway code, but the
 experiments' decision records are permanent inputs to v0.
 
-- **P-002 Data model prototype** · 2 w · role-typed hyperedge types as `H_{T,r}` incidence matrices, generation ids, labels as vectors; binary edges both ways (adjacency `UINT64` with tag-bit side table, and 2-role incidence) — the S-05 candidates, side by side.
-- **P-003 Operators** · 2 w · `incident`, `members`, `hyper_expand`, frontier co-membership, guarded matrix co-membership, `Reach` (D-29'' semantics), predicate masks, gather to pandas. Golden queries incl. the "Alice as buyer ∧ Bob as seller" intersection.
-- **P-004 Experiments (decision records)** · 3 w ·
-  - S-02: fixed 2³¹−1 hypersparse vs doubling capacity (traversal, insert, memory, `GxB_SPARSITY_STATUS`).
-  - S-03: transposes eager/lazy/none, adjacency and incidence.
-  - S-05: identified adjacency + side table vs incidence-only for binary edges (memory, traversal, gather).
+- **P-002 `[DONE]` Data model prototype** · 2 w · role-typed hyperedge types as `H_{T,r}` incidence matrices, generation ids, labels as vectors; binary edges both ways (adjacency `UINT64` with tag-bit side table, and 2-role incidence) — the S-05 candidates, side by side.
+- **P-003 `[PARTIAL]` Operators** · 2 w · `incident`, `members`, `hyper_expand`, frontier co-membership, guarded matrix co-membership, `Reach` (D-29'' semantics), predicate masks, gather to pandas. Golden queries incl. the "Alice as buyer ∧ Bob as seller" intersection.
+- **P-004 `[PARTIAL]` Experiments (decision records)** · 3 w ·
+  - S-02 `[DONE]`: fixed 2³¹−1 hypersparse vs doubling capacity (traversal, insert, memory, `GxB_SPARSITY_STATUS`).
+  - S-03 `[DONE]`: transposes eager/lazy/none, adjacency and incidence.
+  - S-05 `[DONE]`: identified adjacency + side table vs incidence-only for binary edges (memory, traversal, gather).
   - S-04-lite: `GrB_wait` cost vs `k` pending and `nnz` (sparse vs hypersparse) — decides whether v1's fold policy is even viable.
-  - **T-015-P**: C harness — load read-only arrays, run every op we use from N threads under TSan, on sparse and hypersparse inputs, with `GxB_HYPER_HASH` disabled and enabled; confirm `GxB_OUTPUT_IS_READONLY` on mutation attempts.
+  - **T-015-P** `[PARTIAL]`: C harness — load read-only arrays, run every op we use from N threads under TSan, on sparse and hypersparse inputs, with `GxB_HYPER_HASH` disabled and enabled; confirm `GxB_OUTPUT_IS_READONLY` on mutation attempts.
   - **Value split**: for each golden query and analytic, time spent in `mxm`/masked ops/LAGraph vs plain `vxm` — feeds exit criterion 4.
-- **P-005 Users** · 2–3 w · ≥ 5 external users (hypergraph/network-science or knowledge-graph practitioners) run the prototype on their data; structured interviews: what they query, what they mutate, how often, single- or multi-user, durability needs (answers Q-02, Q-08).
-- **P-006 Report** · 1 w · go/no-go for v0 with the decision records.
+- **P-005 `[EXTERNAL]` Users** · 2–3 w · ≥ 5 external users (hypergraph/network-science or knowledge-graph practitioners) run the prototype on their data; structured interviews: what they query, what they mutate, how often, single- or multi-user, durability needs (answers Q-02, Q-08).
+- **P-006 `[PARTIAL]` Report** · 1 w · go/no-go for v0 with the decision records.
 
 **Exit criteria for funding v0 (all required):**
 1. ≥ 3 of 5 users say the hypergraph-role model expresses something they cannot do today, on their data.
@@ -123,9 +125,9 @@ flags **as an optimisation only**, + orphan GC on open); D-27.
 
 As in `PLAN.v4.md` §I.2 with these changes:
 - Removed from v0 (done in P): S-02, S-03, S-05, T-006 (→ P-001), T-015 shrinks to the Rust-side TSan re-run (0.5 w).
-- **T-019''** replaces the iterator shim: Rust CSR arena + read-only container loading/unloading, `GxB_IS_READONLY` and `GxB_SPARSITY_STATUS` assertions, benchmark of publication cost (O(1) expected) · 1.5 w · T-014.
-- **T-024''** set operators over `TopologyRead` (D-34) with the D-29'' reachability and D-13'' co-membership guard · 2.5 w.
-- **T-086''** golden queries include the role-intersection query and a co-membership guard test.
+- **T-019''** `[PARTIAL]` replaces the iterator shim: Rust CSR arena + read-only container loading/unloading, `GxB_IS_READONLY` and `GxB_SPARSITY_STATUS` assertions, benchmark of publication cost (O(1) expected) · 1.5 w · T-014.
+- **T-024''** `[PARTIAL]` set operators over `TopologyRead` (D-34) with the D-29'' reachability and D-13'' co-membership guard · 2.5 w.
+- **T-086''** `[PARTIAL]` golden queries include the role-intersection query and a co-membership guard test.
 - Everything else unchanged (T-001–T-005, T-010–T-014, T-016–T-018, S-01, T-020–T-023, T-025–T-027, T-029, T-030–T-033, T-051–T-054, T-070–T-072, T-080, T-082, T-083, T-085, T-087, T-090–T-094).
 
 **Effort v0: ≈ 65–85 focused weeks** (P absorbed ≈ 6–8 of v4's). **Wall-clock floor:

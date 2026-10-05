@@ -1,5 +1,7 @@
 # nodus — Plan v4: an embedded hypergraph engine on SuiteSparse:GraphBLAS
 
+> **Task status (audited 2026-10-05):** task lines carry an inline `[DONE|PARTIAL|NOT STARTED|SUPERSEDED|EXTERNAL]` tag. Each status was established from code, tests and commands and independently re-verified; evidence, unmet criteria and plan-text drift are in [`PLAN-STATUS.md`](PLAN-STATUS.md). The plan text itself is unchanged.
+
 Status: **draft v4 (2026-09-20)**. Supersedes v1–v3 (`docs/PLAN.v{1,2,3}.md`, kept for
 the audit trail). v4 is a **consolidation**: three review rounds had layered response
 tables onto the plan; this version folds every accepted change into the design itself,
@@ -128,66 +130,66 @@ checkpoint format) do not have to be rewritten if v1 is built. Built only on v0 
 Effort = focused weeks (range), one experienced systems engineer; ×1.3–1.5 for review/integration.
 
 ### WS0 — Repository and policy (7–9)
-- **T-001** Workspace (`graphblas-sys, graphblas, nodus-core, nodus-store, nodus-algo, nodus, nodus-py`) · 0.5.
-- **T-002** `cargo-deny`/`cargo-about` gate · 0.5 · T-001 · NC crate on a test branch fails CI.
-- **T-003** CI: Linux gcc/clang x86-64, Linux aarch64, macOS arm64; ASan/UBSan for the C build; Miri for pure-Rust crates · 2 · T-010.
-- **T-005** Benchmark harness + dataset fetcher (SNAP, LDBC Graphalytics, MatrixMarket, HIF) · 2 · T-025.
+- **T-001** `[DONE]` Workspace (`graphblas-sys, graphblas, nodus-core, nodus-store, nodus-algo, nodus, nodus-py`) · 0.5.
+- **T-002** `[EXTERNAL]` `cargo-deny`/`cargo-about` gate · 0.5 · T-001 · NC crate on a test branch fails CI.
+- **T-003** `[EXTERNAL]` CI: Linux gcc/clang x86-64, Linux aarch64, macOS arm64; ASan/UBSan for the C build; Miri for pure-Rust crates · 2 · T-010.
+- **T-005** `[PARTIAL]` Benchmark harness + dataset fetcher (SNAP, LDBC Graphalytics, MatrixMarket, HIF) · 2 · T-025.
 
 ### WS1 — GraphBLAS FFI (16–20)
-- **T-010** `graphblas-sys`: submodule @ v10.5.1, CMake in `build.rs`, bindgen allow-list, `system` feature · 2 · T-001.
-- **T-011** Committed bindings + regeneration diff check · 0.5 · T-010.
-- **T-012** Safe core: `Context`, type markers, `Matrix<T>`/`Vector<T>`/`Scalar<T>`, `Drop`, `Send` · 2 · T-010 · leak-free under ASan/valgrind.
-- **T-013** Ops surface (descriptors; built-in ops/monoids/semirings incl. positional; `mxm/mxv/vxm`; eWise; apply; select; reduce; assign/extract; transpose; element ops; build; extractTuples; resize; wait; dup; clear; sparsity controls) · 3–5 · T-012 · per-op tests.
-- **T-014** Bulk I/O: `GxB_Container` load/unload (32/64-bit), iterators · 1.5 · T-012 · round-trip proptest.
-- **T-015** Immutability/shared-read audit: (a) read `GB_wait.c`, `GB_hyper_hash_build.c`, and the entry paths of every op we use; determine whether MATERIALIZE builds the hyper-hash and which knob to use (D-32''); (b) TSan/ASan test: N threads × all ops + iterators on one materialised sparse *and* hypersparse matrix; (c) decision record · 1.5 · T-013 · **gate for D-33 in v0 and D-14 in v1**.
-- **T-016** `GxB_Context` wrapper + thread budget · 1 · T-012.
-- **T-017** Packaging: OpenMP detection with actionable errors; dynamic runtime; macOS `libomp`; wheel bundling test with NumPy+PyTorch loaded in the same process; `multiprocessing` guidance · 2 · T-010.
-- **T-018** JIT-off audit: allow-listed semirings/ops JIT-off vs JIT-on; > 2× gaps get PreJIT or are dropped · 1 · T-013, T-005.
-- **T-019 (new)** CSR view: C shim over `GxB_Iterator` inline accessors (row seek, entry access, Ah lookup), Rust `CsrView` with lifetime tied to the immutable matrix borrow; benchmark row slicing vs iterator FFI vs `GrB_extract` at \|I\| ∈ {1, 10², 10⁴, 10⁶} · 1.5 · T-014.
-- **S-01** Fork/exec, multi-process, `GxB_atfork_*`, Python `multiprocessing` (fork vs spawn) · 0.5 · T-012.
+- **T-010** `[PARTIAL]` `graphblas-sys`: submodule @ v10.5.1, CMake in `build.rs`, bindgen allow-list, `system` feature · 2 · T-001.
+- **T-011** `[DONE]` Committed bindings + regeneration diff check · 0.5 · T-010.
+- **T-012** `[PARTIAL]` Safe core: `Context`, type markers, `Matrix<T>`/`Vector<T>`/`Scalar<T>`, `Drop`, `Send` · 2 · T-010 · leak-free under ASan/valgrind.
+- **T-013** `[PARTIAL]` Ops surface (descriptors; built-in ops/monoids/semirings incl. positional; `mxm/mxv/vxm`; eWise; apply; select; reduce; assign/extract; transpose; element ops; build; extractTuples; resize; wait; dup; clear; sparsity controls) · 3–5 · T-012 · per-op tests.
+- **T-014** `[PARTIAL]` Bulk I/O: `GxB_Container` load/unload (32/64-bit), iterators · 1.5 · T-012 · round-trip proptest.
+- **T-015** `[DONE]` Immutability/shared-read audit: (a) read `GB_wait.c`, `GB_hyper_hash_build.c`, and the entry paths of every op we use; determine whether MATERIALIZE builds the hyper-hash and which knob to use (D-32''); (b) TSan/ASan test: N threads × all ops + iterators on one materialised sparse *and* hypersparse matrix; (c) decision record · 1.5 · T-013 · **gate for D-33 in v0 and D-14 in v1**.
+- **T-016** `[PARTIAL]` `GxB_Context` wrapper + thread budget · 1 · T-012.
+- **T-017** `[PARTIAL]` Packaging: OpenMP detection with actionable errors; dynamic runtime; macOS `libomp`; wheel bundling test with NumPy+PyTorch loaded in the same process; `multiprocessing` guidance · 2 · T-010.
+- **T-018** `[PARTIAL]` JIT-off audit: allow-listed semirings/ops JIT-off vs JIT-on; > 2× gaps get PreJIT or are dropped · 1 · T-013, T-005.
+- **T-019 `[SUPERSEDED]` (new)** CSR view: C shim over `GxB_Iterator` inline accessors (row seek, entry access, Ah lookup), Rust `CsrView` with lifetime tied to the immutable matrix borrow; benchmark row slicing vs iterator FFI vs `GrB_extract` at \|I\| ∈ {1, 10², 10⁴, 10⁶} · 1.5 · T-014.
+- **S-01** `[PARTIAL]` Fork/exec, multi-process, `GxB_atfork_*`, Python `multiprocessing` (fork vs spawn) · 0.5 · T-012.
 
 ### WS2 — Kernel (19–25)
-- **T-020** Generation ids, slot allocator (immediate reuse in v0; retirement-queue-ready) · 1 · T-001.
-- **S-02** Dimension policy (D-10): fixed 2³¹−1 hypersparse vs doubling capacity — traversal (`vxm` on sparse frontiers, `mxm` chains), insert throughput, memory, 32-bit index retention, kernel format choices (`GxB_SPARSITY_STATUS` observed) · 1.5 · T-013, T-005 · decision record.
-- **S-03** Transposes (adjacency + incidence): eager/lazy/none · 1–2 · S-02.
-- **S-05** Binary edges as 2-role incidence vs `Identified` adjacency + side tables: memory, traversal, gather · 2 · T-023, T-026.
-- **T-021** `Relation` (`Structural`, `Identified`), side tables, neighbours/degree/edge lookup · 3 · T-020, S-02, S-03 · oracle differential tests, 50 seeds.
-- **T-022** Vertex delete across relations/incidences; hyperedge cascade policy · 1 · T-021, T-023.
-- **T-023** `HyperRelation` (roles), CRUD, membership queries · 3 · T-020, S-02 · oracle tests.
-- **T-024** Traversal primitives (set frontier `vxm/mxv`, masked BFS, k-hop, reachability, `mxm` chains, type rule of D-06) · 2 · T-021, T-023 · equals oracle; BFS = LAGraph.
-- **T-025** Batch build (COO → build / container) for import and load · 1 · T-021, T-023, T-014.
-- **T-026** Gather operator: result pattern via container view → ids by shift → batched column gathers (vertex/edge properties, multi-edge expansion) → typed row batches · 3 · T-021, T-030 · rows/s benchmark, reported separately from matrix time.
-- **T-027** Small-frontier fast path on the CSR view · 0.5 · T-019, T-024.
-- **T-029** `ExpandRows`: CSR-view slicing for morsels; `GrB_extract A(I,:)` above the measured crossover; unroll to (row, nbr) pairs · 1 · T-019, T-021.
+- **T-020** `[DONE]` Generation ids, slot allocator (immediate reuse in v0; retirement-queue-ready) · 1 · T-001.
+- **S-02** `[DONE]` Dimension policy (D-10): fixed 2³¹−1 hypersparse vs doubling capacity — traversal (`vxm` on sparse frontiers, `mxm` chains), insert throughput, memory, 32-bit index retention, kernel format choices (`GxB_SPARSITY_STATUS` observed) · 1.5 · T-013, T-005 · decision record.
+- **S-03** `[DONE]` Transposes (adjacency + incidence): eager/lazy/none · 1–2 · S-02.
+- **S-05** `[DONE]` Binary edges as 2-role incidence vs `Identified` adjacency + side tables: memory, traversal, gather · 2 · T-023, T-026.
+- **T-021** `[DONE]` `Relation` (`Structural`, `Identified`), side tables, neighbours/degree/edge lookup · 3 · T-020, S-02, S-03 · oracle differential tests, 50 seeds.
+- **T-022** `[PARTIAL]` Vertex delete across relations/incidences; hyperedge cascade policy · 1 · T-021, T-023.
+- **T-023** `[DONE]` `HyperRelation` (roles), CRUD, membership queries · 3 · T-020, S-02 · oracle tests.
+- **T-024** `[PARTIAL]` Traversal primitives (set frontier `vxm/mxv`, masked BFS, k-hop, reachability, `mxm` chains, type rule of D-06) · 2 · T-021, T-023 · equals oracle; BFS = LAGraph.
+- **T-025** `[DONE]` Batch build (COO → build / container) for import and load · 1 · T-021, T-023, T-014.
+- **T-026** `[PARTIAL]` Gather operator: result pattern via container view → ids by shift → batched column gathers (vertex/edge properties, multi-edge expansion) → typed row batches · 3 · T-021, T-030 · rows/s benchmark, reported separately from matrix time.
+- **T-027** `[DONE]` Small-frontier fast path on the CSR view · 0.5 · T-019, T-024.
+- **T-029** `[DONE]` `ExpandRows`: CSR-view slicing for morsels; `GrB_extract A(I,:)` above the measured crossover; unroll to (row, nbr) pairs · 1 · T-019, T-021.
 
 ### WS3 — Properties, v0 subset (4–5)
-- **T-030** `Value`, interner, chunked typed columns with validity bitmaps · 2 · T-020.
-- **T-031** Predicate → mask, vectorised · 1.5 · T-030, T-013.
-- **T-033** Catalog + schema rules (widening, `Any`, staged import) · 1 · T-030. (Indexes T-032 deferred to v1 unless v0 users need them.)
+- **T-030** `[PARTIAL]` `Value`, interner, chunked typed columns with validity bitmaps · 2 · T-020.
+- **T-031** `[PARTIAL]` Predicate → mask, vectorised · 1.5 · T-030, T-013.
+- **T-033** `[PARTIAL]` Catalog + schema rules (widening, `Any`, staged import) · 1 · T-030. (Indexes T-032 deferred to v1 unless v0 users need them.)
 
 ### WS5 — Save/load (5–6)
-- **T-051** Streaming checkpoint writer from container views + columns + generations + catalog; `MANIFEST`; peak-memory test · 2.5 · T-014, T-030.
-- **T-052** Load: container load + column chunks + index rebuild + invariant check; timed at 10⁷ and 10⁸ edges · 1.5 · T-051, T-025.
-- **T-054** `docs/format.md` · 1 · T-051.
+- **T-051** `[PARTIAL]` Streaming checkpoint writer from container views + columns + generations + catalog; `MANIFEST`; peak-memory test · 2.5 · T-014, T-030.
+- **T-052** `[PARTIAL]` Load: container load + column chunks + index rebuild + invariant check; timed at 10⁷ and 10⁸ edges · 1.5 · T-051, T-025.
+- **T-054** `[PARTIAL]` `docs/format.md` · 1 · T-051.
 
 ### WS7 — Analytics (6–8)
-- **T-070** BFS, SSSP (on weight matrices), CC, PageRank, TC, degree stats: LAGraph on live-induced views, native where LAGraph's interface does not fit · 3–4 · T-024, T-072 · ε-equal to LAGraph; within 2× on the same view.
-- **T-071** Hypergraph analytics: hyperdegree, s-components via `H Hᵀ`, clustering coefficient · 2 · T-023.
-- **T-072** Live-induced view: `GrB_extract` on live slots, structural `BOOL` copy, cached until next mutation, result remap. (v1: a long-running analytics job builds its view and then **releases its snapshot**, so it never pins epochs or matrices for its whole runtime — the "long reader" objection to epoch retirement is answered by never holding a snapshot longer than the extract.) · 1 · T-021.
+- **T-070** `[PARTIAL]` BFS, SSSP (on weight matrices), CC, PageRank, TC, degree stats: LAGraph on live-induced views, native where LAGraph's interface does not fit · 3–4 · T-024, T-072 · ε-equal to LAGraph; within 2× on the same view.
+- **T-071** `[DONE]` Hypergraph analytics: hyperdegree, s-components via `H Hᵀ`, clustering coefficient · 2 · T-023.
+- **T-072** `[PARTIAL]` Live-induced view: `GrB_extract` on live slots, structural `BOOL` copy, cached until next mutation, result remap. (v1: a long-running analytics job builds its view and then **releases its snapshot**, so it never pins epochs or matrices for its whole runtime — the "long reader" objection to epoch retirement is answered by never holding a snapshot longer than the extract.) · 1 · T-021.
 
 ### WS8 — Verification, v0 subset (7–9)
-- **T-080** Oracle differential framework (naive reference graph; shared proptest op sequences) · 2 · T-021.
-- **T-082** `Database::check()` invariants (matrix ↔ id maps ↔ side tables ↔ columns; no pending work; generations) · 1.5 · T-021, T-023, T-030.
-- **T-083** Fuzz the checkpoint loader (mutated files must error, never crash) · 1 · T-051.
-- **T-085** Benchmarks + **published memory model** (B/vertex, B/edge per relation kind, with/without transposes, at 10⁶–10⁸) + traversal/gather split per query class · 2 · T-070, T-026.
-- **T-086** Validation: LDBC SNB SF0.1–1; DBLP co-authorship hypergraph (HIF); 20 golden queries via the builder · 2 · T-025, T-024.
-- **T-087** `unsafe` audit (FFI, CSR view), ASan/Miri, `cargo geiger` · 1 · T-019.
+- **T-080** `[DONE]` Oracle differential framework (naive reference graph; shared proptest op sequences) · 2 · T-021.
+- **T-082** `[DONE]` `Database::check()` invariants (matrix ↔ id maps ↔ side tables ↔ columns; no pending work; generations) · 1.5 · T-021, T-023, T-030.
+- **T-083** `[DONE]` Fuzz the checkpoint loader (mutated files must error, never crash) · 1 · T-051.
+- **T-085** `[PARTIAL]` Benchmarks + **published memory model** (B/vertex, B/edge per relation kind, with/without transposes, at 10⁶–10⁸) + traversal/gather split per query class · 2 · T-070, T-026.
+- **T-086** `[PARTIAL]` Validation: LDBC SNB SF0.1–1; DBLP co-authorship hypergraph (HIF); 20 golden queries via the builder · 2 · T-025, T-024.
+- **T-087** `[PARTIAL]` `unsafe` audit (FFI, CSR view), ASan/Miri, `cargo geiger` · 1 · T-019.
 
 ### WS9 — API, Python, docs (7–9)
-- **T-090** `nodus` facade (no GraphBLAS types in the public API; compile-time check) · 2 · T-024, T-030, T-070.
-- **T-091** Import/export: CSV, Parquet, MatrixMarket, HIF; staged validation · 1.5 · T-025, T-090.
-- **T-093** Docs: architecture, data model, memory model, format, API guide, threading/fork guidance · 1.5 · T-090.
-- **T-094** Python package (PyO3/maturin): open/save/load, CRUD, builder, analytics, zero-copy SciPy CSR export of relation/incidence matrices, HIF/HyperNetX import; wheels for the T-003 targets · 3–4 · T-090, T-017.
+- **T-090** `[DONE]` `nodus` facade (no GraphBLAS types in the public API; compile-time check) · 2 · T-024, T-030, T-070.
+- **T-091** `[PARTIAL]` Import/export: CSV, Parquet, MatrixMarket, HIF; staged validation · 1.5 · T-025, T-090.
+- **T-093** `[DONE]` Docs: architecture, data model, memory model, format, API guide, threading/fork guidance · 1.5 · T-090.
+- **T-094** `[PARTIAL]` Python package (PyO3/maturin): open/save/load, CRUD, builder, analytics, zero-copy SciPy CSR export of relation/incidence matrices, HIF/HyperNetX import; wheels for the T-003 targets · 3–4 · T-090, T-017.
 
 ### v0 totals and gates
 - **Effort: ≈ 71–91 focused weeks** (≈ 1.4–1.8 years solo; ≈ 7–9 months for three engineers, before overhead).
@@ -214,7 +216,7 @@ Kept so v0 does not foreclose it. Coarse tasks; effort is indicative only.
 - **Options recorded, not adopted** (decide on v0 measurements): hot row-interleaved store for the 2–4 most-projected properties per label (if gather dominates real workloads); mmap/arena-backed matrices (requires owning every GraphBLAS allocation via 10.4 memory arenas); blocked relations (only if `GrB_wait` proves O(nnz)).
 
 ### II.2 Coarse tasks (indicative effort)
-- **S-04** Fold-policy measurement (wait curves, in-place fold rate, Δ⁺ reads, Δ⁻ recheck; blocked prototype only if needed) · 3.
+- **S-04** `[SUPERSEDED]` Fold-policy measurement (wait curves, in-place fold rate, Δ⁺ reads, Δ⁻ recheck; blocked prototype only if needed) · 3.
 - **WS4** Snapshots, `WriteTxn`, commit pipeline, COW column chunks, epoch retirement, TSan/loom · 13–17.
 - **WS5** Log (3–4), recovery + replay measurement (2), checkpoint policy/truncation (0.5), crash-injection at every fsync/rename (2–3), fuzzing (1.5) · 9–11.
 - **WS6** Relational pipeline (6–8), planner with bound/unbound analysis (4), algebraic operators + bridges (2), reachability operators (2), statistics (2), golden semantics suite (1.5) · 18–20.
