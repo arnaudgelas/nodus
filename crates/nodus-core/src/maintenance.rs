@@ -95,7 +95,61 @@ impl CompactionReport {
     }
 }
 
+/// Holds the levels a background compaction is merging pinned (see
+/// [`crate::level::Level::is_pinned`]) and unpins them on drop.
+pub(crate) struct LevelPins {
+    bools: Vec<Arc<crate::level::Level<bool>>>,
+    ids: Vec<Arc<crate::level::Level<EdgeIdRaw>>>,
+}
+
+impl Drop for LevelPins {
+    fn drop(&mut self) {
+        self.bools.iter().for_each(|l| l.unpin());
+        self.ids.iter().for_each(|l| l.unpin());
+    }
+}
+
 impl Snapshot {
+    /// Pin every level of every multi-level list: the compaction about to be planned against
+    /// this snapshot will merge them, and a `Deferred` backpressure merge on the committing
+    /// thread must not consume them first (it would make the whole plan stale).
+    pub(crate) fn pin_for_compaction(&self) -> LevelPins {
+        let mut pins = LevelPins { bools: Vec::new(), ids: Vec::new() };
+        for rel in self.structural.values() {
+            if rel.levels().len() >= 2 {
+                pins.bools.extend(rel.levels().iter().cloned());
+            }
+        }
+        for rel in self.identified.values() {
+            if rel.levels().len() >= 2 {
+                pins.ids.extend(rel.levels().iter().cloned());
+            }
+        }
+        for h in self.hyper.values() {
+            for role in h.roles() {
+                if let Some(levels) = h.role_levels(role).filter(|l| l.len() >= 2) {
+                    pins.bools.extend(levels.iter().cloned());
+                }
+            }
+        }
+        pins.bools.iter().for_each(|l| l.pin());
+        pins.ids.iter().for_each(|l| l.pin());
+        pins
+    }
+
+    /// The length of the longest level list of any relation (per role for hyper relations):
+    /// what read amplification and `CompactionPolicy::Deferred`'s bound are about.
+    pub fn max_level_count(&self) -> usize {
+        let hyper = self.hyper.values().flat_map(|h| h.roles().filter_map(|r| h.role_levels(r)).map(<[_]>::len));
+        self.structural
+            .values()
+            .map(|r| r.levels().len())
+            .chain(self.identified.values().map(|r| r.levels().len()))
+            .chain(hyper)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Total number of levels across every relation (per role for hyper relations).
     pub fn level_count(&self) -> usize {
         self.structural.values().map(|r| r.levels().len()).sum::<usize>()
@@ -264,6 +318,11 @@ struct CompactorShared {
 }
 
 impl CompactorShared {
+    fn wake(&self) {
+        self.flags.lock().expect("compactor lock poisoned").1 = true;
+        self.cv.notify_one();
+    }
+
     fn stats(&self) -> CompactorStats {
         CompactorStats {
             runs: self.runs.load(Ordering::Relaxed),
@@ -271,6 +330,17 @@ impl CompactorShared {
             merges_stale: self.stale.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// A handle that wakes a [`Compactor`] (see [`Compactor::waker`]).
+#[derive(Clone)]
+pub struct CompactorWaker(Arc<CompactorShared>);
+
+impl CompactorWaker {
+    /// Ask the compactor for a pass now. Cheap; idempotent while a pass is pending.
+    pub fn wake(&self) {
+        self.0.wake();
     }
 }
 
@@ -329,8 +399,13 @@ impl Compactor {
 
     /// Ask for a pass now instead of waiting out the interval.
     pub fn wake(&self) {
-        self.shared.flags.lock().expect("compactor lock poisoned").1 = true;
-        self.shared.cv.notify_one();
+        self.shared.wake();
+    }
+
+    /// A cloneable handle that can [`CompactorWaker::wake`] this compactor from another
+    /// thread (it does not keep the thread alive).
+    pub fn waker(&self) -> CompactorWaker {
+        CompactorWaker(Arc::clone(&self.shared))
     }
 
     /// Counters so far.
@@ -369,7 +444,27 @@ pub fn compact_pass(
     swap_if_current: impl Fn(&Arc<Snapshot>, Arc<Snapshot>) -> bool,
     policy: CompactionPolicy,
 ) -> Result<CompactionReport> {
-    let base = read();
+    compact_pass_gated(|| (), read, swap_if_current, policy)
+}
+
+/// [`compact_pass`] with a `gate`: a guard-returning closure called around reading and pinning the
+/// base snapshot, so a database whose commits hold the same gate from their read to their swap
+/// can guarantee no commit is mid-flight (past its pin check) when the base is pinned.
+/// The gate is also held across each apply-and-swap attempt; `swap_if_current` must not take it.
+pub fn compact_pass_gated<G>(
+    gate: impl Fn() -> G,
+    read: impl Fn() -> Arc<Snapshot>,
+    swap_if_current: impl Fn(&Arc<Snapshot>, Arc<Snapshot>) -> bool,
+    policy: CompactionPolicy,
+) -> Result<CompactionReport> {
+    // Keep foreground backpressure merges off the inputs while we merge them. Read and pin
+    // under the gate so no commit can be between its pin check and its swap.
+    let (base, _pins) = {
+        let _g = gate();
+        let base = read();
+        let pins = base.pin_for_compaction();
+        (base, pins)
+    };
     let plan = base.plan_compaction(policy)?;
     drop(base);
     let mut report = CompactionReport { merges_planned: plan.merge_count() as u32, ..Default::default() };
@@ -380,6 +475,9 @@ pub fn compact_pass(
         return Ok(report);
     }
     for _ in 0..8 {
+        // Read, apply and swap under the gate: apply is cheap (O(levels + allocator size)),
+        // and holding it keeps a commit from landing in between and discarding the result.
+        let _g = gate();
         let cur = read();
         let Some((next, mut r)) = cur.apply_compaction(&plan) else {
             report.levels_before = cur.level_count() as u32;
@@ -396,4 +494,101 @@ pub fn compact_pass(
     }
     report.merges_stale = report.merges_planned;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::Database;
+    use crate::{Context, StructuralRelation};
+
+    fn db_with_base(max_levels: usize, vertices: usize) -> (Database, Vec<crate::id::VertexId>) {
+        let db = Database::with_policy(CompactionPolicy::deferred(max_levels));
+        let ctx = Context::new();
+        let mut ids = Vec::new();
+        db.commit(|w| {
+            w.insert_structural("s", StructuralRelation::new(&ctx).unwrap())?;
+            for _ in 0..vertices {
+                ids.push(w.vertex_allocator_mut().allocate_id());
+            }
+            let verts = w.vertex_allocator().clone();
+            let s = w.structural_mut("s").unwrap();
+            for i in 0..vertices {
+                s.add_edge(&verts, ids[i], ids[(i + 1) % vertices]).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        (db, ids)
+    }
+
+    fn add_edge(db: &Database, a: crate::id::VertexId, b: crate::id::VertexId) {
+        db.commit(|w| {
+            let verts = w.vertex_allocator().clone();
+            w.structural_mut("s").unwrap().add_edge(&verts, a, b).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn deferred_backpressure_leaves_a_dominant_base_alone() {
+        let (db, ids) = db_with_base(3, 200);
+        let base = Arc::clone(&db.read().structural("s").unwrap().levels()[0]);
+        for i in 0..20 {
+            add_edge(&db, ids[i], ids[(i + 7) % 200]);
+        }
+        let snap = db.read();
+        let levels = snap.structural("s").unwrap().levels();
+        assert!(levels.len() <= 3, "the bound holds: {}", levels.len());
+        assert!(Arc::ptr_eq(levels.last().unwrap(), &base), "the big base was never rewritten on the commit path");
+    }
+
+    #[test]
+    fn levels_a_compaction_has_pinned_survive_backpressure_and_the_plan_applies() {
+        let (db, ids) = db_with_base(3, 200);
+        for i in 0..2 {
+            add_edge(&db, ids[i], ids[i + 5]);
+        }
+        let base_snapshot = db.read();
+        let pinned: Vec<_> = base_snapshot.structural("s").unwrap().levels().to_vec();
+        assert!(pinned.len() >= 2);
+        let pins = base_snapshot.pin_for_compaction();
+        assert!(pinned.iter().all(|l| l.is_pinned()));
+        let plan = base_snapshot.plan_compaction(CompactionPolicy::EveryCommit).unwrap();
+        // Commits land while the "compactor" holds its plan: far more than max_levels of them.
+        for i in 0..12 {
+            add_edge(&db, ids[i], ids[(i + 11) % 200]);
+        }
+        let cur = db.read();
+        let levels = cur.structural("s").unwrap().levels();
+        let tail = &levels[levels.len() - pinned.len()..];
+        assert!(tail.iter().zip(&pinned).all(|(a, b)| Arc::ptr_eq(a, b)), "pinned inputs were not consumed by backpressure");
+        let (next, report) = cur.apply_compaction(&plan).expect("a pinned plan is not stale");
+        assert_eq!((report.merges_applied, report.merges_stale), (1, 0));
+        // Same logical content, fewer levels.
+        assert!(next.structural("s").unwrap().levels().len() < levels.len());
+        assert_eq!(next.structural("s").unwrap().entries(), cur.structural("s").unwrap().entries());
+        drop(pins);
+        assert!(pinned.iter().all(|l| !l.is_pinned()));
+    }
+
+    #[test]
+    fn a_concurrent_compactor_and_writer_lose_no_compaction_and_no_edge() {
+        let (db, ids) = db_with_base(4, 300);
+        let db = Arc::new(db);
+        let compactor = db.spawn_compactor(CompactionPolicy::EveryCommit, Duration::from_millis(1));
+        for i in 0..150 {
+            add_edge(&db, ids[i % 300], ids[(i * 7 + 3) % 300]);
+        }
+        let stats = compactor.stop();
+        assert_eq!(stats.errors, 0);
+        db.compact().unwrap();
+        let mut expected: std::collections::BTreeSet<(u64, u64)> = (0..300u64).map(|i| (i, (i + 1) % 300)).collect();
+        expected.extend((0..150u64).map(|i| (i % 300, (i * 7 + 3) % 300)));
+        let snap = db.read();
+        let got = snap.structural("s").unwrap().entries();
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(snap.structural("s").unwrap().levels().len(), 1);
+    }
 }

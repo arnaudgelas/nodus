@@ -66,7 +66,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use graphblas::Context;
@@ -75,7 +77,7 @@ use crate::columns::Column;
 use crate::hyper_relation::{HyperRelation, HyperRelationError, PublishedHyperRelation, WorkingHyperRelation};
 use crate::id::{EdgeSlotAllocator, SlotReusePolicy, VertexSlotAllocator};
 use crate::level::CompactionPolicy;
-use crate::maintenance::{compact_pass, CompactionReport, Compactor, SnapshotRegistry};
+use crate::maintenance::{compact_pass_gated, CompactionReport, Compactor, CompactorWaker, SnapshotRegistry};
 use crate::relation::{
     CommitStats, IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation,
     RelationError, StructuralRelation, WorkingIdentifiedRelation, WorkingStructuralRelation,
@@ -556,6 +558,18 @@ pub struct Database {
     /// Weak references to every snapshot this database published: the reader-pinning ledger
     /// epoch retirement consults. Writer-side only; reads never touch it.
     registry: SnapshotRegistry,
+    /// Held by a commit from the moment it reads the current snapshot until it has swapped
+    /// its result in, and by a compaction while it reads-and-pins its base and while it
+    /// compare-and-swaps its result. A compaction can therefore never land inside a commit's
+    /// read-to-swap window (where the commit's swap would silently discard it, and where a
+    /// commit already past its pin check could consume the compaction's inputs).
+    commit_gate: Mutex<()>,
+    /// Compactions waiting for `commit_gate`. A std mutex is not fair, so a writer committing in a
+    /// loop would starve a compactor; commits yield while this is non-zero.
+    gate_waiters: std::sync::atomic::AtomicU32,
+    /// Set by [`Database::spawn_compactor_on_commit`]: poked after a commit leaves a level
+    /// list longer than half of `Deferred`'s `max_levels`.
+    compactor_waker: Mutex<Option<CompactorWaker>>,
 }
 
 impl Default for Database {
@@ -582,6 +596,9 @@ impl Database {
             policy: Mutex::new(policy),
             slot_reuse: Mutex::new(SlotReusePolicy::Immediate),
             registry,
+            commit_gate: Mutex::new(()),
+            gate_waiters: std::sync::atomic::AtomicU32::new(0),
+            compactor_waker: Mutex::new(None),
         }
     }
 
@@ -687,6 +704,10 @@ impl Database {
         F: FnOnce(&mut WorkingSnapshot) -> Result<()>,
     {
         let mut stats = CommitStats::default();
+        while self.gate_waiters.load(Ordering::Acquire) > 0 {
+            thread::yield_now();
+        }
+        let _gate = self.commit_gate.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.read();
         let mut working = current.to_working();
         drop(current);
@@ -697,8 +718,20 @@ impl Database {
         mutate(&mut working)?;
         let published = Arc::new(working.publish_with_policy(&self.ctx, &mut stats, policy)?);
         self.registry.register(&published);
+        let max_list = published.max_level_count();
         let mut guard = self.current.lock().expect("snapshot lock poisoned");
         *guard = published;
+        drop(guard);
+        // Wake-on-commit: under `Deferred`, nudge the compactor once a list passes half of the
+        // backpressure bound, so it works before commits have to pay for it. A level count, not
+        // a count of pending changes (design section 2, guardrail 2).
+        if let CompactionPolicy::Deferred { max_levels } = policy {
+            if max_list > max_levels.max(2) / 2 {
+                if let Some(w) = self.compactor_waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    w.wake();
+                }
+            }
+        }
         Ok(stats)
     }
 
@@ -711,7 +744,8 @@ impl Database {
     ///
     /// `CompactionPolicy::EveryCommit` here means *full compaction* of every multi-level list.
     pub fn compact_with(&self, policy: CompactionPolicy) -> Result<CompactionReport> {
-        compact_pass(
+        compact_pass_gated(
+            || self.lock_gate_for_compaction(),
             || self.read(),
             |expected, next| {
                 let mut guard = self.current.lock().expect("snapshot lock poisoned");
@@ -727,6 +761,14 @@ impl Database {
         )
     }
 
+    /// Take `commit_gate` ahead of any commit that has not started yet.
+    fn lock_gate_for_compaction(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate_waiters.fetch_add(1, Ordering::AcqRel);
+        let guard = self.commit_gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.gate_waiters.fetch_sub(1, Ordering::AcqRel);
+        guard
+    }
+
     /// Full compaction of every relation: [`Self::compact_with`]`(EveryCommit)`.
     pub fn compact(&self) -> Result<CompactionReport> {
         self.compact_with(CompactionPolicy::EveryCommit)
@@ -739,6 +781,17 @@ impl Database {
     pub fn spawn_compactor(self: &Arc<Self>, policy: CompactionPolicy, interval: Duration) -> Compactor {
         let weak = Arc::downgrade(self);
         Compactor::spawn(interval, move || weak.upgrade().map(|db| db.compact_with(policy)))
+    }
+
+    /// [`Self::spawn_compactor`], plus **wake-on-commit**: under [`CompactionPolicy::Deferred`], a
+    /// commit that leaves any level list longer than `max_levels / 2` wakes the compactor
+    /// immediately instead of waiting out `interval` (which can then be long, as a safety
+    /// net). Registers the compactor with this database (one at a time; a later call replaces
+    /// the earlier registration, which then runs on its interval only).
+    pub fn spawn_compactor_on_commit(self: &Arc<Self>, policy: CompactionPolicy, interval: Duration) -> Compactor {
+        let compactor = self.spawn_compactor(policy, interval);
+        *self.compactor_waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(compactor.waker());
+        compactor
     }
 }
 
@@ -3679,23 +3732,44 @@ mod tests {
             "[timing/tiered/identified] single-edge REMOVE commit (no merge; 3 levels after): total={del_total:?} level-build+copy+side-tables(rust_build)={:?} container_load={:?} ({:.3}% of total)",
             del_stats.rust_build, del_stats.container_load, pct(del_stats.container_load, del_total)
         );
-        // Resamples (only if the first sample fails the ratio): same kind of commit on a fresh
-        // vertex pair; a delete resample first adds the edge it then deletes.
-        let next = std::cell::Cell::new(2usize);
-        let fresh = || {
-            next.set(next.get() + 1);
-            ids[next.get()]
-        };
-        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit", || {
-            let (t, st, _) = commit_add(fresh());
-            (st.container_load, t)
-        });
-        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit", || {
-            let b2 = fresh();
-            let (_, _, id) = commit_add(b2);
-            let (t, st) = commit_del(b2, id);
-            (st.container_load, t)
-        });
+        // **The copy-on-write claim, asserted structurally.** Wall time is not the evidence: it
+        // is noise under load (the old container-load-share assertion flaked, and a copy of the
+        // tables is only *slower*, which a ratio cannot tell from a busy machine). What a
+        // single-edge commit must do is allocate exactly the nodes on the path to the edge it
+        // changed and share every other node with the snapshot it came from. So count, in each
+        // direction, the chunk and per-source list-map allocations the new tables do *not* share
+        // with the previous snapshot's (`Arc::ptr_eq`), against the thousands of nodes the
+        // tables hold: an O(edges) (or O(vertices)) copy would make these counts huge, and
+        // cannot be mistaken for a slow run because the counts do not depend on time.
+        let tables_prev = pinned_previous.identified("big").unwrap().tables();
+        let tables_add_c = after_add.identified("big").unwrap().tables();
+        let tables_del_c = after_del.identified("big").unwrap().tables();
+        let total_chunks = tables_prev.by_st.chunk_sharing(&tables_prev.by_st).0;
+        let total_lists = tables_prev.by_st.list_sharing(&tables_prev.by_st).0;
+        assert!(total_chunks >= 16 && total_lists >= (vertices as usize) / 2, "the table is big enough that a full copy would be visible");
+        assert!(!Arc::ptr_eq(tables_prev, tables_add_c), "the commit derived new tables");
+        // ADD (a -> b): one chunk and one list map in each direction are new; all else is shared.
+        for (what, new, old) in [("by_st", &tables_add_c.by_st, &tables_prev.by_st), ("by_ts", &tables_add_c.by_ts, &tables_prev.by_ts)] {
+            let (cs, cu) = new.chunk_sharing(old);
+            let (ls, lu) = new.list_sharing(old);
+            assert_eq!(cu, 1, "ADD {what}: exactly the touched chunk is reallocated ({cs} shared)");
+            assert_eq!(lu, 1, "ADD {what}: exactly the touched source's list map is reallocated ({ls} shared)");
+        }
+        // REMOVE (the same edge): at most the same one chunk and list map per direction.
+        for (what, new, old) in [("by_st", &tables_del_c.by_st, &tables_add_c.by_st), ("by_ts", &tables_del_c.by_ts, &tables_add_c.by_ts)] {
+            let (_, cu) = new.chunk_sharing(old);
+            let (_, lu) = new.list_sharing(old);
+            assert!(cu <= 1, "REMOVE {what}: at most the touched chunk is reallocated, got {cu}");
+            assert!(lu <= 1, "REMOVE {what}: at most the touched list map is reallocated, got {lu}");
+        }
+        // The derivation measured directly (`with_changes` on the published tables, run above):
+        // same sharing, independent of the commit around it.
+        let derived_check = tables_before.with_changes(&std::collections::BTreeMap::new(), &adds);
+        for (new, old) in [(&derived_check.by_st, &tables_before.by_st), (&derived_check.by_ts, &tables_before.by_ts)] {
+            assert_eq!(new.chunk_sharing(old).1, 1);
+            assert_eq!(new.list_sharing(old).1, 1);
+        }
+        assert_eq!(tables_add_c.by_st.list(a_idx, b_idx), &[added]);
     }
 
     // ---------------------------------------------------------------------------------

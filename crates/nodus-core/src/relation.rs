@@ -863,6 +863,36 @@ impl Table {
         self.chunks.get(&Self::chunk_key(outer))
     }
 
+    /// Structural sharing against `other` (tests): `(shared, unshared)` chunk `Arc`s of `self`,
+    /// counting a chunk as shared only if `other` holds the very same allocation under the
+    /// same key. A chunk key `other` lacks is unshared.
+    #[cfg(test)]
+    pub(crate) fn chunk_sharing(&self, other: &Table) -> (usize, usize) {
+        let shared = self
+            .chunks
+            .iter()
+            .filter(|(k, c)| other.chunks.get(k).is_some_and(|o| Arc::ptr_eq(c, o)))
+            .count();
+        (shared, self.chunks.len() - shared)
+    }
+
+    /// Structural sharing against `other` (tests): `(shared, unshared)` per-outer-key list
+    /// maps of `self`, shared only if `other` holds the same `Arc<Lists>` for that key.
+    #[cfg(test)]
+    pub(crate) fn list_sharing(&self, other: &Table) -> (usize, usize) {
+        let (mut shared, mut unshared) = (0, 0);
+        for chunk in self.chunks.values() {
+            for (&outer, lists) in chunk.iter() {
+                if other.lists_arc(outer).is_some_and(|o| Arc::ptr_eq(lists, o)) {
+                    shared += 1;
+                } else {
+                    unshared += 1;
+                }
+            }
+        }
+        (shared, unshared)
+    }
+
     /// Every outer key present, in unspecified order.
     #[cfg(test)]
     pub(crate) fn outer_keys(&self) -> Vec<u64> {

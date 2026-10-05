@@ -138,6 +138,11 @@ pub struct Level<V: LevelValue = bool> {
     /// How many times a transpose build ran for this level (0 or 1 by construction;
     /// [`Self::transpose_build_count`] lets a concurrency test assert exactly that).
     transpose_builds: std::sync::atomic::AtomicU32,
+    /// How many in-flight background compactions have this level as a planned merge input
+    /// (see [`Self::pin`]). Purely advisory: only [`CompactionPolicy::Deferred`]'s
+    /// backpressure reads it, to keep foreground merges off levels a compactor is already
+    /// merging (which would make that merge stale). Never affects reads or content.
+    pins: std::sync::atomic::AtomicU32,
 }
 
 /// Process-wide opt-out for the per-level transpose cache (D-08). Default: enabled. When
@@ -245,6 +250,22 @@ impl<V: LevelValue> Level<V> {
         self.adds_nnz() + self.tomb_nnz()
     }
 
+    /// Mark this level as the input of an in-flight background merge (counted; pair with
+    /// [`Self::unpin`]). See [`CompactionPolicy::next_merge_frozen`].
+    pub(crate) fn pin(&self) {
+        self.pins.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Undo one [`Self::pin`].
+    pub(crate) fn unpin(&self) {
+        self.pins.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Whether a background merge currently has this level as a planned input.
+    pub fn is_pinned(&self) -> bool {
+        self.pins.load(Ordering::Acquire) > 0
+    }
+
     /// Adopt an already-published matrix as a tombstone-free level (tests and tooling; no
     /// commit path uses this -- every level a commit produces comes from [`Self::from_arenas`]).
     pub fn from_published(adds: PublishedMatrix<V>, epoch: u64, nrows: u64, ncols: u64) -> Self {
@@ -257,6 +278,7 @@ impl<V: LevelValue> Level<V> {
             transpose: OnceLock::new(),
             transpose_build: Mutex::new(()),
             transpose_builds: std::sync::atomic::AtomicU32::new(0),
+            pins: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -301,6 +323,7 @@ impl<V: LevelValue> Level<V> {
             transpose: OnceLock::new(),
             transpose_build: Mutex::new(()),
             transpose_builds: std::sync::atomic::AtomicU32::new(0),
+            pins: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -669,6 +692,56 @@ impl<'a, V: LevelValue> RowSource<'a, V> {
         }
     }
 
+    /// The first row `>= from` that may hold entries, or `u64::MAX` if there is none. Rows
+    /// skipped are certainly empty; the returned row is non-empty for sparse/Rust sources and
+    /// merely *present* for a hypersparse arena. Lets [`merge_levels`] jump over empty rows
+    /// instead of paying the per-row cursor setup `nrows` times.
+    fn next_present_row(&self, from: u64) -> u64 {
+        match self {
+            RowSource::Rust { ap, .. } => {
+                let mut r = from as usize;
+                while r + 1 < ap.len() {
+                    if ap[r] != ap[r + 1] {
+                        return r as u64;
+                    }
+                    r += 1;
+                }
+                u64::MAX
+            }
+            RowSource::Arena(arena) => {
+                let ap = arena.ap();
+                match arena.ah() {
+                    None => {
+                        let mut r = from as usize;
+                        while r + 1 < ap.len() {
+                            if ap.get_u64(r) != ap.get_u64(r + 1) {
+                                return r as u64;
+                            }
+                            r += 1;
+                        }
+                        u64::MAX
+                    }
+                    Some(ah) => {
+                        let (mut lo, mut hi) = (0usize, ah.len());
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            if ah.get_u64(mid) < from {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        if lo < ah.len() {
+                            ah.get_u64(lo)
+                        } else {
+                            u64::MAX
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[inline]
     fn col(&self, k: usize) -> u64 {
         match self {
@@ -900,7 +973,30 @@ pub fn merge_levels<V: LevelValue>(
     let mut add_cur: Vec<(usize, usize)> = vec![(0, 0); k];
     let mut tomb_cur: Vec<(usize, usize)> = vec![(0, 0); k];
 
-    for r in 0..nrows {
+    // Only rows some input mentions need the k-way merge; the rest copy the running offsets.
+    // `next[j]` caches each source's next present row (adds of input i at 2i, tombstones at
+    // 2i+1), recomputed only once the merge has passed it, so the scan is O(nrows) per source
+    // in a tight loop rather than k cursor setups per row.
+    let mut next: Vec<u64> = vec![0; 2 * k];
+    let mut r = 0u64;
+    while r < nrows {
+        let mut m = u64::MAX;
+        for (i, input) in inputs.iter().enumerate() {
+            if next[2 * i] < r {
+                next[2 * i] = input.adds.next_present_row(r);
+            }
+            if next[2 * i + 1] < r {
+                next[2 * i + 1] = input.tombstones.next_present_row(r);
+            }
+            m = m.min(next[2 * i]).min(next[2 * i + 1]);
+        }
+        if m >= nrows {
+            break;
+        }
+        let gap = (m - r) as usize;
+        adds_ap.resize(adds_ap.len() + gap, adds_ai.len() as u64);
+        tomb_ap.resize(tomb_ap.len() + gap, tomb_ai.len() as u64);
+        r = m;
         for (i, input) in inputs.iter().enumerate() {
             add_cur[i] = input.adds.row_range(r);
             tomb_cur[i] = input.tombstones.row_range(r);
@@ -916,7 +1012,10 @@ pub fn merge_levels<V: LevelValue>(
         );
         adds_ap.push(adds_ai.len() as u64);
         tomb_ap.push(tomb_ai.len() as u64);
+        r += 1;
     }
+    adds_ap.resize(nrows as usize + 1, adds_ai.len() as u64);
+    tomb_ap.resize(nrows as usize + 1, tomb_ai.len() as u64);
 
     LevelCsr {
         nrows,
@@ -1095,13 +1194,40 @@ pub enum CompactionPolicy {
     ///
     /// `max_levels` is **backpressure over the level count** (guardrail 2: a count of levels,
     /// never of pending changes): if a commit would leave a relation with more than
-    /// `max_levels` levels, that commit merges the whole list (the `EveryCommit` behaviour),
-    /// so read amplification and per-level memory stay bounded even if the compactor stalls.
+    /// `max_levels` levels, that commit merges the newest levels -- the two newest plus every
+    /// following level that is not more than twice the run so far -- and repeats until the
+    /// list is back at `max_levels`. A dominant base level is therefore left to the compactor
+    /// unless nothing else brings the list under the bound (then the whole list merges, the
+    /// `EveryCommit` behaviour), so read amplification and per-level memory stay bounded even
+    /// if the compactor stalls, and a commit pays O(changes) rather than O(relation) while it
+    /// runs. Levels a running compaction has claimed are additionally never touched
+    /// ([`CompactionPolicy::next_merge_frozen`]).
     /// `max_levels >= 2`; see [`Self::deferred`].
     Deferred {
         /// Level count above which a commit falls back to a foreground full merge.
         max_levels: usize,
     },
+}
+
+/// How far a [`CompactionPolicy::Deferred`] backpressure merge reaches (exclusive end of the run
+/// starting at the newest level; `sizes.len() >= 2`). The run always takes the two newest
+/// levels and keeps extending while the next older level is at most `DEFERRED_BAND` times the
+/// run so far, so a level that dwarfs the run -- the relation's big base -- is left for the
+/// background compactor instead of being rewritten on the committing thread. The loop in
+/// [`WorkingLevels::publish`] repeats until the list is back at `max_levels`, so the bound
+/// still holds; it only degenerates to a full merge when the list is genuinely geometric
+/// enough that nothing else brings it back under the bound.
+const DEFERRED_BAND: u64 = 2;
+
+fn deferred_run_end(sizes: &[u64]) -> usize {
+    debug_assert!(sizes.len() >= 2);
+    let mut end = 2;
+    let mut acc = sizes[0].saturating_add(sizes[1]);
+    while end < sizes.len() && sizes[end] <= DEFERRED_BAND.saturating_mul(acc.max(1)) {
+        acc = acc.saturating_add(sizes[end]);
+        end += 1;
+    }
+    end
 }
 
 impl CompactionPolicy {
@@ -1120,13 +1246,37 @@ impl CompactionPolicy {
         CompactionPolicy::Deferred { max_levels }
     }
 
+    /// [`Self::next_merge`] when the oldest `frozen_tail` levels are inputs of an in-flight
+    /// background merge and must not be touched by this commit (merging them would make that
+    /// merge stale and waste it). Only [`CompactionPolicy::Deferred`] honours the freeze: its
+    /// backpressure then merges just the newer levels (cheap: O(changes), not O(relation)),
+    /// leaving the big base to the compactor. If fewer than two unfrozen levels exist there
+    /// is nothing cheap to merge and the commit proceeds without a merge; the list is allowed
+    /// to exceed `max_levels` for as long as the compactor holds its inputs. With
+    /// `frozen_tail == 0` this is exactly [`Self::next_merge`].
+    pub fn next_merge_frozen(&self, sizes: &[u64], frozen_tail: usize) -> Option<std::ops::Range<usize>> {
+        match *self {
+            CompactionPolicy::Deferred { max_levels } if frozen_tail > 0 => {
+                let free = sizes.len().saturating_sub(frozen_tail);
+                if sizes.len() > max_levels.max(2) && free >= 2 {
+                    Some(0..deferred_run_end(&sizes[..free]))
+                } else {
+                    None
+                }
+            }
+            _ => self.next_merge(sizes),
+        }
+    }
+
     /// Given the sizes of a relation's levels, **newest first**, the index range of the run
     /// to merge next, or `None` if the list is stable under this policy. Pure function of the
     /// sizes; the caller loops until `None` (see [`WorkingLevels::publish`]).
     pub fn next_merge(&self, sizes: &[u64]) -> Option<std::ops::Range<usize>> {
         match *self {
             CompactionPolicy::EveryCommit => (sizes.len() >= 2).then_some(0..sizes.len()),
-            CompactionPolicy::Deferred { max_levels } => (sizes.len() > max_levels.max(2)).then_some(0..sizes.len()),
+            CompactionPolicy::Deferred { max_levels } => {
+                (sizes.len() > max_levels.max(2)).then(|| 0..deferred_run_end(sizes))
+            }
             CompactionPolicy::SizeTiered { fanout, min_levels } => {
                 let min_levels = min_levels.max(2);
                 for i in 0..sizes.len() {
@@ -1468,9 +1618,16 @@ impl<V: LevelValue> WorkingLevels<V> {
         list.push(Pending::Csr(incoming));
         list.extend(self.base.into_iter().map(Pending::Published));
 
+        // The oldest levels a background compactor is merging right now stay out of any
+        // foreground merge (Deferred backpressure only; see `next_merge_frozen`).
+        let frozen_tail = if matches!(policy, CompactionPolicy::Deferred { .. }) {
+            list.iter().rev().take_while(|p| matches!(p, Pending::Published(l) if l.is_pinned())).count()
+        } else {
+            0
+        };
         loop {
             let sizes: Vec<u64> = list.iter().map(Pending::size).collect();
-            let Some(run) = policy.next_merge(&sizes) else {
+            let Some(run) = policy.next_merge_frozen(&sizes, frozen_tail) else {
                 break;
             };
             let older_levels_remain = run.end < list.len();
@@ -1899,6 +2056,53 @@ mod tests {
             let expected_tombs: Vec<(u64, u64)> = oracle.iter().filter(|(_, &a)| !a).map(|(&p, _)| p).collect();
             assert_eq!(merged_partial.tomb_pairs(), expected_tombs, "seed {seed}");
             assert_eq!(merged_partial.adds_pairs(), expected, "seed {seed}");
+        }
+    }
+
+    /// The empty-row skipping in `merge_levels` (jumping `next_present_row` over rows no input
+    /// mentions) against the same oracle, on *sparse* levels in a large dimension -- mostly
+    /// empty rows, first/last row hits, inputs mixing Rust CSRs and published arenas -- so every
+    /// gap-fill and tail-fill path runs.
+    #[test]
+    fn merge_skipping_empty_rows_matches_newest_wins_oracle_on_sparse_levels() {
+        for seed in 0..40u64 {
+            let mut rng = Lcg(0x5EED ^ seed);
+            let dim = 2000 + rng.next() % 3000;
+            let nlevels = 1 + (rng.next() % 6) as usize;
+            let mut levels: Vec<LevelCsr<bool>> = Vec::new();
+            let mut oracle: BTreeMap<(u64, u64), bool> = BTreeMap::new();
+            for epoch in 0..nlevels as u64 {
+                let mut writes: BTreeMap<(u64, u64), Option<bool>> = BTreeMap::new();
+                for _ in 0..(rng.next() % 12) {
+                    let r = match rng.next() % 6 {
+                        0 => 0,
+                        1 => dim - 1,
+                        _ => rng.next() % dim,
+                    };
+                    let c = rng.next() % dim;
+                    writes.insert((r, c), (!rng.next().is_multiple_of(4)).then_some(true));
+                }
+                for (&p, &a) in &writes {
+                    oracle.insert(p, a.is_some());
+                }
+                levels.push(LevelCsr::from_sorted_writes(dim, dim, epoch, writes));
+            }
+            let published: Vec<Level<bool>> = levels.iter().map(|l| Level::from_csr(l).unwrap()).collect();
+            // Alternate Rust-CSR and published-arena inputs.
+            let newest_first: Vec<LevelInput<'_, bool>> = (0..nlevels)
+                .rev()
+                .map(|i| if i % 2 == 0 { LevelInput::from_csr(&levels[i]) } else { LevelInput::from_level(&published[i]) })
+                .collect();
+            let expected: Vec<(u64, u64)> = oracle.iter().filter(|(_, &a)| a).map(|(&p, _)| p).collect();
+            let expected_tombs: Vec<(u64, u64)> = oracle.iter().filter(|(_, &a)| !a).map(|(&p, _)| p).collect();
+            let full = merge_levels(&newest_first, dim, dim, 9, false);
+            assert_eq!(full.adds_ap.len() as u64, dim + 1);
+            assert_eq!(full.adds_pairs(), expected, "seed {seed}");
+            assert_eq!(full.tomb_nnz(), 0, "seed {seed}");
+            let partial = merge_levels(&newest_first, dim, dim, 9, true);
+            assert_eq!(partial.tomb_ap.len() as u64, dim + 1);
+            assert_eq!(partial.adds_pairs(), expected, "seed {seed}");
+            assert_eq!(partial.tomb_pairs(), expected_tombs, "seed {seed}");
         }
     }
 
