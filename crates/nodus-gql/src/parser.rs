@@ -3,16 +3,20 @@
 
 use crate::ast::*;
 use crate::error::{syntax, GqlError, Result};
+use crate::expr::{self, BinOp, Expr};
 use crate::lexer::{lex, Token};
+use crate::shape::{self, Return};
 
 struct Parser {
     toks: Vec<(Token, usize)>,
     i: usize,
+    /// `WHERE` conjuncts that are not engine predicates (see [`crate::shape`]).
+    residual: Vec<Expr>,
 }
 
 /// Parse query text into an AST.
 pub fn parse(src: &str) -> Result<Query> {
-    let mut p = Parser { toks: lex(src)?, i: 0 };
+    let mut p = Parser { toks: lex(src)?, i: 0, residual: Vec::new() };
     let q = p.query()?;
     if p.peek() != &Token::Eof {
         return syntax(p.pos(), format!("unexpected trailing {:?}", p.peek()));
@@ -23,9 +27,6 @@ pub fn parse(src: &str) -> Result<Query> {
 impl Parser {
     fn peek(&self) -> &Token {
         &self.toks[self.i].0
-    }
-    fn peek_at(&self, n: usize) -> &Token {
-        &self.toks[(self.i + n).min(self.toks.len() - 1)].0
     }
     fn pos(&self) -> usize {
         self.toks[self.i].1
@@ -106,6 +107,7 @@ impl Parser {
             limit: None,
             call: None,
             unions: Vec::new(),
+            shape: None,
         };
         if !self.is_kw("CALL") {
             self.expect_kw("MATCH")?;
@@ -116,20 +118,36 @@ impl Parser {
                 self.bump();
                 self.expect_kw("MATCH")?;
                 let patterns = self.patterns()?;
+                let before = self.residual.len();
                 let predicates = self.where_clause()?;
+                if self.residual.len() != before {
+                    return Err(GqlError::Unsupported(
+                        "OPTIONAL MATCH ... WHERE accepts only `var.col <op> literal` and `var.col IS [NOT] NULL`; \
+                         put expression conditions in the first WHERE"
+                            .into(),
+                    ));
+                }
                 q.optionals.push(OptionalClause { patterns, predicates });
             }
         }
         if self.is_kw("CALL") {
+            if !self.residual.is_empty() {
+                return Err(GqlError::Unsupported("an expression WHERE before CALL".into()));
+            }
             q.call = Some(self.call()?);
             return Ok(q);
         }
         self.expect_kw("RETURN")?;
-        q.returns.push(self.return_item()?);
-        while self.eat(&Token::Comma) {
-            q.returns.push(self.return_item()?);
+        let mut i = self.i;
+        let filters = std::mem::take(&mut self.residual);
+        match shape::parse_return(&self.toks, &mut i, filters)? {
+            Return::Plain { returns, limit } => {
+                q.returns = returns;
+                q.limit = limit;
+            }
+            Return::Shaped(sh) => q.shape = Some(sh),
         }
-        q.limit = if self.eat_kw("LIMIT") { Some(self.uint("a row count")?) } else { None };
+        self.i = i;
         Ok(q)
     }
 
@@ -141,12 +159,21 @@ impl Parser {
         Ok(patterns)
     }
 
+    /// `WHERE expr`: each top-level `AND` conjunct of the form `var.col <op> literal` or
+    /// `var.col IS [NOT] NULL` is an engine [`Predicate`]; the rest are residual expressions.
     fn where_clause(&mut self) -> Result<Vec<Predicate>> {
         let mut predicates = Vec::new();
-        if self.eat_kw("WHERE") {
-            predicates.push(self.predicate()?);
-            while self.eat_kw("AND") {
-                predicates.push(self.predicate()?);
+        if self.is_kw("WHERE") {
+            let pos = self.pos();
+            self.bump();
+            let mut i = self.i;
+            let e = expr::parse(&self.toks, &mut i)?;
+            self.i = i;
+            for c in e.conjuncts() {
+                match engine_predicate(&c, pos) {
+                    Some(p) => predicates.push(p),
+                    None => self.residual.push(c),
+                }
             }
         }
         Ok(predicates)
@@ -356,72 +383,34 @@ impl Parser {
             t => syntax(pos, format!("expected a literal, found {t:?}")),
         }
     }
+}
 
-    fn predicate(&mut self) -> Result<Predicate> {
-        let pos = self.pos();
-        let var = self.ident("variable")?;
-        self.expect(Token::Dot, "'.' (predicates are var.column)")?;
-        let column = self.ident("column name")?;
-        let cmp = match self.peek().clone() {
-            Token::Eq => {
-                self.bump();
-                Cmp::Eq(self.literal()?)
-            }
-            Token::Ne => {
-                self.bump();
-                Cmp::Ne(self.literal()?)
-            }
-            Token::Ordered(op) => {
-                self.bump();
-                let o = match op.as_str() {
-                    "<" => OrdOp::Lt,
-                    "<=" => OrdOp::Le,
-                    ">" => OrdOp::Gt,
-                    _ => OrdOp::Ge,
-                };
-                Cmp::Ord(o, self.literal()?)
-            }
-            Token::Ident(s) if s.eq_ignore_ascii_case("IS") => {
-                self.bump();
-                if self.eat_kw("NOT") {
-                    self.expect_kw("NULL")?;
-                    Cmp::IsNotNull
-                } else {
-                    self.expect_kw("NULL")?;
-                    Cmp::IsNull
-                }
-            }
-            t => {
-                return syntax(self.pos(), format!("expected =, <>, <, <=, >, >=, or IS [NOT] NULL, found {t:?}"))
-            }
-        };
-        Ok(Predicate { var, column, cmp, pos })
-    }
-
-    fn return_item(&mut self) -> Result<ReturnItem> {
-        if self.is_kw("COUNT") && self.peek_at(1) == &Token::LParen {
-            self.bump();
-            self.bump();
-            let v = self.ident("variable")?;
-            self.expect(Token::RParen, "')'")?;
-            return Ok(ReturnItem::Count(v));
+/// The engine's predicate forms, recognised in an expression conjunct.
+fn engine_predicate(e: &Expr, pos: usize) -> Option<Predicate> {
+    let lit = |e: &Expr| match e {
+        Expr::Lit(l) => Some(l.clone()),
+        _ => None,
+    };
+    let (var, column, cmp) = match e {
+        Expr::IsNull(inner, negated) => match &**inner {
+            Expr::Prop(v, c) => (v, c, if *negated { Cmp::IsNotNull } else { Cmp::IsNull }),
+            _ => return None,
+        },
+        Expr::Bin(op, l, r) => {
+            let Expr::Prop(v, c) = &**l else { return None };
+            let l = lit(r)?;
+            let cmp = match op {
+                BinOp::Eq => Cmp::Eq(l),
+                BinOp::Ne => Cmp::Ne(l),
+                BinOp::Lt => Cmp::Ord(OrdOp::Lt, l),
+                BinOp::Le => Cmp::Ord(OrdOp::Le, l),
+                BinOp::Gt => Cmp::Ord(OrdOp::Gt, l),
+                BinOp::Ge => Cmp::Ord(OrdOp::Ge, l),
+                _ => return None,
+            };
+            (v, c, cmp)
         }
-        for (kw, f) in [("SUM", AggFn::Sum), ("AVG", AggFn::Avg), ("MIN", AggFn::Min), ("MAX", AggFn::Max)] {
-            if self.is_kw(kw) && self.peek_at(1) == &Token::LParen {
-                self.bump();
-                self.bump();
-                let v = self.ident("variable")?;
-                self.expect(Token::Dot, "'.' (aggregates take var.column)")?;
-                let c = self.ident("column name")?;
-                self.expect(Token::RParen, "')'")?;
-                return Ok(ReturnItem::Agg(f, v, c));
-            }
-        }
-        let v = self.ident("variable")?;
-        if self.eat(&Token::Dot) {
-            Ok(ReturnItem::Prop(v, self.ident("column or role name")?))
-        } else {
-            Ok(ReturnItem::Var(v))
-        }
-    }
+        _ => return None,
+    };
+    Some(Predicate { var: var.clone(), column: column.clone(), cmp, pos })
 }
