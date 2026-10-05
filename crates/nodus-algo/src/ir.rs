@@ -20,9 +20,11 @@ use nodus_core::traversal::{Direction, MaxHops};
 pub use nodus_core::columns::Value;
 
 /// A minimal predicate language for the "mask filter" operator (D-21's equality-mask case).
-/// Deliberately not a full expression language -- ordering/range comparisons, boolean
+/// Deliberately not a full expression language -- boolean
 /// combinators beyond what `.filter_mask` chaining already gives you, and anything
 /// resembling a text/query language are explicitly out of v0's scope (D-27, D-31 is v2).
+/// Ordered comparisons (`Lt/Le/Gt/Ge`) were added for the v2 text language; a range is two
+/// chained `filter_mask` calls.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Predicate {
     /// The column's value at this slot equals the given value.

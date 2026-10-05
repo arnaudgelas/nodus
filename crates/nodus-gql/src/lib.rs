@@ -21,9 +21,8 @@
 //!   `[:r*]`, `*n`, `*n..m`, `*n..`, `*..m` (default min 1). No `-[..]-` (undirected).
 //!   *ext* edge variable `-[e:sent]->` binds edge identity (one relation, one hop).
 //! * *ext* predicates: `var.col = lit`, `<> lit` (or `!=`), `< <= > >= lit`, `IS NULL`,
-//!   `IS NOT NULL`. The first, second, fourth and fifth are the engine's `Predicate`; the
-//!   ordered forms are evaluated by the binder (a gather plus an explicit intersect at the
-//!   same scope position).
+//!   `IS NOT NULL`. All are the engine's `Predicate` (the ordered forms are its additive
+//!   `Lt/Le/Gt/Ge`), emitted as a `FilterMask` at the variable's scope position.
 //! * hyperedge constraint (doc section 3): `(b) =[h:Type {role: a, role: b, role: ?}]=`;
 //!   *ext* optional edge variable `h`, returnable as `h`, `COUNT(h)`, `h.role`; *ext*
 //!   `OR` alternatives, `=[m:T {r1: a} OR {r2: d}]=` (a disjunction of role conjunctions,
@@ -36,6 +35,10 @@
 //! * *ext* `CALL triangle_count(rel) | degree_stats(rel) | degree_summary(rel) |
 //!   connected_components(rel) | pagerank(rel [, damping, tol, iters]) | bfs(rel, seed_var)`
 //!   (`bfs` takes its seed from a preceding `MATCH`, which must yield exactly one vertex).
+//!   *ext* `CALL sssp(rel, weight_column, seed_var [, target|source])` (same seed rule), and the
+//!   hypergraph kernels `hyperdegree | hyperedge_size | hyperdegree_summary |
+//!   s_components(h, s, vertices|hyperedges [, budget]) | hyper_clustering |
+//!   hyper_clustering_mean (h [, budget] [, role ..])`, see `call_hyper.rs`.
 //!
 //! ## Semantics worth knowing
 //!
@@ -56,6 +59,7 @@
 pub mod ast;
 pub mod binder;
 pub mod call;
+pub(crate) mod call_hyper;
 pub mod join;
 pub mod error;
 pub mod lexer;

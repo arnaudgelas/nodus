@@ -149,8 +149,7 @@ the section 3 `Sale` example, checked against the documented answers and an inde
 evaluator).
 
 Deviations from the sketch in section 2: `[:a|b]` multi-relation hops; `*`, `*n`, `*..m`
-variable-length forms; `IS [NOT] NULL` and `<>` predicates (the engine's four forms; `<`/`>` are
-refused); an optional hyperedge variable `h` (`RETURN h | COUNT(h) | h.role`); a trailing node
+variable-length forms; `IS [NOT] NULL`, `<>` and ordered `< <= > >=` predicates; an optional hyperedge variable `h` (`RETURN h | COUNT(h) | h.role`); a trailing node
 on a hyperedge hop is a co-membership step (`USING MATRIX [BUDGET n]` selects the guarded form);
 `LIMIT`. A hyperedge constraint pattern is `(x) =[..]=`; role variables must each be the
 terminal of a pattern, and at most one may denote several vertices.
@@ -176,10 +175,24 @@ independent naive oracle in `crates/nodus-gql/tests/{common,golden_gql_v2}.rs`):
 - **Edge identity (GQ-21)**: `-[e:sent]->` binds the edge; `RETURN e` / `COUNT(e)` give `EdgeId`s
   (parallel edges are distinct). Needs an identified relation (the engine's typed error otherwise).
 - **Ordered predicates**: `< <= > >=` on numbers, strings, timestamps and booleans; a null or an
-  incomparable pair never matches (as `Eq`). The engine has no ordered predicate, so the binder
-  gathers the column and intersects an explicit vertex set at the position the `FilterMask` would
-  have had (cost O(live vertices) per ordered predicate; a facade-level predicate would let the
-  engine do it on the column).
+  incomparable pair never matches (as `Eq`). Pushed into the engine: the facade's `Predicate`
+  gained the additive variants `Lt/Le/Gt/Ge(Value)` (`nodus-algo/src/ir.rs`, compiled to typed
+  comparisons in `gather.rs`), and the binder emits an ordinary `FilterMask` at the variable's
+  scope position, replacing the earlier gather + `Intersect` workaround. Measured 2.4-3.7x faster
+  at 200 000 vertices, equal to the equality path: `docs/measurements/gql/ordered-predicates.md`.
+  Note for facade users: `Predicate` is not `#[non_exhaustive]`, so an exhaustive `match` over it
+  needs four new arms.
+- **Kernels (lane kernels)**: `CALL sssp(rel, weight_column, seed_var [, target|source])`
+  (weights from a numeric vertex column, seed from the preceding `MATCH` like `bfs`; table
+  `(vertex, distance)`; negative cycles, non-numeric columns and unknown names are typed engine
+  errors); the hypergraph kernels `hyperdegree`, `hyperedge_size`, `hyperdegree_summary`,
+  `s_components(h, s, vertices|hyperedges [, budget])` (the hyperedge side is the s-line graph's
+  components), `hyper_clustering`, `hyper_clustering_mean`, each with an optional trailing role
+  list (default all roles) and, where guarded, an integer budget (a refusal is the engine's
+  guard error). `pagerank` arguments are now validated (damping in [0,1], tolerance > 0,
+  iterations a positive integer). Every kernel is checked against the naive evaluator and hand
+  computed literals (`tests/kernels_gql.rs`). `s_walk`, `line_graph`, betweenness, closeness and
+  community detection do not exist in the facade and are refused as `Unsupported` (tested).
 - **Joins, `OPTIONAL MATCH`, aggregates**: queries that are not one set-valued chain run on a
   binding-table evaluator (`crates/nodus-gql/src/join.rs`) that uses the engine for per-variable
   candidate sets and per-hop neighbour / reach / co-membership operators. Matches are projected
@@ -196,8 +209,7 @@ independent naive oracle in `crates/nodus-gql/tests/{common,golden_gql_v2}.rs`):
 
 Remaining gaps: no `ORDER BY`/`DISTINCT`/`SKIP`; `WITH` is only the single-variable
 `Gather -> Collect` bridge, not a general projection; no `WITH`, `UNION` or hyperedge constraint
-inside the join evaluator, and no `UNION` of joins; no undirected edges; sssp and the hypergraph
-kernels (`hyperdegree`, `s_components`, clustering) are not exposed through `CALL`; no edge or
-hyperedge properties (none exist in the engine); ordered predicates are not pushed into the
-engine (scan-and-intersect); the planner's statistics are per query (nothing is stored), and
+inside the join evaluator, and no `UNION` of joins; no undirected edges; the facade offers no
+s-walk / line-graph / centrality kernels beyond those exposed through `CALL` (they are refused
+as `Unsupported`); no edge or hyperedge properties (none exist in the engine); the planner's statistics are per query (nothing is stored), and
 fan-out for co-membership and long variable-length hops is a heuristic. Python surface not wired.
