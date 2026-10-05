@@ -1481,8 +1481,8 @@ mod fork_guard_tests {
         PRETEND_CHILD.with(|child| child.set(false));
     }
 
-    // A real fork needs `libc` (or `unsafe`), which this crate forbids; the pid source is
-    // injected instead. Tests assume NODUS_ALLOW_FORK is not set in the environment.
+    // These unit tests inject the pid source because this crate forbids `unsafe`; real
+    // `fork(2)` coverage is in `tests/fork_process.rs`. Tests assume NODUS_ALLOW_FORK is not set in the environment.
     fn pretend_pid(db: &mut Database, pid: fn() -> u32) {
         let inner = Arc::get_mut(&mut db.inner).expect("unique handle");
         inner.pid_source = pid;

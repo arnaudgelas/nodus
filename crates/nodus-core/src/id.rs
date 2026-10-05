@@ -388,6 +388,19 @@ impl<K> SlotAllocator<K> {
         &self.free
     }
 
+    /// The free list a checkpoint must record: [`Self::free_list`] followed by every slot
+    /// pending epoch retirement (in retirement order, so the most recently retired is reused
+    /// first, as [`Self::release_retired`] would have ordered it). A checkpoint file has no
+    /// readers, so nothing can still resolve a pending slot's old generation after reload;
+    /// recording them as free keeps the on-disk format unchanged and avoids stranding them
+    /// as dead-forever. Slots retired at `MAX_GEN` are in neither list and stay dead.
+    pub fn free_list_for_checkpoint(&self) -> Vec<u64> {
+        let mut out = Vec::with_capacity(self.free.len() + self.retired.len());
+        out.extend_from_slice(&self.free);
+        out.extend(self.retired.iter().map(|&(slot, _)| slot));
+        out
+    }
+
     /// Number of slots ever handed out by this allocator (including freed ones — this is the
     /// high-water mark, not the live count).
     pub fn slot_count(&self) -> usize {

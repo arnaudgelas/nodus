@@ -1390,9 +1390,10 @@ it (`std::process::id()` is recorded at open). `save`, `try_write`, `commit`, `t
 `Result`, panic with the same message. Opening a database in the child after `fork()` is fine.
 `NODUS_ALLOW_FORK=1` (also `on`, `true`, `yes`) disables the check (unsupported). Prefer spawning
 workers and opening the database in each. **Limits:** a `Snapshot` or `WriteTxn` obtained before the
-fork is not itself guarded, so a pre-fork snapshot used in the child is not caught; the tests inject
-the pid source and cover the pure check, and there is **no real-fork test and no test of the
-environment opt-out at `Database` level**.
+fork is not itself guarded, so a pre-fork snapshot used in the child is not caught; unit tests inject
+the pid source for the pure check, and `tests/fork_process.rs` runs real `fork(2)` children
+(Database and inherited `WriteTxn` refusal, Unix only); the environment opt-out is covered at
+`Database` level by an isolated test.
 
 ```rust
 // A Database records the pid that opened it. In that process the check is a no-op:
