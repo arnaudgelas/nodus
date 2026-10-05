@@ -7,6 +7,7 @@
 use crate::log_io;
 use crate::record::{Record, RecordKind};
 use crate::segment::{list_segments, open_segment_with_path, scan_file, ScanResult};
+use crate::tail::{self, Tail};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
@@ -70,6 +71,8 @@ impl Log {
         let dir = dir.as_ref().to_path_buf();
         let existing = list_segments(&dir)?;
         validate_segment_sequence(&existing)?;
+        let manifest = tail::read(&dir)?;
+        tail::check_present(manifest, existing.last().map_or(0, |(i, _)| *i))?;
         // Validate one segment at a time; opening must not materialize the entire log.
         let mut transactions = TransactionState::default();
         if let Some((_, earlier)) = existing.split_last() {
@@ -86,6 +89,8 @@ impl Log {
                 }
             }
         }
+        tail::check_sealed(manifest, transactions.last_commit)?;
+        let sealed_commit = transactions.last_commit;
         let mut earlier_bytes = 0u64;
         if let Some((_, earlier)) = existing.split_last() {
             for (_, path) in earlier {
@@ -106,6 +111,11 @@ impl Log {
         if keep < len {
             log_io::truncate(&current_path, keep)?;
             log_io::fsync_path(&current_path)?;
+        }
+        // The manifest lags if a previous run died between creating a segment and
+        // publishing it (or the log predates the manifest): catch it up.
+        if current_index >= 2 && manifest.is_none_or(|m| m.tail_index < current_index) {
+            tail::write(&dir, Tail { tail_index: current_index, sealed_commit })?;
         }
         let mut offset = 0u64;
         for record in &scan.records {
@@ -162,6 +172,8 @@ impl Log {
     }
 
     fn reset_inner(&mut self) -> io::Result<()> {
+        // The manifest goes first: any later crash leaves a valid prefix of segments.
+        tail::remove(&self.dir)?;
         let segments = list_segments(&self.dir)?;
         for (_, path) in segments.iter().rev() {
             log_io::remove_file(path)?;
@@ -273,6 +285,11 @@ impl Log {
         // directory, so a failed roll leaves a consistent (poisoned) handle.
         let next = self.current_index + 1;
         let (file, path) = open_segment_with_path(&self.dir, next)?;
+        // Publish the new tail durably before any record lands in the new segment.
+        tail::write(
+            &self.dir,
+            Tail { tail_index: next, sealed_commit: self.transactions.last_commit },
+        )?;
         self.current_index = next;
         self.current_file = file;
         self.current_path = path;
@@ -324,6 +341,8 @@ pub struct ReplayResult {
 pub fn replay(dir: &Path) -> io::Result<ReplayResult> {
     let segments = list_segments(dir)?;
     validate_segment_sequence(&segments)?;
+    let manifest = tail::read(dir)?;
+    tail::check_present(manifest, segments.last().map_or(0, |(i, _)| *i))?;
     let mut raw_records = Vec::new();
     let mut raw_valid_record_count = 0;
     let mut torn_segment = None;
@@ -343,6 +362,14 @@ pub fn replay(dir: &Path) -> io::Result<ReplayResult> {
         }
     }
 
+    if torn_segment.is_none() {
+        let last_commit = raw_records
+            .iter()
+            .filter(|r| r.kind == RecordKind::Commit)
+            .map(|r| r.txn_id)
+            .next_back();
+        tail::check_sealed(manifest, last_commit)?;
+    }
     let records = truncate_to_last_commit(raw_records)?;
 
     Ok(ReplayResult {

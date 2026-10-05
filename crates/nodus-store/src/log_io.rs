@@ -36,6 +36,20 @@ pub(crate) fn open_append(path: &Path) -> io::Result<(File, bool)> {
     Ok((f, !existed))
 }
 
+/// Creates (or truncates) `path` for writing. Not durable until [`fsync`] and [`sync_dir`].
+pub(crate) fn create_truncate(path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    fault::create_point(path, path.exists())?;
+    OpenOptions::new().create(true).write(true).truncate(true).open(path)
+}
+
+/// Atomically renames `from` over `to`. Not durable until [`sync_dir`].
+pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    fault::rename_point(to)?;
+    fs::rename(from, to)
+}
+
 /// Appends all of `bytes` to `file` (which is `path`). Not durable until [`fsync`].
 pub(crate) fn append(file: &mut File, path: &Path, bytes: &[u8]) -> io::Result<()> {
     #[cfg(test)]
@@ -122,6 +136,7 @@ pub(crate) mod fault {
         SyncDir,
         Truncate,
         Remove,
+        Rename,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +167,9 @@ pub(crate) mod fault {
         pub created_unsynced: Vec<PathBuf>,
         /// Truncations not yet fsynced: (path, bytes before the truncation).
         pub pending_truncs: Vec<(PathBuf, Vec<u8>)>,
+        /// Renames not yet made durable by a directory fsync: (target, its previous
+        /// contents, `None` if it did not exist).
+        pub pending_renames: Vec<(PathBuf, Option<Vec<u8>>)>,
     }
 
     thread_local! {
@@ -213,6 +231,15 @@ pub(crate) mod fault {
         Ok(())
     }
 
+    pub fn rename_point(to: &Path) -> io::Result<()> {
+        if step(Op::Rename, to)? {
+            return Err(crashed());
+        }
+        let old = fs::read(to).ok();
+        STATE.with(|s| s.borrow_mut().pending_renames.push((to.to_path_buf(), old)));
+        Ok(())
+    }
+
     pub enum WriteAction {
         Full,
         Torn(usize),
@@ -252,6 +279,10 @@ pub(crate) mod fault {
     }
 
     pub fn dir_synced(dir: &Path) {
-        STATE.with(|s| s.borrow_mut().created_unsynced.retain(|p| p.parent() != Some(dir)));
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.created_unsynced.retain(|p| p.parent() != Some(dir));
+            s.pending_renames.retain(|(p, _)| p.parent() != Some(dir));
+        });
     }
 }
