@@ -22,7 +22,7 @@ use nodus_core::{
     IdentifiedRelation, SlotReusePolicy, SnapshotRegistry, StructuralRelation, Value, VertexId, VertexSlotAllocator,
 };
 use nodus_core::maintenance::compact_pass;
-use nodus_store::{CheckpointStore, Log, LogConfig, MemoryLimit, Recovery, RecoveryMode, RecoveryOutcome, RecoveryPlan};
+use nodus_store::{CheckpointStore, Log, LogConfig, MemoryLimit, Record, RecoveryPlan};
 
 use crate::error::{Error, Result};
 use crate::snapshot::Snapshot;
@@ -47,6 +47,11 @@ fn fork_check(owner: u32, current: u32, allow: Option<&str>) -> Result<()> {
     }
     Err(Error::ForkUnsafe { owner, current })
 }
+
+#[cfg(test)]
+pub(crate) type CkptHook = Arc<dyn Fn(&'static str) + Send + Sync>;
+#[cfg(test)]
+pub(crate) type FlushHook = Arc<dyn Fn(usize) + Send + Sync>;
 
 struct Inner {
     /// The pid that opened this database (S-01). Compared against the current pid on entry
@@ -75,6 +80,94 @@ struct Inner {
     /// Set (with a reason) once the database can no longer guarantee that memory matches the
     /// log; see [`Error::NeedsReopen`].
     failed: Mutex<Option<String>>,
+    /// `true` for a database opened with [`DurableOptions::read_only`]: every write and
+    /// checkpoint is refused with [`Error::ReadOnly`] and nothing on disk is modified.
+    read_only: AtomicBool,
+    /// The shared directory lock a read-only database holds for its lifetime.
+    read_lock: Mutex<Option<std::fs::File>>,
+    /// Group-commit queue; set once, after replay, for a database opened with
+    /// [`DurableOptions::group_commit`].
+    group: std::sync::OnceLock<GroupQueue>,
+    /// `true` while a checkpoint is being written. Two saves must never interleave: an older
+    /// checkpoint published after a newer one, with the log already reset, would lose commits.
+    /// Taken (in order) *before* the writer slot and the wal lock, never while holding either
+    /// except by `try`.
+    ckpt_busy: Mutex<bool>,
+    ckpt_cv: Condvar,
+    /// Test hook for [`Database::checkpoint_concurrent`]: called with the phase name
+    /// (`"captured"`, `"saved"`) outside every lock.
+    #[cfg(test)]
+    ckpt_hook: Mutex<Option<CkptHook>>,
+    /// Test hook run by a group-commit leader after it took its batch and before it writes
+    /// it; receives the batch size.
+    #[cfg(test)]
+    flush_hook: Mutex<Option<FlushHook>>,
+}
+
+/// Counters of the group-commit pipeline ([`Database::group_commit_stats`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GroupCommitStats {
+    /// Log writes (each one `write` + one fsync) the pipeline has made.
+    pub groups: u64,
+    /// Committed transactions those writes carried. `transactions / groups` is the mean
+    /// group size; equal counts mean no batching ever happened.
+    pub transactions: u64,
+}
+
+/// One commit waiting for (or in) a group flush. Its snapshot is fully built but not visible
+/// to readers until its group is durable.
+struct PendingCommit {
+    seq: u64,
+    /// The encoded transaction; `None` for a transaction that changed nothing (it is ordered
+    /// behind earlier commits but writes no record).
+    body: Option<Vec<u8>>,
+    snapshot: Arc<CoreSnapshot>,
+}
+
+struct GroupState {
+    pending: Vec<PendingCommit>,
+    /// Sequence number of the most recently enqueued commit.
+    last_seq: u64,
+    /// Highest sequence number that is durable and installed as the current snapshot.
+    durable_seq: u64,
+    /// A leader is writing a batch.
+    flushing: bool,
+    /// The newest enqueued snapshot while some commit is not yet durable: the base the next
+    /// writer builds on (it is the committed state; readers see only durable states).
+    head: Option<Arc<CoreSnapshot>>,
+    /// Set once a flush failed: the in-memory head is ahead of the log, so every later commit
+    /// and every waiter in the failed batch is refused ([`Error::NeedsReopen`]).
+    failed: Option<String>,
+    stats: GroupCommitStats,
+}
+
+struct GroupQueue {
+    state: Mutex<GroupState>,
+    cv: Condvar,
+}
+
+/// Holds [`Inner::ckpt_busy`] until dropped.
+struct CkptToken<'a>(&'a Inner);
+
+impl Drop for CkptToken<'_> {
+    fn drop(&mut self) {
+        *self.0.ckpt_busy.lock().expect("checkpoint lock poisoned") = false;
+        self.0.ckpt_cv.notify_one();
+    }
+}
+
+/// What a [`Database::checkpoint_concurrent`] run did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConcurrentCheckpoint {
+    /// The checkpoint's sequence number.
+    pub id: u64,
+    /// The last transaction the checkpoint covers (recovery replays only IDs above it).
+    pub watermark: u64,
+    /// `true` if the log was discarded afterwards. `false` means commits landed while the
+    /// checkpoint was being written, so the log still holds them (and, redundantly, the
+    /// transactions the checkpoint already covers); it is shortened by the next checkpoint
+    /// that finds the log fully covered, which the log-bound path takes synchronously.
+    pub log_reset: bool,
 }
 
 /// One compaction pass over `inner`'s current snapshot (plan off-lock, compare-and-swap).
@@ -110,6 +203,32 @@ impl Inner {
         }
     }
 
+    fn ckpt_acquire(&self) -> CkptToken<'_> {
+        let mut busy = self.ckpt_busy.lock().expect("checkpoint lock poisoned");
+        while *busy {
+            busy = self.ckpt_cv.wait(busy).expect("checkpoint lock poisoned");
+        }
+        *busy = true;
+        CkptToken(self)
+    }
+
+    fn ckpt_try_acquire(&self) -> Option<CkptToken<'_>> {
+        let mut busy = self.ckpt_busy.lock().expect("checkpoint lock poisoned");
+        if *busy {
+            return None;
+        }
+        *busy = true;
+        Some(CkptToken(self))
+    }
+
+    #[cfg(test)]
+    fn ckpt_phase(&self, phase: &'static str) {
+        let hook = self.ckpt_hook.lock().expect("hook lock poisoned").clone();
+        if let Some(hook) = hook {
+            hook(phase);
+        }
+    }
+
     fn acquire_writer(&self) {
         let mut busy = self.writer_busy.lock().expect("writer lock poisoned");
         while *busy {
@@ -125,13 +244,27 @@ impl Inner {
 
     /// Makes `published` the current snapshot and records it in the reader-epoch ledger.
     fn install(&self, published: CoreSnapshot) {
-        let published = Arc::new(published);
+        self.install_arc(Arc::new(published));
+    }
+
+    fn install_arc(&self, published: Arc<CoreSnapshot>) {
         self.registry.register(&published);
         *self.current.lock().expect("snapshot lock poisoned") = published;
     }
 
+    /// The state a new writer builds on: the newest committed snapshot. With group commit
+    /// that can be ahead of the readers' current snapshot (committed, flush pending).
+    fn writer_base(&self) -> Arc<CoreSnapshot> {
+        if let Some(g) = self.group.get() {
+            if let Some(head) = &g.state.lock().expect("group lock poisoned").head {
+                return Arc::clone(head);
+            }
+        }
+        Arc::clone(&self.current.lock().expect("snapshot lock poisoned"))
+    }
+
     fn begin_txn(self: &Arc<Self>, recording: bool) -> WriteTxn {
-        let base = Snapshot::from_arc(Arc::clone(&self.current.lock().expect("snapshot lock poisoned")));
+        let base = Snapshot::from_arc(self.writer_base());
         let core = base.core();
         let structural: Vec<String> = core.structural_iter().map(|(n, _)| n.to_string()).collect();
         let identified: Vec<String> = core.identified_iter().map(|(n, _)| n.to_string()).collect();
@@ -204,6 +337,15 @@ impl Database {
                 wal: Mutex::new(None),
                 durable: AtomicBool::new(false),
                 failed: Mutex::new(None),
+                read_only: AtomicBool::new(false),
+                read_lock: Mutex::new(None),
+                group: std::sync::OnceLock::new(),
+                ckpt_busy: Mutex::new(false),
+                ckpt_cv: Condvar::new(),
+                #[cfg(test)]
+                ckpt_hook: Mutex::new(None),
+                #[cfg(test)]
+                flush_hook: Mutex::new(None),
             }),
         }
     }
@@ -285,6 +427,9 @@ impl Database {
     /// that is not a log directory this build wrote, or a log whose final segment was
     /// deleted, cannot always be told apart from a shorter valid log.
     pub fn open_with(path: impl AsRef<Path>, opts: DurableOptions) -> Result<Self> {
+        if opts.read_only {
+            return Self::open_read_only_with(path.as_ref(), &opts);
+        }
         let root = path.as_ref();
         std::fs::create_dir_all(root)?;
         let root = std::fs::canonicalize(root)?;
@@ -315,24 +460,28 @@ impl Database {
             .map_err(|e| Error::Recovery(e.to_string()))?;
         let last_txn = plan.last_txn_id().unwrap_or(0).max(watermark);
         let db = Self::from_core(snapshot, CompactionPolicy::EveryCommit, ctx);
-        // Replay: each log transaction is one `Data` record. It is applied to a fresh working
-        // copy and published only if the whole transaction applied, so a failed attempt
-        // leaves the loaded state untouched and the retry starts clean.
-        let outcome = Recovery::new(plan, RecoveryMode::ReadWrite).run(|record| db.replay_record(&record.body));
-        match outcome {
-            RecoveryOutcome::Complete { .. } | RecoveryOutcome::ReadOnlyReport { .. } => {}
-            RecoveryOutcome::NeedsReopen { applied, failed_at, error } => {
-                return Err(Error::Recovery(format!(
-                    "replay stopped at log transaction {failed_at} after {applied} applied: {error}"
-                )));
-            }
-        }
+        db.replay_records(plan.records())?;
         let checkpoint_bytes = dir_size(&root.join("snap"));
-        let wal = Wal { log, store, root, opts, next_txn: last_txn + 1, checkpoint_bytes, _lock: lock };
+        let wal = Wal { log, store: Arc::new(store), root, opts, next_txn: last_txn + 1, checkpoint_bytes, _lock: lock };
         // A log already past its bound (a crash before the checkpoint that would have
         // truncated it) is checkpointed right away.
         let over_bound = wal.log.total_bytes() > wal.bound();
+        let group = wal.opts.group_commit;
         *db.inner.wal.lock().expect("wal lock poisoned") = Some(wal);
+        if group {
+            let _ = db.inner.group.set(GroupQueue {
+                state: Mutex::new(GroupState {
+                    pending: Vec::new(),
+                    last_seq: 0,
+                    durable_seq: 0,
+                    flushing: false,
+                    head: None,
+                    failed: None,
+                    stats: GroupCommitStats::default(),
+                }),
+                cv: Condvar::new(),
+            });
+        }
         db.inner.durable.store(true, Ordering::Release);
         if over_bound {
             db.checkpoint()?;
@@ -340,18 +489,124 @@ impl Database {
         Ok(db)
     }
 
-    fn replay_record(&self, body: &[u8]) -> Result<()> {
-        let ops = decode_ops(body)?;
+    /// Opens an existing durable directory **read-only**: [`Database::open_with`] with
+    /// [`DurableOptions::read_only`] set. See that field for exactly what is and is not
+    /// guaranteed.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path, DurableOptions { read_only: true, ..DurableOptions::default() })
+    }
+
+    fn open_read_only_with(root: &Path, opts: &DurableOptions) -> Result<Self> {
+        // Never created: a missing directory is an error, not an empty database.
+        let root = std::fs::canonicalize(root)?;
+        // A shared lock excludes a read-write opener (which holds it exclusively) and allows
+        // other read-only openers. A directory that never had a writer has no lock file; that
+        // is tolerated (nothing can be appending to it) and nothing is created.
+        let lock = match std::fs::OpenOptions::new().read(true).open(root.join(".nodus.lock")) {
+            Ok(f) => {
+                f.try_lock_shared().map_err(|e| match e {
+                    std::fs::TryLockError::WouldBlock => Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "database directory is open read-write elsewhere",
+                    )),
+                    std::fs::TryLockError::Error(e) => Error::Io(e),
+                })?;
+                Some(f)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let ctx = Context::new();
+        let store = CheckpointStore::open(&root)?;
+        let (snapshot, watermark) = match store.load(&ctx)? {
+            Some(loaded) => {
+                let w = loaded.watermark_txn_id();
+                (loaded.into_snapshot(), w)
+            }
+            None => (CoreSnapshot::empty(), 0),
+        };
+        let records = read_only_log_records(&root.join(WAL_DIR), watermark, opts.recovery_memory_limit)?;
+        let db = Self::from_core(snapshot, CompactionPolicy::EveryCommit, ctx);
+        db.replay_records(&records)?;
+        db.inner.read_only.store(true, Ordering::Release);
+        // The lock must outlive the database handle: park it in a `Wal`-free holder.
+        if let Some(lock) = lock {
+            *db.inner.read_lock.lock().expect("lock poisoned") = Some(lock);
+        }
+        Ok(db)
+    }
+
+    /// Replays committed log records (already filtered to those above the checkpoint
+    /// watermark) into the loaded state in **batches**: up to [`REPLAY_BATCH_TXNS`]
+    /// transactions (or [`REPLAY_BATCH_BYTES`] of log body) are applied to one working copy
+    /// and published once, instead of one publish per transaction. Each batch is retried
+    /// once from a clean copy before recovery gives up.
+    ///
+    /// Only the final state is guaranteed identical to per-transaction replay (a test
+    /// compares them); intermediate snapshots are never visible during `open`, and
+    /// [`Snapshot::epoch`] is not preserved (see the status doc).
+    fn replay_records(&self, records: &[Record]) -> Result<()> {
+        let mut start = 0;
+        while start < records.len() {
+            let mut end = start;
+            let mut bytes = 0usize;
+            while end < records.len() && end - start < REPLAY_BATCH_TXNS && (end == start || bytes < REPLAY_BATCH_BYTES) {
+                bytes += records[end].body.len();
+                end += 1;
+            }
+            self.replay_batch(&records[start..end]).map_err(|e| {
+                Error::Recovery(format!("replay stopped in the batch of log records {start}..{end}: {e}"))
+            })?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    fn replay_batch(&self, records: &[Record]) -> Result<()> {
+        let decoded = records.iter().map(|r| decode_ops(&r.body)).collect::<Result<Vec<_>>>()?;
         self.inner.acquire_writer();
-        let result = (|| -> Result<()> {
-            let working = rebuild_from_ops(&self.inner, &ops)?;
-            let policy = *self.inner.policy.lock().expect("policy lock poisoned");
-            let published = working.publish_with_policy(&self.inner.ctx, &mut CommitStats::default(), policy)?;
-            self.inner.install(published);
-            Ok(())
-        })();
+        let result = self.apply_batch(&decoded).or_else(|_| self.apply_batch(&decoded));
         self.inner.release_writer();
         result
+    }
+
+    fn apply_batch(&self, decoded: &[Vec<WalOp>]) -> Result<()> {
+        let mut t = self.inner.begin_txn(false);
+        let applied = decoded.iter().try_for_each(|ops| apply_ops(&mut t, ops));
+        // Take the working copy out before any early return so dropping `t` does not
+        // release the writer slot this caller holds.
+        let working = t.working.take();
+        applied?;
+        let working = working.ok_or(Error::TransactionFinished)?;
+        let policy = *self.inner.policy.lock().expect("policy lock poisoned");
+        let published = working.publish_with_policy(&self.inner.ctx, &mut CommitStats::default(), policy)?;
+        self.inner.install(published);
+        Ok(())
+    }
+
+    /// Group-commit counters, or `None` unless opened with [`DurableOptions::group_commit`].
+    pub fn group_commit_stats(&self) -> Option<GroupCommitStats> {
+        self.inner.group.get().map(|g| g.state.lock().expect("group lock poisoned").stats)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_len(&self) -> usize {
+        self.inner.group.get().expect("group commit").state.lock().unwrap().pending.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_ckpt_hook(&self, hook: Option<CkptHook>) {
+        *self.inner.ckpt_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_flush_hook(&self, hook: FlushHook) {
+        *self.inner.flush_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// `true` for a database opened read-only ([`Database::open_read_only`]).
+    pub fn is_read_only(&self) -> bool {
+        self.inner.read_only.load(Ordering::Acquire)
     }
 
     /// `true` for a database opened with [`Database::open`] / [`Database::open_with`].
@@ -380,10 +635,15 @@ impl Database {
     /// readers are unaffected. Returns the checkpoint's sequence number.
     pub fn checkpoint(&self) -> Result<u64> {
         self.check_fork()?;
+        if self.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
         if !self.is_durable() {
             return Err(Error::Recovery("not a durable database; use `save(path)` or open with `Database::open`".into()));
         }
         self.inner.refuse_if_failed()?;
+        // Waits for a running concurrent checkpoint first, holding nothing meanwhile.
+        let _token = self.inner.ckpt_acquire();
         self.inner.acquire_writer();
         let result = {
             let mut guard = self.inner.wal.lock().expect("wal lock poisoned");
@@ -394,6 +654,74 @@ impl Database {
         };
         self.inner.release_writer();
         result
+    }
+
+    /// Checkpoints without blocking writers for the duration of the save.
+    ///
+    /// Takes a consistent `(snapshot, watermark)` pair under the log lock (a moment, not the
+    /// save), writes the checkpoint with **no** writer slot and no log lock held -- commits,
+    /// group flushes and readers proceed meanwhile -- and then, under the log lock again,
+    /// discards the log **only if** no commit landed in between
+    /// ([`ConcurrentCheckpoint::log_reset`]). Otherwise the log is left whole: recovery loads
+    /// the new checkpoint and skips every logged transaction at or below its watermark, so
+    /// nothing is lost or applied twice, but the log is not shortened.
+    ///
+    /// This is deliberately weaker than the design's per-segment watermark: removing only the
+    /// covered prefix of the log needs the log to tolerate missing leading segments, which
+    /// is a log-format change this lane does not make. Under sustained writes the log is
+    /// still bounded by the synchronous log-bound checkpoint, which does reset it. At most
+    /// one checkpoint of any kind runs at a time; a second caller waits for the first, and the
+    /// log-bound path skips its checkpoint while one is in flight (the log may then briefly
+    /// exceed its bound).
+    pub fn checkpoint_concurrent(&self) -> Result<ConcurrentCheckpoint> {
+        self.check_fork()?;
+        if self.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
+        if !self.is_durable() {
+            return Err(Error::Recovery("not a durable database; use `save(path)` or open with `Database::open`".into()));
+        }
+        self.inner.refuse_if_failed()?;
+        let _token = self.inner.ckpt_acquire();
+        let (snap, watermark, store) = {
+            let guard = self.inner.wal.lock().expect("wal lock poisoned");
+            let wal = guard.as_ref().ok_or_else(|| Error::Recovery("write-ahead log is not installed".into()))?;
+            self.inner.refuse_if_failed()?;
+            // Under the log lock the current snapshot and `next_txn` agree: the commit paths
+            // install a snapshot and advance the counter without releasing it.
+            let snap = Snapshot::from_arc(Arc::clone(&self.inner.current.lock().expect("snapshot lock poisoned")));
+            (snap, wal.next_txn - 1, Arc::clone(&wal.store))
+        };
+        #[cfg(test)]
+        self.inner.ckpt_phase("captured");
+        // A failed save changes nothing: the previous checkpoint and the whole log stay.
+        let id = store.save(snap.core(), watermark)?;
+        drop(snap);
+        #[cfg(test)]
+        self.inner.ckpt_phase("saved");
+        let mut guard = self.inner.wal.lock().expect("wal lock poisoned");
+        let wal = guard.as_mut().ok_or_else(|| Error::Recovery("write-ahead log is not installed".into()))?;
+        wal.checkpoint_bytes = dir_size(&wal.root.join("snap"));
+        let log_reset = wal.next_txn - 1 == watermark;
+        if log_reset {
+            if let Err(e) = wal.log.reset() {
+                let reason = format!("log reset failed after checkpoint {id}: {e}");
+                self.inner.mark_failed(reason.clone());
+                return Err(Error::NeedsReopen(reason));
+            }
+        }
+        Ok(ConcurrentCheckpoint { id, watermark, log_reset })
+    }
+
+    /// [`Database::checkpoint_concurrent`] on a new thread, so the caller does not wait for
+    /// the save either. Join the handle for the outcome. The thread keeps the database (and
+    /// its directory lock) alive until it finishes.
+    pub fn spawn_checkpoint(&self) -> std::thread::JoinHandle<Result<ConcurrentCheckpoint>> {
+        let db = self.clone();
+        std::thread::Builder::new()
+            .name("nodus-checkpoint".into())
+            .spawn(move || db.checkpoint_concurrent())
+            .expect("spawn checkpoint thread")
     }
 
     /// The compaction policy every commit applies. Panics on inherited child use
@@ -510,10 +838,14 @@ impl Database {
     /// thread raises instead of deadlocking).
     ///
     /// Panics with the [`Error::ForkUnsafe`] message from a forked child (see
-    /// [`Database::check_fork`]); [`Database::try_write`] returns the error instead.
+    /// [`Database::check_fork`]), and with the [`Error::ReadOnly`] message on a read-only
+    /// database; [`Database::try_write`] returns the error instead.
     pub fn write(&self) -> WriteTxn {
         if let Err(e) = self.check_fork() {
             panic!("{e}");
+        }
+        if self.is_read_only() {
+            panic!("{}", Error::ReadOnly);
         }
         self.inner.acquire_writer();
         self.begin()
@@ -522,6 +854,9 @@ impl Database {
     /// Begins a write transaction, or returns [`Error::WriterBusy`] if one is already open.
     pub fn try_write(&self) -> Result<WriteTxn> {
         self.check_fork()?;
+        if self.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
         self.inner.refuse_if_failed()?;
         let mut busy = self.inner.writer_busy.lock().expect("writer lock poisoned");
         if *busy {
@@ -535,6 +870,9 @@ impl Database {
     /// [`Database::write`] that returns the fork error instead of panicking.
     fn try_write_blocking(&self) -> Result<WriteTxn> {
         self.check_fork()?;
+        if self.is_read_only() {
+            return Err(Error::ReadOnly);
+        }
         self.inner.refuse_if_failed()?;
         Ok(self.write())
     }
@@ -576,6 +914,39 @@ pub struct DurableOptions {
     /// After a failed apply of an already-durable commit, how long to wait for outstanding
     /// readers of the current snapshot to drain before the single retry (default 100 ms).
     pub drain_wait: Duration,
+    /// Open the directory **read-only** (default `false`; see [`Database::open_read_only`]).
+    ///
+    /// Loads the latest checkpoint and replays the committed log tail into memory, exactly as
+    /// a read-write open would, but never appends to, truncates, or resets the log, never
+    /// writes a checkpoint, and creates nothing (a missing directory is an error). A torn
+    /// tail is ignored in memory rather than repaired on disk. Writes and checkpoints return
+    /// [`Error::ReadOnly`]. A shared lock on `.nodus.lock` keeps a read-write opener out for
+    /// as long as the handle lives (and a read-write opener keeps this open out).
+    ///
+    /// Limits: the checkpoint store's own open still garbage-collects orphaned snapshot
+    /// directories (leftovers of a crashed checkpoint that no `MANIFEST` references) and
+    /// creates its `.checkpoint.lock`, so a read-only open needs a writable directory and
+    /// is not a guarantee of byte-for-byte unmodified files. The in-memory view is the state
+    /// at open time; it does not follow a writer that opens afterwards.
+    pub read_only: bool,
+    /// Group commit (default `false`): concurrent committers share log writes and fsyncs.
+    ///
+    /// Still a single writer: transactions are built one at a time, but a committer no longer
+    /// holds the writer slot while its record is flushed. It enqueues its (fully built)
+    /// snapshot, releases the slot, and waits; the next writer builds on that committed state
+    /// while one waiter -- the leader -- writes every queued record with one write and one
+    /// fsync. A commit returns `Ok` only after its record is flushed *and* its snapshot is
+    /// published, so durable-before-publish still holds, and readers only ever see durable
+    /// states (intermediate states of a group are skipped). One writer sees no benefit and
+    /// pays one extra queue hop; the gain needs several threads committing at once.
+    ///
+    /// Differences from the default path: the snapshot is built *before* the record is
+    /// written (a build failure aborts that transaction cleanly instead of using the
+    /// retry-then-`NeedsReopen` path); a failed flush puts the database in
+    /// [`Error::NeedsReopen`] for every commit in or behind the failed group; the log-bound
+    /// checkpoint runs on the leader (other writers keep building meanwhile). Combining this
+    /// with [`SlotReusePolicy::EpochRetired`] is not tested.
+    pub group_commit: bool,
 }
 
 impl Default for DurableOptions {
@@ -586,6 +957,8 @@ impl Default for DurableOptions {
             min_log_bound_bytes: 4 * 1024 * 1024,
             recovery_memory_limit: MemoryLimit::default().0,
             drain_wait: Duration::from_millis(100),
+            read_only: false,
+            group_commit: false,
         }
     }
 }
@@ -594,7 +967,7 @@ impl Default for DurableOptions {
 /// by the holder of the writer slot.
 pub(crate) struct Wal {
     log: Log,
-    store: CheckpointStore,
+    store: Arc<CheckpointStore>,
     root: PathBuf,
     opts: DurableOptions,
     /// ID the next committed transaction gets; always above the checkpoint watermark and
@@ -629,6 +1002,46 @@ fn dir_size(path: &Path) -> u64 {
 
 fn wal_has_segments(root: &Path) -> bool {
     nodus_store::segment::list_segments(&root.join(WAL_DIR)).map(|s| !s.is_empty()).unwrap_or(false)
+}
+
+/// Most transactions applied to one working copy (and published once) during replay.
+const REPLAY_BATCH_TXNS: usize = 256;
+/// A replay batch also closes once its log bodies total this many bytes.
+const REPLAY_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// The committed `Data` records above `watermark` found in the log directory `wal_dir`,
+/// without opening a [`Log`] (which would repair the tail on disk). A directory with no log
+/// yields no records. A torn record anywhere but the last segment is corruption, as in
+/// [`Log::open`].
+fn read_only_log_records(wal_dir: &Path, watermark: u64, limit: u64) -> Result<Vec<Record>> {
+    let segments = match nodus_store::segment::list_segments(wal_dir) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let mut total = 0u64;
+    for (_, path) in &segments {
+        total += std::fs::metadata(path)?.len();
+    }
+    if total > limit {
+        return Err(Error::Recovery(format!(
+            "log is {total} bytes, exceeding the {limit}-byte recovery memory-check limit; refusing to replay"
+        )));
+    }
+    let replayed = nodus_store::log::replay(wal_dir)?;
+    if let Some(torn) = &replayed.torn_segment {
+        if segments.last().map(|(_, p)| p) != Some(&torn.path) {
+            return Err(Error::Recovery(format!(
+                "log segment {} is corrupt but is not the last segment",
+                torn.path.display()
+            )));
+        }
+    }
+    Ok(replayed
+        .records
+        .into_iter()
+        .filter(|r| r.kind == nodus_store::RecordKind::Data && r.txn_id > watermark)
+        .collect())
 }
 
 #[cfg(test)]
@@ -718,11 +1131,89 @@ fn apply_ops(t: &mut WriteTxn, ops: &[WalOp]) -> Result<()> {
 /// writer slot, the log, or the published snapshot.
 fn rebuild_from_ops(db: &Arc<Inner>, ops: &[WalOp]) -> Result<WorkingSnapshot> {
     let mut t = db.begin_txn(false);
-    apply_ops(&mut t, ops)?;
-    t.working.take().ok_or(Error::TransactionFinished)
+    let applied = apply_ops(&mut t, ops);
+    // Take the working copy out first so dropping `t` never releases the caller's writer slot.
+    let working = t.working.take();
+    applied?;
+    working.ok_or(Error::TransactionFinished)
 }
 
 impl Inner {
+    /// Blocks until commit `seq` is durable and published, becoming the flush leader when no
+    /// one else is flushing. Returns [`Error::NeedsReopen`] if a flush failed first.
+    fn wait_durable(&self, seq: u64) -> Result<()> {
+        let g = self.group.get().expect("group queue installed");
+        let mut st = g.state.lock().expect("group lock poisoned");
+        loop {
+            if st.durable_seq >= seq {
+                return Ok(());
+            }
+            if let Some(reason) = &st.failed {
+                return Err(Error::NeedsReopen(format!("this commit's group was not made durable: {reason}")));
+            }
+            if st.flushing {
+                st = g.cv.wait(st).expect("group lock poisoned");
+                continue;
+            }
+            st.flushing = true;
+            let batch = std::mem::take(&mut st.pending);
+            drop(st);
+            self.flush_group(g, batch);
+            st = g.state.lock().expect("group lock poisoned");
+        }
+    }
+
+    /// Leader: writes `batch` with one write and one fsync, then publishes the newest of its
+    /// snapshots and wakes the waiters. Holds the wal lock throughout, so a checkpoint sees
+    /// the installed snapshot and the next transaction ID in agreement.
+    fn flush_group(&self, g: &GroupQueue, batch: Vec<PendingCommit>) {
+        #[cfg(test)]
+        {
+            let hook = self.flush_hook.lock().expect("hook lock poisoned").clone();
+            if let Some(hook) = hook {
+                hook(batch.len());
+            }
+        }
+        let outcome = (|| -> std::result::Result<(), String> {
+            let mut guard = self.wal.lock().expect("wal lock poisoned");
+            let wal = guard.as_mut().ok_or_else(|| "write-ahead log is not installed".to_string())?;
+            let first_id = wal.next_txn;
+            let mut txns: Vec<(u64, Vec<Vec<u8>>)> = Vec::new();
+            let mut incoming = 0u64;
+            for p in &batch {
+                if let Some(body) = &p.body {
+                    incoming += body.len() as u64;
+                    txns.push((first_id + txns.len() as u64, vec![body.clone()]));
+                }
+            }
+            if !txns.is_empty() {
+                self.enforce_log_bound(wal, incoming).map_err(|e| format!("log-bound checkpoint failed: {e}"))?;
+                wal.log.append_group(&txns).map_err(|e| format!("log append failed: {e}"))?;
+                wal.next_txn += txns.len() as u64;
+            }
+            let last = batch.last().expect("flush of a non-empty batch");
+            let mut st = g.state.lock().expect("group lock poisoned");
+            self.install_arc(Arc::clone(&last.snapshot));
+            st.durable_seq = last.seq;
+            if !txns.is_empty() {
+                st.stats.groups += 1;
+                st.stats.transactions += txns.len() as u64;
+            }
+            if st.durable_seq == st.last_seq {
+                st.head = None;
+            }
+            Ok(())
+        })();
+        let mut st = g.state.lock().expect("group lock poisoned");
+        st.flushing = false;
+        if let Err(reason) = outcome {
+            self.mark_failed(reason.clone());
+            st.failed = Some(reason);
+        }
+        drop(st);
+        g.cv.notify_all();
+    }
+
     /// Waits (bounded) until nobody but the database itself holds the current snapshot.
     fn wait_for_readers(&self, max: Duration) {
         let start = Instant::now();
@@ -740,7 +1231,11 @@ impl Inner {
     fn enforce_log_bound(&self, wal: &mut Wal, incoming: u64) -> Result<()> {
         let used = wal.log.total_bytes();
         if used > 0 && used + incoming + 64 > wal.bound() {
-            self.checkpoint_locked(wal)?;
+            // Skipped (not waited for) while a concurrent checkpoint is mid-save: waiting
+            // here would hold the log lock the checkpoint needs to finish.
+            if let Some(_token) = self.ckpt_try_acquire() {
+                self.checkpoint_locked(wal)?;
+            }
         }
         Ok(())
     }
@@ -859,9 +1354,47 @@ impl WriteTxn {
     pub fn commit(mut self) -> Result<CommitStats> {
         self.db.check_fork()?;
         let working = self.working.take().ok_or(Error::TransactionFinished)?;
+        if self.db.group.get().is_some() {
+            // Releases the writer slot itself, before waiting for durability.
+            return self.commit_grouped(working);
+        }
         let result = self.commit_working(working);
         self.release_writer();
         result
+    }
+
+    /// Group-commit lifecycle: build the snapshot, enqueue it behind earlier commits, release
+    /// the writer slot, then wait until a leader has flushed and published it.
+    fn commit_grouped(&mut self, working: WorkingSnapshot) -> Result<CommitStats> {
+        let db = Arc::clone(&self.db);
+        let policy = *db.policy.lock().expect("policy lock poisoned");
+        let mut stats = CommitStats::default();
+        let enqueued = (|| -> Result<u64> {
+            db.refuse_if_failed()?;
+            if self.tainted {
+                return Err(Error::Internal(
+                    "a mutation failed with an engine fault part-way through this transaction; \
+                     it cannot be made durable and was not committed"
+                        .into(),
+                ));
+            }
+            let snapshot = Arc::new(publish_attempt(&db, working, policy, &mut stats)?);
+            let body = (!self.ops.is_empty()).then(|| encode_ops(&self.ops));
+            let g = db.group.get().expect("group queue installed");
+            let mut st = g.state.lock().expect("group lock poisoned");
+            if let Some(reason) = &st.failed {
+                return Err(Error::NeedsReopen(reason.clone()));
+            }
+            st.last_seq += 1;
+            let seq = st.last_seq;
+            st.head = Some(Arc::clone(&snapshot));
+            st.pending.push(PendingCommit { seq, body, snapshot });
+            Ok(seq)
+        })();
+        // The next writer may now build on this commit; our own wait happens without the slot.
+        self.release_writer();
+        db.wait_durable(enqueued?)?;
+        Ok(stats)
     }
 
     /// The commit lifecycle. In-memory: build the new snapshot, swap it in. Durable

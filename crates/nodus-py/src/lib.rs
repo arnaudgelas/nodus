@@ -164,7 +164,7 @@ fn to_py_err(e: Error) -> PyErr {
         Error::TransactionFinished => PyRuntimeError::new_err(msg),
         Error::Io(_) => PyOSError::new_err(msg),
         Error::NeedsReopen(_) => NeedsReopenError::new_err(msg),
-        Error::Checkpoint(_) | Error::Internal(_) | Error::Recovery(_) => NodusError::new_err(msg),
+        Error::Checkpoint(_) | Error::Internal(_) | Error::Recovery(_) | Error::ReadOnly => NodusError::new_err(msg),
         Error::Hif { .. } => HifError::new_err(msg),
         Error::Format { .. } => FormatError::new_err(msg),
         Error::NotInView { .. } | Error::ViewNotSquare => ViewError::new_err(msg),

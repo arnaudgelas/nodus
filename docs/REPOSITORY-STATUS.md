@@ -79,8 +79,8 @@ The opt-out is tested in isolation; real-fork tests cover Database and WriteTxn,
 |---|---|---|
 | Release | Run Linux x86-64/aarch64 and macOS wheel workflows | No remote or runner is configured here. Static validation cannot establish successful builds, repaired wheels, artifact layouts, or runtime coexistence. |
 | Product | P-005 user validation and mutation interviews | At least 3 of 5 external users validating the role model and actual workload evidence. Engineering is already authorized by override; funding/product validation is still incomplete. |
-| v1 | Durable facade: remaining gaps | Checkpoints run synchronously on the writer slot (writers block, readers do not); the design's background-thread checkpoint with a per-segment watermark is not built. Fsync is per commit (no group commit on the facade path). Crash evidence is simulated (log-step injection in `nodus-store`, torn-tail/bit-flip sweeps and publish failpoints in `nodus`) plus real `SIGKILL` of a child process (`crates/nodus/tests/kill_process.rs`); never a power cut. Replay publishes once per logged transaction (not batched) and does not preserve `Snapshot::epoch`. `RecoveryMode::ReadOnly` is not exposed on `Database::open`. Python bindings do not expose `open`/`checkpoint`. Not yet mutation/fork tested with an inherited durable handle. |
 | v1 | Epoch retirement and background compaction (opt-in built; default unchanged) | Built as opt-in only: `CompactionPolicy::Deferred`, `Database::compact*`, background `Compactor`, `SlotReusePolicy::EpochRetired` plus a reader-pinning snapshot ledger, in core and the facade; oracle-differential tests cover pinned readers, stale plans and a concurrent compactor. Default stays EveryCommit/Immediate until workload evidence justifies OLTP tiering. Measured on this tree (release, Apple M-series, 1M-edge relation, 400 single-edge commits; `docs/measurements/maintenance/`): EveryCommit p50 7.3 ms; foreground tiered:4:4 p50 0.21 ms / p99 4.1 ms at 5 levels (1-hop read 99 -> 360 ns); Deferred(8)+background compactor p50 0.21 ms but p99 24-54 ms (backpressure merges plus compactor contention; 37-42 of ~63 full-compaction merges went stale), so it did not beat foreground tiering on tail latency; epoch retirement cost 1.1x slots with no reader pinned and 6x (60,000 vs 10,000) with one reader pinned across 50 churn rounds. One quiet-machine repeat varied p99 by 2x; treat as indicative. Checkpoint save now records slots pending retirement as reusable (no readers exist in a file; format unchanged), covered by an oracle test. Remaining: no wake-on-commit trigger, no multi-process or WAL interaction, Python binding exposes only the `deferred` policy name. |
+| v1 | Durable facade: remaining gaps | The default `checkpoint()` and the log-bound checkpoint still run synchronously on the writer slot. `checkpoint_concurrent()` / `spawn_checkpoint()` do not block writers, but the design's per-segment watermark is not built: the log is discarded only if no commit landed during the save (else kept whole, replay skips covered IDs), because dropping just the covered prefix needs the log to accept missing leading segments (a log-format change owned by another lane). Group commit is opt-in (`DurableOptions::group_commit`) and unproven under a failing flush (a flush error is not fault-injected). Crash evidence is simulated (log-step injection in `nodus-store`, torn-tail/bit-flip/torn-group sweeps, checkpoint-phase crash copies and publish failpoints in `nodus`), plus real `SIGKILL` of a child process (`crates/nodus/tests/kill_process.rs`); never a power cut. Replay is batched but `Snapshot::epoch` is not preserved (epochs restart at load and count replay batches; preserving them would need the epoch in the log or checkpoint). Read-only open does not follow a later writer, and the checkpoint store's own open still garbage-collects orphan snapshot directories. Replay uses the default `SlotReusePolicy` and compaction policy regardless of what the original run used (not persisted). Python bindings expose `open`/`checkpoint` (not the concurrent checkpoint, group commit or read-only open). |
 | Persistence | Compression | Zstd framing, decoder limits, compatibility/versioning and measurements; no new dependency was introduced here. |
 | Persistence | End-to-end streaming load and bounded recovery memory | Done for BOOL matrices, identified relations, columns and generations (see the streaming-load paragraph above). Remaining: the catalog is still one buffered file; identified side tables are still nested `BTreeMap`/`Vec` structures (about 179 B/edge); column and identified budget charges are documented estimates; zstd and dense-`Ap`-on-disk are unchanged. Linux and quiet-machine timing repeats are not run. |
 | Persistence | Detect missing final log segments | Built: a versioned, CRC'd `TAIL` manifest (`nodus-store/src/tail.rs`) records the last durably created segment index and the last sealed commit ID; it is published (tmp + fsync + rename + dir fsync) after a segment is created and before any record lands in it. `open`/`replay` reject a missing suffix with `InvalidData` ("log tail truncated"). Segment format unchanged; manifest-less (legacy) logs are accepted and upgraded by `open`. Tested by crash injection at every step of rollover/group/reset, suffix-deletion sweeps and manifest bit-flip/truncation/version tests. Remaining: deleting `TAIL` itself, or a log that never rolled (single segment, no manifest), is undetectable; a duplicated data-only uncommitted tail is still indistinguishable from an ordinary one; earlier torn segments are still rejected without a repair path. |
@@ -145,7 +145,29 @@ install the log. Implemented and tested:
   single process, single writer.
 
 Still not demonstrated: power loss (un-synced data actually lost or reordered), a disk that
-lies about flush, the missing-final-segment case (below), and anything for Python bindings.
+lies about flush, and crash coverage for the Python bindings. (Missing-final-segment deletion is now detected by the log `TAIL` manifest.)
+
+Added in the hardening lane (all tested in `durable_tests.rs` / `tests/fork_process.rs`):
+
+- **Read-only open** (`Database::open_read_only`, `DurableOptions::read_only`): checkpoint load plus
+  in-memory replay of the committed log tail; the log is neither truncated, appended nor reset
+  (byte-identical files after open, torn tail ignored in memory), writes/checkpoints return
+  `Error::ReadOnly`, a shared directory lock excludes a read-write opener.
+- **Batched replay**: up to 256 transactions (or 16 MiB of log bodies) per publish; final state
+  equals per-transaction replay (oracle), `Snapshot::epoch` is not preserved.
+- **Group commit** (`DurableOptions::group_commit`, off by default): a committer enqueues its built
+  snapshot, releases the writer slot, and a leader writes every queued record with one write and
+  one fsync (`Log::append_group`); readers see only durable states and `commit` returns after
+  the flush and publish. Tests: gated deterministic batching, torn-group sweep at every byte (a
+  growing prefix of whole transactions), 8-thread stress with reopen, oracle runs with
+  checkpoints and the log bound.
+- **Concurrent checkpoint** (`checkpoint_concurrent`, `spawn_checkpoint`): the save runs with no
+  writer slot and no log lock. Tests park the checkpoint mid-flight, prove writers proceed, and
+  recover byte copies taken before the save, after the save, and after finishing, against the
+  oracle; racing checkpoint threads against committing threads (plain and group) lose nothing.
+- **Fork**: an inherited durable handle (and an inherited open transaction) refuses every
+  log/checkpoint path in a real forked child, cannot reopen the directory, and leaves the log
+  untouched (plain and group commit).
 
 ## Validation and cleanup
 
