@@ -56,6 +56,8 @@ pub enum Token {
     Question,
     /// `|`
     Pipe,
+    /// `+=` (property-map merge in `SET`)
+    PlusEq,
     /// End of input.
     Eof,
 }
@@ -83,6 +85,10 @@ pub fn lex(src: &str) -> Result<Vec<(Token, usize)>> {
             b'*' => out.push((Token::Star, start)),
             b'?' => out.push((Token::Question, start)),
             b'|' => out.push((Token::Pipe, start)),
+            b'+' if next == Some(b'=') => {
+                out.push((Token::PlusEq, start));
+                i += 1;
+            }
             b'[' => out.push((Token::LBracket, start)),
             b']' if next == Some(b'=') => {
                 out.push((Token::HyperClose, start));

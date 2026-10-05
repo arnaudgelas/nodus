@@ -61,10 +61,12 @@ pub mod error;
 pub mod lexer;
 pub mod parser;
 pub mod value;
+pub mod write;
 
 pub use binder::{lower, verify_scopes, Cell, Compiled, Origin, Output};
 pub use error::{GqlError, Result};
 pub use parser::parse;
+pub use write::{execute_write, execute_write_in, parse_write, WriteCounts, WriteOutput, WriteStatement};
 
 /// Parse and bind `text`.
 pub fn compile(text: &str) -> Result<Compiled> {

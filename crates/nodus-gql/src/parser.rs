@@ -20,6 +20,36 @@ pub fn parse(src: &str) -> Result<Query> {
     Ok(q)
 }
 
+/// Parse the read prefix of a write statement (`MATCH .. [WHERE ..] {OPTIONAL MATCH ..}`, no
+/// `RETURN`) from an already-lexed token slice that ends in [`Token::Eof`]. Used by
+/// [`crate::write`]; the returned query has empty `returns`.
+pub(crate) fn parse_match_prefix(toks: Vec<(Token, usize)>) -> Result<Query> {
+    let mut p = Parser { toks, i: 0 };
+    let mut q = Query {
+        patterns: Vec::new(),
+        predicates: Vec::new(),
+        optionals: Vec::new(),
+        returns: Vec::new(),
+        limit: None,
+        call: None,
+        unions: Vec::new(),
+    };
+    p.expect_kw("MATCH")?;
+    let (patterns, predicates) = p.match_part()?;
+    q.patterns = patterns;
+    q.predicates = predicates;
+    while p.eat_kw("OPTIONAL") {
+        p.expect_kw("MATCH")?;
+        let patterns = p.patterns()?;
+        let predicates = p.where_clause()?;
+        q.optionals.push(OptionalClause { patterns, predicates });
+    }
+    if p.peek() != &Token::Eof {
+        return syntax(p.pos(), format!("unexpected {:?} before the write clause", p.peek()));
+    }
+    Ok(q)
+}
+
 impl Parser {
     fn peek(&self) -> &Token {
         &self.toks[self.i].0
