@@ -282,6 +282,7 @@ name = "nodus-py"
 version = "0.0.0"
 dependencies = [
  "nodus",
+ "nodus-gql",
  "numpy",
  "pyo3",
  "pyo3-build-config",

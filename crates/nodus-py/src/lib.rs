@@ -41,7 +41,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use nodus::{
-    ComembershipForm, CompactionPolicy, Direction, EdgeId, Error, JoinKind, JoinSpec, MaxHops, QuerySpec, QueryStep, RelationKind, Value,
+    ComembershipForm, CompactionPolicy, Direction, DurableOptions, SlotReusePolicy, EdgeId, Error, JoinKind, JoinSpec, MaxHops, QuerySpec, QueryStep, RelationKind, Value,
     VertexId,
 };
 
@@ -53,6 +53,13 @@ create_exception!(nodus, HifError, NodusError, "A HIF document failed staged val
 create_exception!(nodus, FormatError, NodusError, "An interchange file failed staged validation (MatrixMarket/CSV).");
 create_exception!(nodus, NegativeCycleError, NodusError, "A negative-weight cycle is reachable from the shortest-path source.");
 create_exception!(nodus, ViewError, NodusError, "An analytics kernel was given the wrong view, or an id not in it.");
+create_exception!(
+    nodus,
+    NeedsReopenError,
+    NodusError,
+    "A durable database failed after a commit became durable; reads work, writes are refused. Reopen it."
+);
+create_exception!(nodus, GqlError, NodusError, "A GQL query failed to parse, bind, or is outside the supported subset.");
 create_exception!(
     nodus,
     ForkUnsafeError,
@@ -156,9 +163,8 @@ fn to_py_err(e: Error) -> PyErr {
         Error::ForkUnsafe { .. } => ForkUnsafeError::new_err(msg),
         Error::TransactionFinished => PyRuntimeError::new_err(msg),
         Error::Io(_) => PyOSError::new_err(msg),
-        Error::Checkpoint(_) | Error::Internal(_) | Error::Recovery(_) | Error::NeedsReopen(_) => {
-            NodusError::new_err(msg)
-        }
+        Error::NeedsReopen(_) => NeedsReopenError::new_err(msg),
+        Error::Checkpoint(_) | Error::Internal(_) | Error::Recovery(_) => NodusError::new_err(msg),
         Error::Hif { .. } => HifError::new_err(msg),
         Error::Format { .. } => FormatError::new_err(msg),
         Error::NotInView { .. } | Error::ViewNotSquare => ViewError::new_err(msg),
@@ -352,6 +358,71 @@ fn is_not_null() -> PyPredicate {
     PyPredicate { inner: nodus::Predicate::IsNotNull }
 }
 
+fn parse_policy(name: &str, fanout: Option<u64>, min_levels: Option<usize>) -> PyResult<CompactionPolicy> {
+    Ok(match name {
+        "every_commit" => CompactionPolicy::EveryCommit,
+        "size_tiered" => {
+            let (f, m) = (fanout.unwrap_or(4), min_levels.unwrap_or(2));
+            if f < 1 || m < 2 {
+                return Err(PyValueError::new_err("size_tiered needs fanout >= 1 and min_levels >= 2"));
+            }
+            CompactionPolicy::size_tiered(f, m)
+        }
+        "deferred" => {
+            let m = min_levels.unwrap_or(8);
+            if m < 2 {
+                return Err(PyValueError::new_err("deferred needs min_levels (the max level count) >= 2"));
+            }
+            CompactionPolicy::deferred(m)
+        }
+        other => return Err(PyValueError::new_err(format!("unknown policy {other:?}"))),
+    })
+}
+
+fn gql_to_py_err(e: nodus_gql::GqlError) -> PyErr {
+    match e {
+        nodus_gql::GqlError::Engine(e) => to_py_err(e),
+        other => GqlError::new_err(other.to_string()),
+    }
+}
+
+/// Run GQL `text` against `snap`; every result shape becomes a list of dicts.
+fn run_gql<'py>(py: Python<'py>, snap: &nodus::Snapshot, text: &str) -> PyResult<Bound<'py, PyList>> {
+    use nodus_gql::Output;
+    let out = nodus_gql::execute(snap, text).map_err(gql_to_py_err)?;
+    let list = PyList::empty(py);
+    match out {
+        Output::Vertices(vs) => {
+            for v in vs {
+                let d = PyDict::new(py);
+                d.set_item("vertex", v.to_raw())?;
+                list.append(d)?;
+            }
+        }
+        Output::Rows { rows, .. } => return rows_to_py(py, &rows),
+        Output::Count(n) => {
+            let d = PyDict::new(py);
+            d.set_item("count", n)?;
+            list.append(d)?;
+        }
+        Output::Edges(es) => {
+            for e in es {
+                let d = PyDict::new(py);
+                d.set_item("edge", e.to_raw())?;
+                list.append(d)?;
+            }
+        }
+        Output::VertexSets(sets) => {
+            let d = PyDict::new(py);
+            for (name, vs) in sets {
+                d.set_item(name, raws(&vs))?;
+            }
+            list.append(d)?;
+        }
+    }
+    Ok(list)
+}
+
 /// An embedded hypergraph database. `Database()` is in-memory; `Database.load(path)` opens a
 /// checkpoint directory; `save(path)` writes one.
 #[pyclass(name = "Database")]
@@ -407,31 +478,141 @@ impl PyDatabase {
         })
     }
 
-    /// Set the compaction policy: `set_policy("every_commit")` or
-    /// `set_policy("size_tiered", fanout=4, min_levels=2)`.
+    /// Set the compaction policy: `set_policy("every_commit")`,
+    /// `set_policy("size_tiered", fanout=4, min_levels=2)` or `set_policy("deferred", min_levels=8)`.
     #[pyo3(signature = (name, fanout=None, min_levels=None))]
     fn set_policy(&self, name: &str, fanout: Option<u64>, min_levels: Option<usize>) -> PyResult<()> {
         fork_guard()?;
-        let policy = match name {
-            "every_commit" => CompactionPolicy::EveryCommit,
-            "size_tiered" => {
-                let (f, m) = (fanout.unwrap_or(4), min_levels.unwrap_or(2));
-                if f < 1 || m < 2 {
-                    return Err(PyValueError::new_err("size_tiered needs fanout >= 1 and min_levels >= 2"));
-                }
-                CompactionPolicy::size_tiered(f, m)
-            }
-            "deferred" => {
-                let m = min_levels.unwrap_or(8);
-                if m < 2 {
-                    return Err(PyValueError::new_err("deferred needs min_levels (the max level count) >= 2"));
-                }
-                CompactionPolicy::deferred(m)
-            }
-            other => return Err(PyValueError::new_err(format!("unknown policy {other:?}"))),
-        };
-        self.inner.set_policy(policy);
+        self.inner.set_policy(parse_policy(name, fanout, min_levels)?);
         Ok(())
+    }
+
+    /// Open (creating if needed) a **durable** database in the directory `path`: loads the
+    /// latest checkpoint, replays the write-ahead log, and makes every later commit durable
+    /// before it is published. One opener per directory (a second `open` raises `OSError`).
+    /// Optional keywords tune `DurableOptions`; `drain_wait_ms` is in milliseconds.
+    #[staticmethod]
+    #[pyo3(signature = (path, segment_size_bytes=None, log_bound_percent=None, min_log_bound_bytes=None, recovery_memory_limit=None, drain_wait_ms=None))]
+    fn open(
+        path: &str,
+        segment_size_bytes: Option<u64>,
+        log_bound_percent: Option<u64>,
+        min_log_bound_bytes: Option<u64>,
+        recovery_memory_limit: Option<u64>,
+        drain_wait_ms: Option<u64>,
+    ) -> PyResult<Self> {
+        fork_guard()?;
+        mark_engine_touched();
+        let mut opts = DurableOptions::default();
+        if let Some(v) = segment_size_bytes {
+            opts.segment_size_bytes = v;
+        }
+        if let Some(v) = log_bound_percent {
+            opts.log_bound_percent = v;
+        }
+        if let Some(v) = min_log_bound_bytes {
+            opts.min_log_bound_bytes = v;
+        }
+        if let Some(v) = recovery_memory_limit {
+            opts.recovery_memory_limit = v;
+        }
+        if let Some(v) = drain_wait_ms {
+            opts.drain_wait = std::time::Duration::from_millis(v);
+        }
+        Ok(PyDatabase { inner: nodus::Database::open_with(path, opts).py()? })
+    }
+
+    /// `True` for a database created by `Database.open`.
+    #[getter]
+    fn is_durable(&self) -> PyResult<bool> {
+        fork_guard()?;
+        Ok(self.inner.is_durable())
+    }
+
+    /// `None`, or the reason string once the database is in the `NeedsReopenError` state
+    /// (reads still work on the last published snapshot; every write is refused).
+    #[getter]
+    fn needs_reopen(&self) -> PyResult<Option<String>> {
+        fork_guard()?;
+        Ok(self.inner.needs_reopen())
+    }
+
+    /// Bytes of write-ahead log on disk (`None` for an in-memory database).
+    #[getter]
+    fn wal_bytes(&self) -> PyResult<Option<u64>> {
+        fork_guard()?;
+        Ok(self.inner.wal_bytes())
+    }
+
+    /// Checkpoint a durable database now (saves the snapshot and discards the log); returns the
+    /// checkpoint sequence number. Raises `NodusError` on an in-memory database.
+    fn checkpoint(&self) -> PyResult<u64> {
+        fork_guard()?;
+        self.inner.checkpoint().py()
+    }
+
+    /// One compaction pass off the commit path with `policy` (same arguments as `set_policy`;
+    /// default `"every_commit"`, i.e. full compaction). Returns a report dict.
+    #[pyo3(signature = (name="every_commit", fanout=None, min_levels=None))]
+    fn compact_with<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        fanout: Option<u64>,
+        min_levels: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        fork_guard()?;
+        let policy = parse_policy(name, fanout, min_levels)?;
+        let r = self.inner.compact_with(policy).py()?;
+        let d = PyDict::new(py);
+        d.set_item("merges_planned", r.merges_planned)?;
+        d.set_item("merges_applied", r.merges_applied)?;
+        d.set_item("merges_stale", r.merges_stale)?;
+        d.set_item("levels_before", r.levels_before)?;
+        d.set_item("levels_after", r.levels_after)?;
+        d.set_item("plan_micros", r.plan_micros)?;
+        d.set_item("apply_micros", r.apply_micros)?;
+        Ok(d)
+    }
+
+    /// Full compaction of every relation (`compact_with("every_commit")`).
+    fn compact<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.compact_with(py, "every_commit", None, None)
+    }
+
+    /// The slot-reuse policy: `"immediate"` (default) or `"epoch_retired"`.
+    #[getter]
+    fn slot_reuse(&self) -> PyResult<&'static str> {
+        fork_guard()?;
+        Ok(match self.inner.slot_reuse() {
+            SlotReusePolicy::Immediate => "immediate",
+            SlotReusePolicy::EpochRetired => "epoch_retired",
+        })
+    }
+
+    /// Set the slot-reuse policy for subsequent commits: `"immediate"` or `"epoch_retired"`.
+    fn set_slot_reuse(&self, name: &str) -> PyResult<()> {
+        fork_guard()?;
+        let p = match name {
+            "immediate" => SlotReusePolicy::Immediate,
+            "epoch_retired" => SlotReusePolicy::EpochRetired,
+            other => return Err(PyValueError::new_err(format!("unknown slot-reuse policy {other:?}"))),
+        };
+        self.inner.set_slot_reuse(p);
+        Ok(())
+    }
+
+    /// Number of distinct published snapshots still alive (1 = no reader pins an older one).
+    #[getter]
+    fn live_snapshots(&self) -> PyResult<usize> {
+        fork_guard()?;
+        Ok(self.inner.live_snapshots())
+    }
+
+    /// Run a GQL query against the current snapshot; see `Snapshot.query`.
+    fn query<'py>(&self, py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyList>> {
+        fork_guard()?;
+        run_gql(py, &self.inner.snapshot(), text)
     }
 
     fn __repr__(&self) -> String {
@@ -631,6 +812,16 @@ struct PySnapshot {
 
 #[pymethods]
 impl PySnapshot {
+    /// Run a GQL query (`MATCH ... RETURN ...`, see `nodus-gql`) and return a list of dicts:
+    /// `RETURN x` -> `{"vertex": id}`; `x.col` / several columns -> `{"vertex": id, col: value}`;
+    /// `COUNT(x)` -> `[{"count": n}]`; a hyperedge variable -> `{"edge": id}`; several vertex
+    /// variables -> one dict `{var: [ids]}`. Raises `GqlError` for syntax, binding or
+    /// unsupported-subset failures, and the usual engine exceptions otherwise.
+    fn query<'py>(&self, py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyList>> {
+        fork_guard()?;
+        run_gql(py, &self.inner, text)
+    }
+
     #[getter]
     fn epoch(&self) -> u64 {
         self.inner.epoch()
@@ -1736,6 +1927,8 @@ fn nodus_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ViewError", py.get_type::<ViewError>())?;
     m.add("NegativeCycleError", py.get_type::<NegativeCycleError>())?;
     m.add("ForkUnsafeError", py.get_type::<ForkUnsafeError>())?;
+    m.add("NeedsReopenError", py.get_type::<NeedsReopenError>())?;
+    m.add("GqlError", py.get_type::<GqlError>())?;
     m.add("LABEL_COLUMN_PREFIX", nodus::LABEL_COLUMN_PREFIX)?;
     m.add("HIF_ID_COLUMN", nodus::hif::HIF_ID_COLUMN)?;
     m.add("CSV_LABEL_COLUMN", nodus::io::csv::LABEL_COLUMN)?;
