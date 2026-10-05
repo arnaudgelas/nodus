@@ -41,7 +41,7 @@ index.
   Only macOS arm64 has been built and exercised; Linux wheels are not built.
 - **What it is:** an embedded, in-memory property graph plus role-typed hypergraph engine over
   sparse matrices. A library, not a server. Persistence is whole-database checkpoints
-  ([section 3](#3-open-save-load)); there is no write-ahead log yet.
+  ([section 3](#3-open-save-load)); a durable database opened with `Database::open` (Python `Database.open`) adds a write-ahead log.
 
 Names are used identically in both languages unless a section says otherwise. Rust methods return
 `nodus::Result<T>`; the Python binding raises exceptions ([section 12](#12-error-handling)).
@@ -112,7 +112,7 @@ with tempfile.TemporaryDirectory() as tmp:
   `save` was called; readers and an open write transaction are not blocked.
 - `load(path)` reads the checkpoint the `MANIFEST` names and rebuilds a database with the same
   ids. A missing directory or one with no checkpoint gives an empty database.
-- **Anything not saved is lost.** There is no log; a crash between saves loses the commits since
+- **Anything not saved is lost** unless the database was opened with `open` (see below). `save` has no log; a crash between saves loses the commits since
   the last save.
 - **Format facts that matter to you** (`docs/format.md`, section 15 and
   `docs/design/05-persistence.md` section 1a): the checkpoint is uncompressed (no zstd) and carries
@@ -123,6 +123,73 @@ with tempfile.TemporaryDirectory() as tmp:
   (for 10^7 structural entries: 0.2 s to save, 7.5 s to load; identified: 0.9 s and 37.7 s).
 - Checkpoints do not carry the compaction policy; a loaded database starts with
   `CompactionPolicy::EveryCommit`.
+
+### Durable databases, compaction, slot reuse and GQL (Python)
+
+The facade's `Database::open`, `checkpoint`, `compact` and the `nodus-gql` crate are exposed in
+Python. (The Rust side is documented on the facade; this subsection covers the binding.)
+
+```python
+with tempfile.TemporaryDirectory() as tmp:
+    path = os.path.join(tmp, "db")
+    db = nodus.Database.open(path)  # durable: every commit is logged before it is published
+    assert db.is_durable and db.needs_reopen is None
+    with db.write() as txn:
+        txn.declare_relation("knows")
+        a, b = txn.add_vertex(), txn.add_vertex()
+        txn.add_edge("knows", a, b)
+    assert db.wal_bytes > 0
+    db.checkpoint()  # fold the log into a new checkpoint
+    del db  # one opener per directory: drop it before reopening
+    db = nodus.Database.open(path)
+    assert db.snapshot().vertex_count() == 2
+```
+
+```python
+db = nodus.Database()
+db.set_policy("deferred", min_levels=8)  # cheap commits, compact later
+db.set_slot_reuse("epoch_retired")  # a pinned reader's slots are never re-bound
+assert db.slot_reuse == "epoch_retired"
+report = db.compact()  # off the commit path; returns a dict of counters
+assert report["levels_after"] <= report["levels_before"]
+```
+
+```python
+db = nodus.Database()
+with db.write() as txn:
+    txn.declare_relation("knows")
+    a, b = txn.add_vertex(), txn.add_vertex()
+    for v, name in ((a, "alice"), (b, "bob")):
+        txn.set_label(v, "Person")
+        txn.set_property(v, "name", name)
+    txn.add_edge("knows", a, b)
+rows = db.query("MATCH (a:Person)-[:knows]->(x) WHERE a.name = 'alice' RETURN x.name")
+assert rows == [{"vertex": b, "name": "bob"}]
+assert db.snapshot().query("MATCH (x:Person) RETURN COUNT(x)") == [{"count": 2}]
+try:
+    db.query("MATCH (x RETURN x")
+except nodus.GqlError:  # a NodusError subclass
+    pass
+```
+
+- `Database.open(path, *, segment_size_bytes=None, log_bound_percent=None, min_log_bound_bytes=None,
+  recovery_memory_limit=None, drain_wait_ms=None)` is `Database::open_with`: it loads the latest
+  checkpoint, replays the write-ahead log, and logs every later commit before publishing it. A
+  second opener of the same directory raises `OSError`. `is_durable`, `needs_reopen` and
+  `wal_bytes` are read-only properties; `checkpoint()` returns the new sequence number and raises
+  `NodusError` on an in-memory database.
+- `needs_reopen` is `None` while healthy, otherwise the reason string. In that state reads keep
+  working and writes raise `nodus.NeedsReopenError` (a `NodusError`); reopen the directory.
+- `compact()` / `compact_with(name, fanout=None, min_levels=None)` run one compaction pass off the
+  commit path (`name` as in `set_policy`) and return a dict: `merges_planned`, `merges_applied`,
+  `merges_stale`, `levels_before`, `levels_after`, `plan_micros`, `apply_micros`.
+- `slot_reuse` / `set_slot_reuse("immediate" | "epoch_retired")` and `live_snapshots` mirror the
+  facade; `"epoch_retired"` keeps a freed slot out of reuse while a held snapshot can still see it.
+- `Database.query(text)` and `Snapshot.query(text)` run a GQL-subset query (`nodus-gql`) and return a
+  list of dicts: `RETURN x` gives `{"vertex": id}`, `RETURN x.col` gives `{"vertex": id, "col": value}`,
+  `COUNT(x)` gives `[{"count": n}]`, a hyperedge variable gives `{"edge": id}`, and several vertex
+  variables give one dict `{var: [ids]}`. Syntax, binding and unsupported-construct failures raise
+  `nodus.GqlError`; engine failures use the usual exceptions (an unknown relation is `KeyError`).
 
 ## 4. Writing: vertices, edges, hyperedges
 
@@ -1368,7 +1435,9 @@ The Python binding maps each variant to an exception (all subclass `nodus.NodusE
 | `Format { format, stage, file, line, message }` | `FormatError` | MatrixMarket/CSV rejected |
 | `Hif { stage, message }` | `HifError` | HIF rejected |
 | `NotInView { slot }`, `ViewNotSquare` | `ViewError` | kernel given the wrong kind of view, or an id not in it |
-| `Internal(String)` | `NodusError` | engine fault, not caller-actionable |
+| `Internal(String)`, `Recovery(String)` | `NodusError` | engine fault, or a durable open/checkpoint that cannot proceed |
+| `NeedsReopen(String)` | `NeedsReopenError` | durable database failed after a commit became durable; reads work, writes refused |
+| (`nodus_gql::GqlError`, not a `nodus::Error`) | `GqlError` | GQL syntax, binding or unsupported construct; its `Engine` variant maps as the row above |
 | `ForkUnsafe { owner, current }` | `ForkUnsafeError` | engine used in a forked child ([section 11](#11-threads-processes-fork-and-openmp)) |
 | `InvalidWeight(String)` | `ValueError` | SSSP weight column is non-numeric, NaN or infinite |
 | `NegativeCycle` | `NegativeCycleError` | SSSP reached a negative cycle |
@@ -1453,7 +1522,7 @@ constants were reproduced byte-exactly by an independent model.
 
 ## 14. Limitations, stated plainly
 
-- **No durability between saves.** There is a checkpoint and nothing else: no write-ahead log, no
+- **No durability between saves for `save`/`load` databases** (use `Database::open` for a write-ahead log). There is a checkpoint and nothing else there: no write-ahead log, no
   crash recovery beyond "the last `MANIFEST`". A checkpoint is fsynced and ends in a CRC32C per file
   (`V0-SCAFFOLD-STATUS.md` sections 40, 45); it is uncompressed, a full rewrite, and `save` allocates O(entries) heap (it does not stream). Load is 13-40x slower than
   save.

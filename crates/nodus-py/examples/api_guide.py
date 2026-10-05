@@ -87,6 +87,51 @@ def open_save_load():
     # [/py-open-save-load]
 
 
+def durable_compaction_gql():
+    # [py-durable]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "db")
+        db = nodus.Database.open(path)  # durable: every commit is logged before it is published
+        assert db.is_durable and db.needs_reopen is None
+        with db.write() as txn:
+            txn.declare_relation("knows")
+            a, b = txn.add_vertex(), txn.add_vertex()
+            txn.add_edge("knows", a, b)
+        assert db.wal_bytes > 0
+        db.checkpoint()  # fold the log into a new checkpoint
+        del db  # one opener per directory: drop it before reopening
+        db = nodus.Database.open(path)
+        assert db.snapshot().vertex_count() == 2
+    # [/py-durable]
+
+    # [py-compact]
+    db = nodus.Database()
+    db.set_policy("deferred", min_levels=8)  # cheap commits, compact later
+    db.set_slot_reuse("epoch_retired")  # a pinned reader's slots are never re-bound
+    assert db.slot_reuse == "epoch_retired"
+    report = db.compact()  # off the commit path; returns a dict of counters
+    assert report["levels_after"] <= report["levels_before"]
+    # [/py-compact]
+
+    # [py-gql]
+    db = nodus.Database()
+    with db.write() as txn:
+        txn.declare_relation("knows")
+        a, b = txn.add_vertex(), txn.add_vertex()
+        for v, name in ((a, "alice"), (b, "bob")):
+            txn.set_label(v, "Person")
+            txn.set_property(v, "name", name)
+        txn.add_edge("knows", a, b)
+    rows = db.query("MATCH (a:Person)-[:knows]->(x) WHERE a.name = 'alice' RETURN x.name")
+    assert rows == [{"vertex": b, "name": "bob"}]
+    assert db.snapshot().query("MATCH (x:Person) RETURN COUNT(x)") == [{"count": 2}]
+    try:
+        db.query("MATCH (x RETURN x")
+    except nodus.GqlError:  # a NodusError subclass
+        pass
+    # [/py-gql]
+
+
 def crud():
     # [py-crud]
     db = nodus.Database()
@@ -513,6 +558,7 @@ def errors():
 
 if __name__ == "__main__":
     open_save_load()
+    durable_compaction_gql()
     crud()
     hyperedges()
     golden_queries()
