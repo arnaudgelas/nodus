@@ -79,7 +79,7 @@ The opt-out is tested in isolation; real-fork tests cover Database and WriteTxn,
 |---|---|---|
 | Release | Run Linux x86-64/aarch64 and macOS wheel workflows | No remote or runner is configured here. Static validation cannot establish successful builds, repaired wheels, artifact layouts, or runtime coexistence. |
 | Product | P-005 user validation and mutation interviews | At least 3 of 5 external users validating the role model and actual workload evidence. Engineering is already authorized by override; funding/product validation is still incomplete. |
-| v1 | Durable facade: remaining gaps | Checkpoints run synchronously on the writer slot (writers block, readers do not); the design's background-thread checkpoint with a per-segment watermark is not built. Fsync is per commit (no group commit on the facade path). Crash evidence is simulated (log-step injection in `nodus-store`, torn-tail/bit-flip sweeps and publish failpoints in `nodus`), never a real `kill -9` or power cut. Replay publishes once per logged transaction (not batched) and does not preserve `Snapshot::epoch`. `RecoveryMode::ReadOnly` is not exposed on `Database::open`. Python bindings do not expose `open`/`checkpoint`. Not yet mutation/fork tested with an inherited durable handle. |
+| v1 | Durable facade: remaining gaps | Checkpoints run synchronously on the writer slot (writers block, readers do not); the design's background-thread checkpoint with a per-segment watermark is not built. Fsync is per commit (no group commit on the facade path). Crash evidence is simulated (log-step injection in `nodus-store`, torn-tail/bit-flip sweeps and publish failpoints in `nodus`) plus real `SIGKILL` of a child process (`crates/nodus/tests/kill_process.rs`); never a power cut. Replay publishes once per logged transaction (not batched) and does not preserve `Snapshot::epoch`. `RecoveryMode::ReadOnly` is not exposed on `Database::open`. Python bindings do not expose `open`/`checkpoint`. Not yet mutation/fork tested with an inherited durable handle. |
 | v1 | Epoch retirement and background compaction (opt-in built; default unchanged) | Built as opt-in only: `CompactionPolicy::Deferred`, `Database::compact*`, background `Compactor`, `SlotReusePolicy::EpochRetired` plus a reader-pinning snapshot ledger, in core and the facade; oracle-differential tests cover pinned readers, stale plans and a concurrent compactor. Default stays EveryCommit/Immediate until workload evidence justifies OLTP tiering. Measured on this tree (release, Apple M-series, 1M-edge relation, 400 single-edge commits; `docs/measurements/maintenance/`): EveryCommit p50 7.3 ms; foreground tiered:4:4 p50 0.21 ms / p99 4.1 ms at 5 levels (1-hop read 99 -> 360 ns); Deferred(8)+background compactor p50 0.21 ms but p99 24-54 ms (backpressure merges plus compactor contention; 37-42 of ~63 full-compaction merges went stale), so it did not beat foreground tiering on tail latency; epoch retirement cost 1.1x slots with no reader pinned and 6x (60,000 vs 10,000) with one reader pinned across 50 churn rounds. One quiet-machine repeat varied p99 by 2x; treat as indicative. Remaining: checkpoint save drops slots pending retirement (they become dead-forever; checkpoint lane), no wake-on-commit trigger, no multi-process or WAL interaction, Python binding exposes only the `deferred` policy name. |
 | Persistence | Compression | Zstd framing, decoder limits, compatibility/versioning and measurements; no new dependency was introduced here. |
 | Persistence | End-to-end streaming load and bounded recovery memory | Done for BOOL matrices, identified relations, columns and generations (see the streaming-load paragraph above). Remaining: the catalog is still one buffered file; identified side tables are still nested `BTreeMap`/`Vec` structures (about 179 B/edge); column and identified budget charges are documented estimates; zstd and dense-`Ap`-on-disk are unchanged. Linux and quiet-machine timing repeats are not run. |
@@ -125,8 +125,27 @@ install the log. Implemented and tested:
   checkpoint-plus-log recovery, torn final commit cut at every byte and flipped at sampled
   bits (state is exactly pre- or post-commit), publish failpoints, bound/backpressure.
 
-Still not demonstrated: real process kill or power loss, a disk that lies about flush, the
-missing-final-segment case (below), and anything for Python bindings.
+- **Real process kill** (`crates/nodus/tests/kill_process.rs`, Unix): a child process (this test
+  binary re-executed) runs seeded oracle transactions against a durable directory with a tiny
+  log bound (frequent automatic checkpoints) plus explicit checkpoints, reporting `@B n` (about
+  to commit) and `@C n` (acknowledged) over a pipe. The parent `SIGKILL`s it at a randomised
+  point (random delay, inside a commit's fsync window, or inside an explicit checkpoint),
+  reopens and requires: recovery succeeds; the state equals the oracle after exactly `k`
+  commits with `acked <= k <= started` (no acknowledged commit lost, no partial commit); read
+  API, vertex/edge counts match; a second reopen is identical; further commits and checkpoints
+  on the recovered database match the oracle and survive another reopen. Default run: 8 seeds
+  (~20 s debug). Long run: `cargo test -p nodus --release --test kill_process -- --ignored
+  --nocapture long_kill_campaign` (`NODUS_KILL_SEEDS`, `NODUS_KILL_START`). Recorded result on
+  macOS (release, 2026-10): 300 seeds, all killed by SIGKILL (142 while an explicit checkpoint
+  was in progress), 0 failures; the single in-flight commit was recovered present in 12 and
+  absent in 145 of the runs where one was in flight. No engine bug was found.
+  What it does not prove: `SIGKILL` leaves the OS page cache intact, so it cannot detect a
+  missing `fsync`/`F_FULLFSYNC` or a lying disk; kill timing is randomised but not
+  reproducible from the seed (the seed fixes the workload and kill plan, not the schedule);
+  single process, single writer.
+
+Still not demonstrated: power loss (un-synced data actually lost or reordered), a disk that
+lies about flush, the missing-final-segment case (below), and anything for Python bindings.
 
 ## Validation and cleanup
 
