@@ -757,7 +757,6 @@ fn refusals_are_explicit() {
         "over aggregates",
     );
     un("MATCH (p:Person) RETURN COUNT(*) AS n", "COUNT(*)");
-    un("MATCH (p:Person) RETURN COUNT(DISTINCT p) AS n", "DISTINCT");
     un(
         "MATCH (p:Person) RETURN COUNT(p.age) AS n",
         "COUNT(var.col)",
@@ -960,4 +959,23 @@ fn shaped_query_plans_and_explains() {
         c.spec(&snap).unwrap().is_none(),
         "a shaped query is not one engine spec"
     );
+}
+
+/// `COUNT(DISTINCT v)` is accepted (by the staged pipeline): every aggregate here already ranges
+/// over distinct bindings, so it must equal `COUNT(v)`.
+#[test]
+fn count_distinct_equals_count_under_set_semantics() {
+    let fx = build();
+    let snap = fx.db.snapshot();
+    let n = |o: &nodus_gql::Output| match o {
+        nodus_gql::Output::Count(n) => *n as i64,
+        nodus_gql::Output::Table { rows, .. } => match &rows[0][0] {
+            nodus_gql::Cell::Value(nodus::Value::I64(n)) => *n,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    let a = nodus_gql::execute(&snap, "MATCH (p:Person) RETURN COUNT(DISTINCT p) AS n").unwrap();
+    let b = nodus_gql::execute(&snap, "MATCH (p:Person) RETURN COUNT(p) AS n").unwrap();
+    assert_eq!(n(&a), n(&b));
 }

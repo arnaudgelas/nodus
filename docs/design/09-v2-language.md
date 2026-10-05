@@ -235,6 +235,33 @@ independent naive oracle in `crates/nodus-gql/tests/{common,golden_gql_v2}.rs`):
 Remaining gaps: `WITH` is only the single-variable
 `Gather -> Collect` bridge, not a general projection; no `WITH`, `UNION` or hyperedge constraint
 inside the join evaluator, and no `UNION` of joins; no undirected edges; sssp and the hypergraph
+- **Staged pipeline (`crates/nodus-gql/src/pipeline.rs`, tests `golden_gql_pipeline.rs`)**: general
+  `WITH`, repeated `MATCH` / `OPTIONAL MATCH`, and `UNION [ALL | DISTINCT]` over arbitrary
+  queries. The classic path gets the first try (so nothing that parsed before changes meaning,
+  including the `WITH v.col MATCH (v)` set bridge); only a query it refuses with a syntax error or
+  `Unsupported` is offered to the pipeline. A query is a list of stages over a row table whose
+  slots hold a vertex, an edge, an interned scalar or null. `MATCH` / `OPTIONAL MATCH` stages are
+  lowered by `join.rs` with the carried variables already bound (same cost-based planner, same
+  scope check per clause); a `WHERE` on a variable the clause binds is a candidate filter, on a
+  carried variable or scalar a row filter (in an `OPTIONAL MATCH` a failing row keeps its outer
+  bindings and binds nulls). `WITH item {, item} [LIMIT n] [WHERE ..]`, items `v`, `v AS w`,
+  `v.col AS c`, `COUNT(v) AS n`, `SUM|AVG|MIN|MAX(v.col | scalar) AS m`: later stages see only the
+  output names, a result is a de-duplicated, value-sorted set, an aggregate-only `WITH` over no
+  rows still yields one row. Set semantics: projection de-duplicates over the variables it
+  mentions before aggregating, except that an aggregate over a *scalar* (no identity) takes the
+  distinct rows of every variable in scope. `RETURN` accepts `AS` and keeps the classic join
+  output shapes. `UNION` branches are bound and run independently (classic when they bind,
+  pipeline otherwise), normalised to tables and combined: `UNION` / `UNION DISTINCT` de-duplicate
+  and sort, `UNION ALL` concatenates (a bag); equal column counts required (names from the first
+  branch); a `LIMIT` on the last branch shapes the union, on an earlier one is refused; hyperedge
+  constraints, `OPTIONAL MATCH`, aggregates and `CALL` all work as branches. Typed `Unsupported`
+  (each with a test): `WITH *`, `COUNT(*)`, a predicate whose right-hand side is a variable,
+  a hyperedge constraint pattern inside a multi-stage pipeline, mixed `UNION` / `UNION ALL`,
+  a `UNION` branch returning several hyperedge role variables, `LIMIT` on a non-last branch.
+
+Remaining gaps: no `ORDER BY`/`SKIP`; a hyperedge constraint pattern cannot sit inside a
+multi-stage pipeline or a join (only as a standalone query or a `UNION` branch); `WITH *`,
+`COUNT(*)` and variable-vs-variable predicates; no undirected edges; sssp and the hypergraph
 kernels (`hyperdegree`, `s_components`, clustering) are not exposed through `CALL`; no edge or
 hyperedge properties (none exist in the engine); ordered predicates are not pushed into the
 engine (scan-and-intersect); the planner's statistics are per query (nothing is stored), and

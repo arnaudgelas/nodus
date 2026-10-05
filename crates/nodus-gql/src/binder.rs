@@ -34,7 +34,7 @@ use nodus::{
 
 use crate::ast::*;
 use crate::error::{GqlError, Result};
-use crate::{call, join, value};
+use crate::{call, join, pipeline, value};
 
 /// Why a step is in a lowered chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +150,7 @@ enum Program {
     Join(join::JoinProgram),
     Call(call::CallProgram),
     Shaped(crate::shape::ShapedProgram),
+    Pipeline(pipeline::PipelineProgram),
 }
 
 /// A bound, lowered query. Run it with [`Compiled::run`].
@@ -701,6 +702,10 @@ impl Compiled {
         Compiled { program: Program::Shaped(s) }
     }
 
+    pub(crate) fn from_pipeline(p: pipeline::PipelineProgram) -> Self {
+        Compiled { program: Program::Pipeline(p) }
+    }
+
     /// For a set-valued query: the owned [`QuerySpec`] this lowers to against `snap` (ordered
     /// predicates are resolved against `snap` here). `None` for queries that are not one chain
     /// (hyperedge constraints, joins, kernel calls).
@@ -731,6 +736,7 @@ impl Compiled {
         match &self.program {
             Program::Join(j) => join::plan_origins(j, snap),
             Program::Shaped(s) => s.plan_origins(snap),
+            Program::Pipeline(p) => p.plan_origins(snap),
             _ => Ok(self.origins()),
         }
     }
@@ -740,6 +746,7 @@ impl Compiled {
     pub fn explain(&self, snap: &Snapshot) -> Result<String> {
         match &self.program {
             Program::Join(j) => join::explain(j, snap),
+            Program::Pipeline(p) => p.explain(snap),
             Program::Set { .. } => {
                 let spec = self.spec(snap)?.expect("set program");
                 Ok(nodus::explain(&snap.execute(&spec)?.plan))
@@ -772,6 +779,7 @@ impl Compiled {
             }
             Program::Hyper(h) => run_hyper(h, snap),
             Program::Join(j) => join::run(j, snap),
+            Program::Pipeline(p) => p.run(snap),
             Program::Call(c) => call::run(c, snap),
             Program::Shaped(s) => s.run(snap),
         }

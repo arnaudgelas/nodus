@@ -7,6 +7,9 @@ use crate::expr::{self, BinOp, Expr};
 use crate::lexer::{lex, Token};
 use crate::shape::{self, Return};
 
+mod staged;
+pub(crate) use staged::{furthest, parse_staged};
+
 struct Parser {
     toks: Vec<(Token, usize)>,
     i: usize,
@@ -27,6 +30,9 @@ pub fn parse(src: &str) -> Result<Query> {
 impl Parser {
     fn peek(&self) -> &Token {
         &self.toks[self.i].0
+    }
+    fn peek_at(&self, n: usize) -> &Token {
+        &self.toks[(self.i + n).min(self.toks.len() - 1)].0
     }
     fn pos(&self) -> usize {
         self.toks[self.i].1

@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod shape_oracle;
+pub mod staged;
 
 use std::collections::BTreeSet;
 

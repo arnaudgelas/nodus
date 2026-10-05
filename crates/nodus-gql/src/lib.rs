@@ -29,6 +29,10 @@
 //!   `OR` alternatives, `=[m:T {r1: a} OR {r2: d}]=` (a disjunction of role conjunctions,
 //!   the `or_role` of the builder).
 //! * *ext* co-membership hop: `(a)=[:T {r1: a, r2: b} [USING MATRIX [BUDGET n]]]=(b)`.
+//! * *ext* staged pipelines ([`pipeline`]): `MATCH .. WITH v, v.col AS c, COUNT(x) AS n WHERE n > 1
+//!   MATCH (v)-.. OPTIONAL MATCH .. RETURN ..`, any number of `MATCH` / `OPTIONAL MATCH` / `WITH`
+//!   stages, and `UNION [ALL | DISTINCT]` over arbitrary branches (joins, aggregates,
+//!   `OPTIONAL MATCH`, hyperedge constraints).
 //! * *ext* `WITH v.col, ..` between two `MATCH`es: the D-28 `Gather` -> `Collect` bridge,
 //!   `MATCH (p:Person) WHERE .. WITH p.name MATCH (p)-[:knows]->(x) RETURN x`.
 //! * `RETURN var | var.col | COUNT(var) | SUM|AVG|MIN|MAX(var.col)`, *ext* `LIMIT n`;
@@ -67,6 +71,7 @@ pub mod expr;
 pub mod lexer;
 pub mod parser;
 pub mod shape;
+pub mod pipeline;
 pub mod value;
 
 pub use binder::{lower, verify_scopes, Cell, Compiled, Origin, Output};
@@ -74,8 +79,18 @@ pub use error::{GqlError, Result};
 pub use parser::parse;
 
 /// Parse and bind `text`.
+///
+/// The classic binder gets the first try; a query it refuses (a syntax error or an
+/// [`GqlError::Unsupported`]) is offered to the staged pipeline ([`pipeline`]): general `WITH`,
+/// repeated `MATCH`, `UNION [ALL]` over joins. Binding errors are never retried.
 pub fn compile(text: &str) -> Result<Compiled> {
-    lower(&parse(text)?)
+    match parse(text).and_then(|q| lower(&q)) {
+        Ok(c) => Ok(c),
+        Err(e @ (GqlError::Syntax { .. } | GqlError::Unsupported(_))) => {
+            pipeline::compile_staged(text).map_err(|pe| parser::furthest(e, pe))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Parse, bind and run `text` against `snap`.
