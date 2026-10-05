@@ -51,7 +51,12 @@ impl CompactionPlan {
     pub fn merge_count(&self) -> usize {
         self.structural.iter().map(|(_, m)| m.len()).sum::<usize>()
             + self.identified.iter().map(|(_, m)| m.len()).sum::<usize>()
-            + self.hyper.iter().flat_map(|(_, roles)| roles.iter()).map(|(_, m)| m.len()).sum::<usize>()
+            + self
+                .hyper
+                .iter()
+                .flat_map(|(_, roles)| roles.iter())
+                .map(|(_, m)| m.len())
+                .sum::<usize>()
     }
 
     /// Whether there is nothing to do (every list is stable under the policy).
@@ -114,7 +119,10 @@ impl Snapshot {
     /// this snapshot will merge them, and a `Deferred` backpressure merge on the committing
     /// thread must not consume them first (it would make the whole plan stale).
     pub(crate) fn pin_for_compaction(&self) -> LevelPins {
-        let mut pins = LevelPins { bools: Vec::new(), ids: Vec::new() };
+        let mut pins = LevelPins {
+            bools: Vec::new(),
+            ids: Vec::new(),
+        };
         for rel in self.structural.values() {
             if rel.levels().len() >= 2 {
                 pins.bools.extend(rel.levels().iter().cloned());
@@ -140,7 +148,10 @@ impl Snapshot {
     /// The length of the longest level list of any relation (per role for hyper relations):
     /// what read amplification and `CompactionPolicy::Deferred`'s bound are about.
     pub fn max_level_count(&self) -> usize {
-        let hyper = self.hyper.values().flat_map(|h| h.roles().filter_map(|r| h.role_levels(r)).map(<[_]>::len));
+        let hyper = self
+            .hyper
+            .values()
+            .flat_map(|h| h.roles().filter_map(|r| h.role_levels(r)).map(<[_]>::len));
         self.structural
             .values()
             .map(|r| r.levels().len())
@@ -152,12 +163,24 @@ impl Snapshot {
 
     /// Total number of levels across every relation (per role for hyper relations).
     pub fn level_count(&self) -> usize {
-        self.structural.values().map(|r| r.levels().len()).sum::<usize>()
-            + self.identified.values().map(|r| r.levels().len()).sum::<usize>()
+        self.structural
+            .values()
+            .map(|r| r.levels().len())
+            .sum::<usize>()
+            + self
+                .identified
+                .values()
+                .map(|r| r.levels().len())
+                .sum::<usize>()
             + self
                 .hyper
                 .values()
-                .map(|h| h.roles().filter_map(|r| h.role_levels(r)).map(<[_]>::len).sum::<usize>())
+                .map(|h| {
+                    h.roles()
+                        .filter_map(|r| h.role_levels(r))
+                        .map(<[_]>::len)
+                        .sum::<usize>()
+                })
                 .sum::<usize>()
     }
 
@@ -187,7 +210,12 @@ impl Snapshot {
                 hyper.push((name.clone(), m));
             }
         }
-        Ok(CompactionPlan { structural, identified, hyper, plan_time: t0.elapsed() })
+        Ok(CompactionPlan {
+            structural,
+            identified,
+            hyper,
+            plan_time: t0.elapsed(),
+        })
     }
 
     /// A new snapshot -- same epoch, same logical content -- with every still-applicable merge
@@ -207,7 +235,11 @@ impl Snapshot {
         };
         let (mut applied, mut stale) = (0u32, 0u32);
         for (name, merges) in &plan.structural {
-            match self.structural.get(name).and_then(|r| r.with_merges(merges)) {
+            match self
+                .structural
+                .get(name)
+                .and_then(|r| r.with_merges(merges))
+            {
                 Some((rel, a, s)) => {
                     out.structural.insert(name.clone(), rel);
                     applied += a;
@@ -217,7 +249,11 @@ impl Snapshot {
             }
         }
         for (name, merges) in &plan.identified {
-            match self.identified.get(name).and_then(|r| r.with_merges(merges)) {
+            match self
+                .identified
+                .get(name)
+                .and_then(|r| r.with_merges(merges))
+            {
                 Some((rel, a, s)) => {
                     out.identified.insert(name.clone(), rel);
                     applied += a;
@@ -283,7 +319,10 @@ impl SnapshotRegistry {
     pub fn oldest_live_epoch(&self) -> Option<u64> {
         let mut live = self.live.lock().expect("registry lock poisoned");
         live.retain(|w| w.strong_count() > 0);
-        live.iter().filter_map(Weak::upgrade).map(|s| s.epoch()).min()
+        live.iter()
+            .filter_map(Weak::upgrade)
+            .map(|s| s.epoch())
+            .min()
     }
 
     /// How many distinct published snapshots are still alive (the current one included).
@@ -373,7 +412,11 @@ impl Compactor {
                 {
                     let mut f = worker.flags.lock().expect("compactor lock poisoned");
                     if !f.0 && !f.1 {
-                        f = worker.cv.wait_timeout(f, interval).expect("compactor lock poisoned").0;
+                        f = worker
+                            .cv
+                            .wait_timeout(f, interval)
+                            .expect("compactor lock poisoned")
+                            .0;
                     }
                     if f.0 {
                         return;
@@ -384,8 +427,12 @@ impl Compactor {
                     None => return,
                     Some(Ok(r)) => {
                         worker.runs.fetch_add(1, Ordering::Relaxed);
-                        worker.applied.fetch_add(u64::from(r.merges_applied), Ordering::Relaxed);
-                        worker.stale.fetch_add(u64::from(r.merges_stale), Ordering::Relaxed);
+                        worker
+                            .applied
+                            .fetch_add(u64::from(r.merges_applied), Ordering::Relaxed);
+                        worker
+                            .stale
+                            .fetch_add(u64::from(r.merges_stale), Ordering::Relaxed);
                     }
                     Some(Err(_)) => {
                         worker.runs.fetch_add(1, Ordering::Relaxed);
@@ -394,7 +441,10 @@ impl Compactor {
                 }
             })
             .expect("spawn compactor thread");
-        Compactor { shared, handle: Some(handle) }
+        Compactor {
+            shared,
+            handle: Some(handle),
+        }
     }
 
     /// Ask for a pass now instead of waiting out the interval.
@@ -467,7 +517,10 @@ pub fn compact_pass_gated<G>(
     };
     let plan = base.plan_compaction(policy)?;
     drop(base);
-    let mut report = CompactionReport { merges_planned: plan.merge_count() as u32, ..Default::default() };
+    let mut report = CompactionReport {
+        merges_planned: plan.merge_count() as u32,
+        ..Default::default()
+    };
     if plan.is_empty() {
         let n = read().level_count() as u32;
         report.levels_before = n;
@@ -525,7 +578,10 @@ mod tests {
     fn add_edge(db: &Database, a: crate::id::VertexId, b: crate::id::VertexId) {
         db.commit(|w| {
             let verts = w.vertex_allocator().clone();
-            w.structural_mut("s").unwrap().add_edge(&verts, a, b).unwrap();
+            w.structural_mut("s")
+                .unwrap()
+                .add_edge(&verts, a, b)
+                .unwrap();
             Ok(())
         })
         .unwrap();
@@ -541,7 +597,10 @@ mod tests {
         let snap = db.read();
         let levels = snap.structural("s").unwrap().levels();
         assert!(levels.len() <= 3, "the bound holds: {}", levels.len());
-        assert!(Arc::ptr_eq(levels.last().unwrap(), &base), "the big base was never rewritten on the commit path");
+        assert!(
+            Arc::ptr_eq(levels.last().unwrap(), &base),
+            "the big base was never rewritten on the commit path"
+        );
     }
 
     #[test]
@@ -555,7 +614,9 @@ mod tests {
         assert!(pinned.len() >= 2);
         let pins = base_snapshot.pin_for_compaction();
         assert!(pinned.iter().all(|l| l.is_pinned()));
-        let plan = base_snapshot.plan_compaction(CompactionPolicy::EveryCommit).unwrap();
+        let plan = base_snapshot
+            .plan_compaction(CompactionPolicy::EveryCommit)
+            .unwrap();
         // Commits land while the "compactor" holds its plan: far more than max_levels of them.
         for i in 0..12 {
             add_edge(&db, ids[i], ids[(i + 11) % 200]);
@@ -563,12 +624,20 @@ mod tests {
         let cur = db.read();
         let levels = cur.structural("s").unwrap().levels();
         let tail = &levels[levels.len() - pinned.len()..];
-        assert!(tail.iter().zip(&pinned).all(|(a, b)| Arc::ptr_eq(a, b)), "pinned inputs were not consumed by backpressure");
-        let (next, report) = cur.apply_compaction(&plan).expect("a pinned plan is not stale");
+        assert!(
+            tail.iter().zip(&pinned).all(|(a, b)| Arc::ptr_eq(a, b)),
+            "pinned inputs were not consumed by backpressure"
+        );
+        let (next, report) = cur
+            .apply_compaction(&plan)
+            .expect("a pinned plan is not stale");
         assert_eq!((report.merges_applied, report.merges_stale), (1, 0));
         // Same logical content, fewer levels.
         assert!(next.structural("s").unwrap().levels().len() < levels.len());
-        assert_eq!(next.structural("s").unwrap().entries(), cur.structural("s").unwrap().entries());
+        assert_eq!(
+            next.structural("s").unwrap().entries(),
+            cur.structural("s").unwrap().entries()
+        );
         drop(pins);
         assert!(pinned.iter().all(|l| !l.is_pinned()));
     }
@@ -584,7 +653,8 @@ mod tests {
         let stats = compactor.stop();
         assert_eq!(stats.errors, 0);
         db.compact().unwrap();
-        let mut expected: std::collections::BTreeSet<(u64, u64)> = (0..300u64).map(|i| (i, (i + 1) % 300)).collect();
+        let mut expected: std::collections::BTreeSet<(u64, u64)> =
+            (0..300u64).map(|i| (i, (i + 1) % 300)).collect();
         expected.extend((0..150u64).map(|i| (i % 300, (i * 7 + 3) % 300)));
         let snap = db.read();
         let got = snap.structural("s").unwrap().entries();

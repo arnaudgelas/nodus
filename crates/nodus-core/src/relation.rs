@@ -125,9 +125,9 @@ pub const INITIAL_CAPACITY: u64 = 16;
 /// not "round up to a power of two".
 fn grown_capacity(mut capacity: u64, required: u64) -> u64 {
     while capacity < required {
-        capacity = capacity
-            .checked_mul(2)
-            .expect("relation capacity doubled past u64::MAX -- not reachable at any realistic scale");
+        capacity = capacity.checked_mul(2).expect(
+            "relation capacity doubled past u64::MAX -- not reachable at any realistic scale",
+        );
     }
     capacity
 }
@@ -197,7 +197,12 @@ impl StructuralRelation {
 
     /// Adds edge `s -> t`. Returns `true` if this was a new entry, `false` if `s -> t`
     /// already existed (D-06: `Structural` multi-edges collapse).
-    pub fn add_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
+    pub fn add_edge(
+        &mut self,
+        verts: &VertexSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+    ) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
         self.ensure_capacity(s_idx.max(t_idx) + 1)?;
@@ -213,7 +218,12 @@ impl StructuralRelation {
     ///
     /// See the module doc comment: no `GrB_Matrix_removeElement` binding exists in this
     /// branch, so this rebuilds the matrix from its remaining entries (O(nnz)).
-    pub fn remove_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
+    pub fn remove_edge(
+        &mut self,
+        verts: &VertexSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+    ) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
         if self.matrix.extract_element(s_idx, t_idx)?.is_none() {
@@ -234,7 +244,11 @@ impl StructuralRelation {
     }
 
     /// Vertices reachable from `v` by one outgoing edge.
-    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+    pub fn neighbours_out(
+        &self,
+        verts: &VertexSlotAllocator,
+        v: VertexId,
+    ) -> Result<Vec<VertexId>> {
         self.neighbours(verts, v, Direction::Out)
     }
 
@@ -253,7 +267,12 @@ impl StructuralRelation {
         Ok(self.neighbours_in(verts, v)?.len() as u64)
     }
 
-    fn neighbours(&self, verts: &VertexSlotAllocator, v: VertexId, dir: Direction) -> Result<Vec<VertexId>> {
+    fn neighbours(
+        &self,
+        verts: &VertexSlotAllocator,
+        v: VertexId,
+        dir: Direction,
+    ) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
         if v_idx >= self.capacity {
             return Ok(Vec::new());
@@ -354,14 +373,27 @@ impl PublishedStructuralRelation {
 
     /// Plan the merges `policy` would perform over this relation's levels, off the commit
     /// path (see [`crate::level::plan_level_merges`]). Holds no lock; does not modify `self`.
-    pub fn plan_compaction(&self, policy: CompactionPolicy) -> Result<Vec<crate::level::LevelMerge<bool>>> {
+    pub fn plan_compaction(
+        &self,
+        policy: CompactionPolicy,
+    ) -> Result<Vec<crate::level::LevelMerge<bool>>> {
         crate::level::plan_level_merges(&self.levels, self.capacity, self.capacity, policy)
     }
 
     /// This relation with `merges` applied by identity, or `None` if none still applies.
-    pub(crate) fn with_merges(&self, merges: &[crate::level::LevelMerge<bool>]) -> Option<(Self, u32, u32)> {
+    pub(crate) fn with_merges(
+        &self,
+        merges: &[crate::level::LevelMerge<bool>],
+    ) -> Option<(Self, u32, u32)> {
         let applied = crate::level::apply_level_merges(&self.levels, merges)?;
-        Some((Self { levels: applied.levels, capacity: self.capacity }, applied.applied, applied.stale))
+        Some((
+            Self {
+                levels: applied.levels,
+                capacity: self.capacity,
+            },
+            applied.applied,
+            applied.stale,
+        ))
     }
 
     /// The relation's complete `(s_idx, t_idx)` entry set, newest-wins across every level
@@ -396,7 +428,11 @@ impl PublishedStructuralRelation {
     }
 
     /// Vertices reachable from `v` by one outgoing edge.
-    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+    pub fn neighbours_out(
+        &self,
+        verts: &VertexSlotAllocator,
+        v: VertexId,
+    ) -> Result<Vec<VertexId>> {
         self.neighbours(verts, v, Direction::Out)
     }
 
@@ -419,7 +455,12 @@ impl PublishedStructuralRelation {
     /// [`levels_col`] -- D-08: the same pure-Rust row merge over each level's lazily built,
     /// cached transpose; the first column read touching a level builds its transpose -- see
     /// `Level::transposed`).
-    fn neighbours(&self, verts: &VertexSlotAllocator, v: VertexId, dir: Direction) -> Result<Vec<VertexId>> {
+    fn neighbours(
+        &self,
+        verts: &VertexSlotAllocator,
+        v: VertexId,
+        dir: Direction,
+    ) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
         if v_idx >= self.capacity {
             return Ok(Vec::new());
@@ -428,7 +469,10 @@ impl PublishedStructuralRelation {
             Direction::Out => levels_row(&self.levels, v_idx),
             Direction::In => levels_col(&self.levels, v_idx)?,
         };
-        Ok(idx.into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
+        Ok(idx
+            .into_iter()
+            .map(|i| verts.id(Slot::from_index(i)))
+            .collect())
     }
 
     /// Rebuild the writer's working form for the next commit: **O(#levels) `Arc` clones, no
@@ -465,7 +509,10 @@ impl StructuralRelation {
         entries: impl IntoIterator<Item = (u64, u64)>,
     ) -> Result<Self> {
         let mut rel = Self::new(ctx)?;
-        rel.ensure_capacity(grown_capacity(INITIAL_CAPACITY, capacity.max(INITIAL_CAPACITY)))?;
+        rel.ensure_capacity(grown_capacity(
+            INITIAL_CAPACITY,
+            capacity.max(INITIAL_CAPACITY),
+        ))?;
         for (r, c) in entries {
             rel.matrix.set_element(r, c, true)?;
         }
@@ -512,9 +559,7 @@ impl WorkingStructuralRelation {
     /// this is proportional to the work that created it, not to any pre-existing state.
     /// One `extractTuples` call.
     pub fn from_relation(rel: &StructuralRelation) -> Result<Self> {
-        let entries = {
-            rel.entries()?
-        };
+        let entries = { rel.entries()? };
         let mut w = Self::new_empty(rel.capacity());
         for (r, c) in entries {
             w.levels.record_add(r, c, true);
@@ -525,15 +570,27 @@ impl WorkingStructuralRelation {
     /// Adopts a validated checkpoint CSR as one immutable base level; publication
     /// reuses it without rebuilding a write-set. Invalid CSR is rejected.
     pub fn from_csr(capacity: u64, ap: &[u64], ai: &[u64], epoch: u64) -> Result<Self> {
-        let level = Arc::new(Level::<bool>::from_bool_csr(capacity, capacity, ap, ai, epoch)?);
-        Ok(Self { levels: WorkingLevels::from_base(vec![level], capacity, capacity) })
+        let level = Arc::new(Level::<bool>::from_bool_csr(
+            capacity, capacity, ap, ai, epoch,
+        )?);
+        Ok(Self {
+            levels: WorkingLevels::from_base(vec![level], capacity, capacity),
+        })
     }
 
     /// Adopts an arena that was decoded in place (see `graphblas::container::
     /// CsrArenaBuilder`) as the single immutable base level: no copy, no write-set.
-    pub fn from_bool_arena(capacity: u64, arena: graphblas::container::CsrArena<bool>, epoch: u64) -> Result<Self> {
-        let level = Arc::new(Level::<bool>::from_bool_arena(capacity, capacity, arena, epoch)?);
-        Ok(Self { levels: WorkingLevels::from_base(vec![level], capacity, capacity) })
+    pub fn from_bool_arena(
+        capacity: u64,
+        arena: graphblas::container::CsrArena<bool>,
+        epoch: u64,
+    ) -> Result<Self> {
+        let level = Arc::new(Level::<bool>::from_bool_arena(
+            capacity, capacity, arena, epoch,
+        )?);
+        Ok(Self {
+            levels: WorkingLevels::from_base(vec![level], capacity, capacity),
+        })
     }
 
     /// The dimension the level this commit produces will have.
@@ -558,7 +615,12 @@ impl WorkingStructuralRelation {
 
     /// Adds edge `s -> t`. Returns `true` if this was a new entry, `false` if `s -> t`
     /// already existed (D-06: `Structural` multi-edges collapse).
-    pub fn add_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
+    pub fn add_edge(
+        &mut self,
+        verts: &VertexSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+    ) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
         if self.levels.contains(s_idx, t_idx) {
@@ -585,8 +647,13 @@ impl WorkingStructuralRelation {
     /// cleared; [`Self::publish`] merges or reuses it under the compaction policy exactly as
     /// it does a level built from the write-set.
     pub fn add_edges_sorted_slots(&mut self, pairs: &[(u64, u64)]) -> Result<usize> {
-        debug_assert!(pairs.windows(2).all(|w| w[0] < w[1]), "batch must be sorted and deduplicated");
-        let Some(&(last_s, _)) = pairs.last() else { return Ok(0) };
+        debug_assert!(
+            pairs.windows(2).all(|w| w[0] < w[1]),
+            "batch must be sorted and deduplicated"
+        );
+        let Some(&(last_s, _)) = pairs.last() else {
+            return Ok(0);
+        };
         let max_col = pairs.iter().map(|&(_, t)| t).max().unwrap_or(0);
         self.ensure_capacity(last_s.max(max_col) + 1);
         self.levels.import_sorted_adds(pairs)
@@ -595,7 +662,12 @@ impl WorkingStructuralRelation {
     /// Removes edge `s -> t` if present. Returns `true` if it was actually removed.
     /// O(log changes) -- a `BTreeMap` entry, resolved against the base at merge time; no
     /// rebuild, no `removeElement`.
-    pub fn remove_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<bool> {
+    pub fn remove_edge(
+        &mut self,
+        verts: &VertexSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+    ) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
         if !self.levels.contains(s_idx, t_idx) {
@@ -614,9 +686,18 @@ impl WorkingStructuralRelation {
     }
 
     /// Vertices reachable from `v` by one outgoing edge, as of this point in the commit.
-    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+    pub fn neighbours_out(
+        &self,
+        verts: &VertexSlotAllocator,
+        v: VertexId,
+    ) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
-        Ok(self.levels.row(v_idx).into_iter().map(|i| verts.id(Slot::from_index(i))).collect())
+        Ok(self
+            .levels
+            .row(v_idx)
+            .into_iter()
+            .map(|i| verts.id(Slot::from_index(i)))
+            .collect())
     }
 
     /// Vertices with an outgoing edge to `v`, as of this point in the commit.
@@ -658,7 +739,12 @@ impl WorkingStructuralRelation {
     /// base `Arc<Level>`s if untouched; else build this commit's level, merge by policy, all
     /// O(1) container load last). Updates
     /// `stats.relations_merged`/`stats.relations_reused`.
-    pub fn publish(self, epoch: u64, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<PublishedStructuralRelation> {
+    pub fn publish(
+        self,
+        epoch: u64,
+        stats: &mut CommitStats,
+        policy: CompactionPolicy,
+    ) -> Result<PublishedStructuralRelation> {
         let capacity = self.capacity();
         let published = self.levels.publish(epoch, stats, policy)?;
         if published.merged {
@@ -715,12 +801,21 @@ impl GraphBlasType for EdgeIdRaw {
         unreachable!("Matrix::<EdgeIdRaw>::build is never called by relation.rs")
     }
 
-    unsafe fn matrix_set_element(matrix: ffi::GrB_Matrix, value: Self, row: u64, col: u64) -> ffi::GrB_Info {
+    unsafe fn matrix_set_element(
+        matrix: ffi::GrB_Matrix,
+        value: Self,
+        row: u64,
+        col: u64,
+    ) -> ffi::GrB_Info {
         // SAFETY: forwarded to the caller's contract on `matrix` (see trait doc).
         unsafe { ffi::GrB_Matrix_setElement_UINT64(matrix, value.0, row, col) }
     }
 
-    unsafe fn matrix_extract_element(matrix: ffi::GrB_Matrix, row: u64, col: u64) -> (ffi::GrB_Info, Self) {
+    unsafe fn matrix_extract_element(
+        matrix: ffi::GrB_Matrix,
+        row: u64,
+        col: u64,
+    ) -> (ffi::GrB_Info, Self) {
         let mut out: u64 = 0;
         // SAFETY: forwarded to the caller's contract on `matrix`; `out` is a valid
         // out-pointer.
@@ -728,13 +823,21 @@ impl GraphBlasType for EdgeIdRaw {
         (info, EdgeIdRaw(out))
     }
 
-    unsafe fn matrix_build(_matrix: ffi::GrB_Matrix, _rows: &[u64], _cols: &[u64], _vals: &[Self]) -> ffi::GrB_Info {
+    unsafe fn matrix_build(
+        _matrix: ffi::GrB_Matrix,
+        _rows: &[u64],
+        _cols: &[u64],
+        _vals: &[Self],
+    ) -> ffi::GrB_Info {
         // Never called (see `dup_op`); `IdentifiedRelation` rebuilds via `set_element` in a
         // loop instead, precisely to avoid needing a UINT64 dup binary-op constant.
         unreachable!("Matrix::<EdgeIdRaw>::build is never called by relation.rs")
     }
 
-    unsafe fn matrix_extract_tuples(matrix: ffi::GrB_Matrix, nvals: usize) -> (ffi::GrB_Info, Vec<u64>, Vec<u64>, Vec<Self>) {
+    unsafe fn matrix_extract_tuples(
+        matrix: ffi::GrB_Matrix,
+        nvals: usize,
+    ) -> (ffi::GrB_Info, Vec<u64>, Vec<u64>, Vec<Self>) {
         let mut rows = vec![0u64; nvals];
         let mut cols = vec![0u64; nvals];
         let mut vals = vec![0u64; nvals];
@@ -743,7 +846,13 @@ impl GraphBlasType for EdgeIdRaw {
         // freshly allocated with length `nvals`, matching `matrix`'s real entry count (also
         // the caller's contract).
         let info = unsafe {
-            ffi::GrB_Matrix_extractTuples_UINT64(rows.as_mut_ptr(), cols.as_mut_ptr(), vals.as_mut_ptr(), &mut n, matrix)
+            ffi::GrB_Matrix_extractTuples_UINT64(
+                rows.as_mut_ptr(),
+                cols.as_mut_ptr(),
+                vals.as_mut_ptr(),
+                &mut n,
+                matrix,
+            )
         };
         rows.truncate(n as usize);
         cols.truncate(n as usize);
@@ -764,17 +873,31 @@ impl GraphBlasType for EdgeIdRaw {
         (info, EdgeIdRaw(out))
     }
 
-    unsafe fn vector_build(_vector: ffi::GrB_Vector, _idx: &[u64], _vals: &[Self]) -> ffi::GrB_Info {
+    unsafe fn vector_build(
+        _vector: ffi::GrB_Vector,
+        _idx: &[u64],
+        _vals: &[Self],
+    ) -> ffi::GrB_Info {
         // Never called -- see `matrix_build`.
         unreachable!("Vector::<EdgeIdRaw>::build is never called by relation.rs")
     }
 
-    unsafe fn vector_extract_tuples(vector: ffi::GrB_Vector, nvals: usize) -> (ffi::GrB_Info, Vec<u64>, Vec<Self>) {
+    unsafe fn vector_extract_tuples(
+        vector: ffi::GrB_Vector,
+        nvals: usize,
+    ) -> (ffi::GrB_Info, Vec<u64>, Vec<Self>) {
         let mut idx = vec![0u64; nvals];
         let mut vals = vec![0u64; nvals];
         let mut n = nvals as u64;
         // SAFETY: see `matrix_extract_tuples`.
-        let info = unsafe { ffi::GrB_Vector_extractTuples_UINT64(idx.as_mut_ptr(), vals.as_mut_ptr(), &mut n, vector) };
+        let info = unsafe {
+            ffi::GrB_Vector_extractTuples_UINT64(
+                idx.as_mut_ptr(),
+                vals.as_mut_ptr(),
+                &mut n,
+                vector,
+            )
+        };
         idx.truncate(n as usize);
         vals.truncate(n as usize);
         (info, idx, vals.into_iter().map(EdgeIdRaw).collect())
@@ -848,7 +971,10 @@ impl Table {
 
     /// The list map of `outer` (read in place; no copy).
     pub(crate) fn get(&self, outer: u64) -> Option<&Lists> {
-        self.chunks.get(&Self::chunk_key(outer))?.get(&outer).map(|lists| &**lists)
+        self.chunks
+            .get(&Self::chunk_key(outer))?
+            .get(&outer)
+            .map(|lists| &**lists)
     }
 
     /// The `Arc` behind `outer`'s list map, for structural-sharing assertions in tests.
@@ -883,7 +1009,10 @@ impl Table {
         let (mut shared, mut unshared) = (0, 0);
         for chunk in self.chunks.values() {
             for (&outer, lists) in chunk.iter() {
-                if other.lists_arc(outer).is_some_and(|o| Arc::ptr_eq(lists, o)) {
+                if other
+                    .lists_arc(outer)
+                    .is_some_and(|o| Arc::ptr_eq(lists, o))
+                {
                     shared += 1;
                 } else {
                     unshared += 1;
@@ -896,7 +1025,10 @@ impl Table {
     /// Every outer key present, in unspecified order.
     #[cfg(test)]
     pub(crate) fn outer_keys(&self) -> Vec<u64> {
-        self.chunks.values().flat_map(|chunk| chunk.keys().copied()).collect()
+        self.chunks
+            .values()
+            .flat_map(|chunk| chunk.keys().copied())
+            .collect()
     }
 
     #[cfg(test)]
@@ -906,7 +1038,10 @@ impl Table {
 
     /// The edges `outer -> inner`, in insertion order (empty slice if none).
     pub(crate) fn list(&self, outer: u64, inner: u64) -> &[EdgeId] {
-        self.get(outer).and_then(|lists| lists.get(&inner)).map(Vec::as_slice).unwrap_or(&[])
+        self.get(outer)
+            .and_then(|lists| lists.get(&inner))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Copy-on-write access to `outer`'s list map, creating it if absent.
@@ -923,7 +1058,10 @@ impl Table {
     /// of 4: bulk restoration holds mostly single-edge pairs, so this saves three words of
     /// heap per pair per direction. Later pushes grow the list as usual.
     fn push_compact(&mut self, outer: u64, inner: u64, edge: EdgeId) {
-        self.lists_mut(outer).entry(inner).or_insert_with(|| Vec::with_capacity(1)).push(edge);
+        self.lists_mut(outer)
+            .entry(inner)
+            .or_insert_with(|| Vec::with_capacity(1))
+            .push(edge);
     }
 
     /// Remove one edge from `outer -> inner`; `true` if it was present. Copies nothing when
@@ -933,8 +1071,16 @@ impl Table {
             return false;
         };
         let chunk_key = Self::chunk_key(outer);
-        let chunk = Arc::make_mut(self.chunks.get_mut(&chunk_key).expect("chunk present: list was found"));
-        let lists = Arc::make_mut(chunk.get_mut(&outer).expect("lists present: list was found"));
+        let chunk = Arc::make_mut(
+            self.chunks
+                .get_mut(&chunk_key)
+                .expect("chunk present: list was found"),
+        );
+        let lists = Arc::make_mut(
+            chunk
+                .get_mut(&outer)
+                .expect("lists present: list was found"),
+        );
         let list = lists.get_mut(&inner).expect("list present: it was found");
         list.remove(pos);
         if list.is_empty() {
@@ -967,7 +1113,10 @@ impl Table {
 
     /// Drop the whole list `outer -> inner` (no-op if absent).
     fn remove_inner(&mut self, outer: u64, inner: u64) {
-        if self.get(outer).is_none_or(|lists| !lists.contains_key(&inner)) {
+        if self
+            .get(outer)
+            .is_none_or(|lists| !lists.contains_key(&inner))
+        {
             return;
         }
         let chunk_key = Self::chunk_key(outer);
@@ -987,7 +1136,9 @@ impl Table {
     pub(crate) fn pair_lists(&self) -> impl Iterator<Item = (u64, u64, &[EdgeId])> + '_ {
         self.chunks.values().flat_map(|chunk| {
             chunk.iter().flat_map(|(&outer, lists)| {
-                lists.iter().map(move |(&inner, list)| (outer, inner, list.as_slice()))
+                lists
+                    .iter()
+                    .map(move |(&inner, list)| (outer, inner, list.as_slice()))
             })
         })
     }
@@ -1038,13 +1189,21 @@ impl SideTables {
     /// Drop every edge touching slot `idx`, in both directions. O(degree of `idx`): the
     /// opposite table names exactly the outer keys that hold an edge to/from `idx`.
     fn remove_vertex(&mut self, idx: u64) {
-        let targets: Vec<u64> = self.by_st.get(idx).map(|lists| lists.keys().copied().collect()).unwrap_or_default();
+        let targets: Vec<u64> = self
+            .by_st
+            .get(idx)
+            .map(|lists| lists.keys().copied().collect())
+            .unwrap_or_default();
         for t in targets {
             self.by_ts.remove_inner(t, idx);
         }
         self.by_st.remove_outer(idx);
 
-        let sources: Vec<u64> = self.by_ts.get(idx).map(|lists| lists.keys().copied().collect()).unwrap_or_default();
+        let sources: Vec<u64> = self
+            .by_ts
+            .get(idx)
+            .map(|lists| lists.keys().copied().collect())
+            .unwrap_or_default();
         for s in sources {
             self.by_st.remove_inner(s, idx);
         }
@@ -1081,14 +1240,24 @@ impl SideTables {
     fn neighbours_out(&self, verts: &VertexSlotAllocator, v_idx: u64) -> Vec<VertexId> {
         self.by_st
             .get(v_idx)
-            .map(|lists| lists.keys().map(|&t| verts.id(Slot::from_index(t))).collect())
+            .map(|lists| {
+                lists
+                    .keys()
+                    .map(|&t| verts.id(Slot::from_index(t)))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     fn neighbours_in(&self, verts: &VertexSlotAllocator, v_idx: u64) -> Vec<VertexId> {
         self.by_ts
             .get(v_idx)
-            .map(|lists| lists.keys().map(|&s| verts.id(Slot::from_index(s))).collect())
+            .map(|lists| {
+                lists
+                    .keys()
+                    .map(|&s| verts.id(Slot::from_index(s)))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -1179,7 +1348,8 @@ impl IdentifiedRelation {
         self.ensure_capacity(s_idx.max(t_idx) + 1)?;
 
         let edge_id = edges.allocate_id();
-        self.matrix.set_element(s_idx, t_idx, EdgeIdRaw(edge_id.to_raw()))?;
+        self.matrix
+            .set_element(s_idx, t_idx, EdgeIdRaw(edge_id.to_raw()))?;
         self.matrix.wait()?;
         self.tables.insert(s_idx, t_idx, edge_id);
         Ok(edge_id)
@@ -1187,7 +1357,13 @@ impl IdentifiedRelation {
 
     /// Removes one specific edge (there may be several parallel `s -> t` edges; this
     /// removes only the one matching `edge`). Returns `true` if it was found and removed.
-    pub fn remove_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId, edge: EdgeId) -> Result<bool> {
+    pub fn remove_edge(
+        &mut self,
+        verts: &VertexSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+        edge: EdgeId,
+    ) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
         if !self.tables.remove(s_idx, t_idx, edge) {
@@ -1203,7 +1379,8 @@ impl IdentifiedRelation {
     fn sync_matrix_cell(&mut self, s_idx: u64, t_idx: u64) -> Result<()> {
         match self.tables.representative(s_idx, t_idx) {
             Some(representative) => {
-                self.matrix.set_element(s_idx, t_idx, EdgeIdRaw(representative.to_raw()))?;
+                self.matrix
+                    .set_element(s_idx, t_idx, EdgeIdRaw(representative.to_raw()))?;
                 self.matrix.wait()?;
             }
             None => self.rebuild_matrix_dropping(|r, c| r == s_idx && c == t_idx)?,
@@ -1226,7 +1403,12 @@ impl IdentifiedRelation {
 
     /// All edges `s -> t` (empty if none), via the side table -- O(1) average, no
     /// GraphBLAS call.
-    pub fn edges_between(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Vec<EdgeId>> {
+    pub fn edges_between(
+        &self,
+        verts: &VertexSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+    ) -> Result<Vec<EdgeId>> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
         Ok(self.tables.list(s_idx, t_idx).to_vec())
@@ -1238,7 +1420,11 @@ impl IdentifiedRelation {
     }
 
     /// Distinct vertices `v` has an outgoing edge to.
-    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+    pub fn neighbours_out(
+        &self,
+        verts: &VertexSlotAllocator,
+        v: VertexId,
+    ) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
         Ok(self.tables.neighbours_out(verts, v_idx))
     }
@@ -1301,9 +1487,13 @@ impl IdentifiedRelation {
         entries: impl IntoIterator<Item = (u64, u64, EdgeId)>,
     ) -> Result<Self> {
         let mut rel = Self::new(ctx)?;
-        rel.ensure_capacity(grown_capacity(INITIAL_CAPACITY, capacity.max(INITIAL_CAPACITY)))?;
+        rel.ensure_capacity(grown_capacity(
+            INITIAL_CAPACITY,
+            capacity.max(INITIAL_CAPACITY),
+        ))?;
         for (s_idx, t_idx, edge_id) in entries {
-            rel.matrix.set_element(s_idx, t_idx, EdgeIdRaw(edge_id.to_raw()))?;
+            rel.matrix
+                .set_element(s_idx, t_idx, EdgeIdRaw(edge_id.to_raw()))?;
             rel.tables.insert(s_idx, t_idx, edge_id);
         }
         rel.matrix.wait()?;
@@ -1364,15 +1554,25 @@ impl PublishedIdentifiedRelation {
     /// Plan the merges `policy` would perform over this relation's levels, off the commit
     /// path (see [`crate::level::plan_level_merges`]). The side tables are not involved:
     /// compaction only re-shapes the representative matrix cells, never the multiplicity.
-    pub fn plan_compaction(&self, policy: CompactionPolicy) -> Result<Vec<crate::level::LevelMerge<EdgeIdRaw>>> {
+    pub fn plan_compaction(
+        &self,
+        policy: CompactionPolicy,
+    ) -> Result<Vec<crate::level::LevelMerge<EdgeIdRaw>>> {
         crate::level::plan_level_merges(&self.levels, self.capacity, self.capacity, policy)
     }
 
     /// This relation with `merges` applied by identity (side tables shared), or `None`.
-    pub(crate) fn with_merges(&self, merges: &[crate::level::LevelMerge<EdgeIdRaw>]) -> Option<(Self, u32, u32)> {
+    pub(crate) fn with_merges(
+        &self,
+        merges: &[crate::level::LevelMerge<EdgeIdRaw>],
+    ) -> Option<(Self, u32, u32)> {
         let applied = crate::level::apply_level_merges(&self.levels, merges)?;
         Some((
-            Self { levels: applied.levels, capacity: self.capacity, tables: Arc::clone(&self.tables) },
+            Self {
+                levels: applied.levels,
+                capacity: self.capacity,
+                tables: Arc::clone(&self.tables),
+            },
             applied.applied,
             applied.stale,
         ))
@@ -1382,10 +1582,16 @@ impl PublishedIdentifiedRelation {
     /// newest-wins across the levels, no GraphBLAS call), or `None` if the pair is absent.
     /// Always equal to the last entry of `edges_between(s, t)`; exposed so tests can check
     /// the two agree.
-    pub fn representative(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Option<EdgeId>> {
+    pub fn representative(
+        &self,
+        verts: &VertexSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+    ) -> Result<Option<EdgeId>> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
-        Ok(crate::level::levels_value(&self.levels, s_idx, t_idx).map(|raw| EdgeId::from_raw(raw.0)))
+        Ok(crate::level::levels_value(&self.levels, s_idx, t_idx)
+            .map(|raw| EdgeId::from_raw(raw.0)))
     }
 
     /// The same as [`Self::representative`], but read through GraphBLAS
@@ -1393,7 +1599,12 @@ impl PublishedIdentifiedRelation {
     /// newest -> oldest, first mention decides) rather than the
     /// arena: exercises the container-loaded matrices themselves. Tests use it to confirm the
     /// published levels agree with the side tables; no query path needs it.
-    pub fn matrix_representative(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Option<EdgeId>> {
+    pub fn matrix_representative(
+        &self,
+        verts: &VertexSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+    ) -> Result<Option<EdgeId>> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
         for level in &self.levels {
@@ -1413,7 +1624,12 @@ impl PublishedIdentifiedRelation {
     }
 
     /// All edges `s -> t` (empty if none).
-    pub fn edges_between(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Vec<EdgeId>> {
+    pub fn edges_between(
+        &self,
+        verts: &VertexSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+    ) -> Result<Vec<EdgeId>> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
         Ok(self.tables.list(s_idx, t_idx).to_vec())
@@ -1425,7 +1641,11 @@ impl PublishedIdentifiedRelation {
     }
 
     /// Distinct vertices `v` has an outgoing edge to.
-    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+    pub fn neighbours_out(
+        &self,
+        verts: &VertexSlotAllocator,
+        v: VertexId,
+    ) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
         Ok(self.tables.neighbours_out(verts, v_idx))
     }
@@ -1537,7 +1757,10 @@ impl Default for IdentifiedRestore {
 impl IdentifiedRestore {
     /// An empty restoration.
     pub fn new() -> Self {
-        Self { tables: SideTables::default(), edges: 0 }
+        Self {
+            tables: SideTables::default(),
+            edges: 0,
+        }
     }
 
     /// Appends one edge `s -> t`.
@@ -1702,14 +1925,25 @@ impl WorkingIdentifiedRelation {
     /// Removes one specific edge (there may be several parallel `s -> t` edges; this
     /// removes only the one matching `edge`). Returns `true` if it was found and removed.
     /// O(parallel edges of the pair + log changes); no rebuild.
-    pub fn remove_edge(&mut self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId, edge: EdgeId) -> Result<bool> {
+    pub fn remove_edge(
+        &mut self,
+        verts: &VertexSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+        edge: EdgeId,
+    ) -> Result<bool> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
         Ok(self.remove_one(s_idx, t_idx, edge))
     }
 
     /// All edges `s -> t` as of this point in the commit (empty if none). Pure Rust.
-    pub fn edges_between(&self, verts: &VertexSlotAllocator, s: VertexId, t: VertexId) -> Result<Vec<EdgeId>> {
+    pub fn edges_between(
+        &self,
+        verts: &VertexSlotAllocator,
+        s: VertexId,
+        t: VertexId,
+    ) -> Result<Vec<EdgeId>> {
         let s_idx = resolve_vertex(verts, s)?.index();
         let t_idx = resolve_vertex(verts, t)?.index();
         Ok(self.current_list(s_idx, t_idx))
@@ -1724,20 +1958,42 @@ impl WorkingIdentifiedRelation {
 
     /// Candidate targets of row `s`: base targets plus this commit's touched targets.
     fn row_candidates(&self, s: u64) -> BTreeSet<u64> {
-        let mut out: BTreeSet<u64> = self.base_tables.by_st.get(s).map(|inner| inner.keys().copied().collect()).unwrap_or_default();
-        out.extend(self.adds.range((s, 0)..=(s, u64::MAX)).map(|(&(_, t), _)| t));
+        let mut out: BTreeSet<u64> = self
+            .base_tables
+            .by_st
+            .get(s)
+            .map(|inner| inner.keys().copied().collect())
+            .unwrap_or_default();
+        out.extend(
+            self.adds
+                .range((s, 0)..=(s, u64::MAX))
+                .map(|(&(_, t), _)| t),
+        );
         out
     }
 
     /// Candidate sources of column `t`: base sources plus this commit's touched sources.
     fn col_candidates(&self, t: u64) -> BTreeSet<u64> {
-        let mut out: BTreeSet<u64> = self.base_tables.by_ts.get(t).map(|inner| inner.keys().copied().collect()).unwrap_or_default();
-        out.extend(self.touched_by_t.range((t, 0)..=(t, u64::MAX)).map(|&(_, s)| s));
+        let mut out: BTreeSet<u64> = self
+            .base_tables
+            .by_ts
+            .get(t)
+            .map(|inner| inner.keys().copied().collect())
+            .unwrap_or_default();
+        out.extend(
+            self.touched_by_t
+                .range((t, 0)..=(t, u64::MAX))
+                .map(|&(_, s)| s),
+        );
         out
     }
 
     /// Distinct vertices `v` has an outgoing edge to, as of this point in the commit.
-    pub fn neighbours_out(&self, verts: &VertexSlotAllocator, v: VertexId) -> Result<Vec<VertexId>> {
+    pub fn neighbours_out(
+        &self,
+        verts: &VertexSlotAllocator,
+        v: VertexId,
+    ) -> Result<Vec<VertexId>> {
         let v_idx = resolve_vertex(verts, v)?.index();
         Ok(self
             .row_candidates(v_idx)
@@ -1782,7 +2038,11 @@ impl WorkingIdentifiedRelation {
     /// directions, so the level and side tables this commit produces carry none of them.
     pub fn on_vertex_deleted(&mut self, slot: Slot) -> Result<()> {
         let idx = slot.index();
-        let mut pairs: Vec<(u64, u64)> = self.row_candidates(idx).into_iter().map(|t| (idx, t)).collect();
+        let mut pairs: Vec<(u64, u64)> = self
+            .row_candidates(idx)
+            .into_iter()
+            .map(|t| (idx, t))
+            .collect();
         pairs.extend(self.col_candidates(idx).into_iter().map(|s| (s, idx)));
         for (s, t) in pairs {
             for e in self.current_list(s, t) {
@@ -1803,7 +2063,12 @@ impl WorkingIdentifiedRelation {
     /// O(#chunks + touched sources/targets + changes), not O(edges). Nothing GraphBLAS touches
     /// the side tables; nothing is cleared or modified in place -- the base `Arc<SideTables>`
     /// is only read.
-    pub fn publish(self, epoch: u64, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<PublishedIdentifiedRelation> {
+    pub fn publish(
+        self,
+        epoch: u64,
+        stats: &mut CommitStats,
+        policy: CompactionPolicy,
+    ) -> Result<PublishedIdentifiedRelation> {
         let capacity = self.capacity();
         let touched = !self.adds.is_empty() || !self.removes.is_empty();
         let published = self.levels.publish(epoch, stats, policy)?;
@@ -1851,7 +2116,10 @@ mod tests {
         let mut rel = StructuralRelation::new(&ctx).unwrap();
 
         assert!(rel.add_edge(&verts, ids[0], ids[1]).unwrap());
-        assert!(!rel.add_edge(&verts, ids[0], ids[1]).unwrap(), "duplicate collapses");
+        assert!(
+            !rel.add_edge(&verts, ids[0], ids[1]).unwrap(),
+            "duplicate collapses"
+        );
         assert!(rel.has_edge(&verts, ids[0], ids[1]).unwrap());
         assert!(!rel.has_edge(&verts, ids[1], ids[0]).unwrap(), "directed");
 
@@ -1861,7 +2129,10 @@ mod tests {
 
         assert!(rel.remove_edge(&verts, ids[0], ids[1]).unwrap());
         assert!(!rel.has_edge(&verts, ids[0], ids[1]).unwrap());
-        assert!(!rel.remove_edge(&verts, ids[0], ids[1]).unwrap(), "already gone");
+        assert!(
+            !rel.remove_edge(&verts, ids[0], ids[1]).unwrap(),
+            "already gone"
+        );
     }
 
     #[test]
@@ -1907,12 +2178,16 @@ mod tests {
         rel.on_vertex_deleted(slot_a).unwrap();
 
         assert!(!rel.has_edge(&verts, c, a).unwrap_or(false) || true); // a is stale now; use raw check below
-        // b -> c must survive; anything touching a's old slot must not silently remain.
+                                                                       // b -> c must survive; anything touching a's old slot must not silently remain.
         assert!(rel.has_edge(&verts, b, c).unwrap());
         let (rows, cols, _) = rel.matrix.extract_tuples().unwrap();
         for (r, col) in rows.iter().zip(cols.iter()) {
             assert_ne!(*r, slot_a.index(), "stale row entry survived vertex delete");
-            assert_ne!(*col, slot_a.index(), "stale col entry survived vertex delete");
+            assert_ne!(
+                *col,
+                slot_a.index(),
+                "stale col entry survived vertex delete"
+            );
         }
     }
 
@@ -1926,8 +2201,16 @@ mod tests {
         let e1 = rel.add_edge(&verts, &mut edges, ids[0], ids[1]).unwrap();
         let e2 = rel.add_edge(&verts, &mut edges, ids[0], ids[1]).unwrap();
         assert_ne!(e1, e2);
-        assert_eq!(rel.degree_out(&verts, ids[0]).unwrap(), 2, "two parallel edges");
-        assert_eq!(rel.neighbours_out(&verts, ids[0]).unwrap(), vec![ids[1]], "one distinct neighbour");
+        assert_eq!(
+            rel.degree_out(&verts, ids[0]).unwrap(),
+            2,
+            "two parallel edges"
+        );
+        assert_eq!(
+            rel.neighbours_out(&verts, ids[0]).unwrap(),
+            vec![ids[1]],
+            "one distinct neighbour"
+        );
 
         let mut between = rel.edges_between(&verts, ids[0], ids[1]).unwrap();
         between.sort();
@@ -1936,7 +2219,10 @@ mod tests {
         assert_eq!(between, expected);
 
         assert!(rel.remove_edge(&verts, ids[0], ids[1], e1).unwrap());
-        assert!(rel.has_edge(&verts, ids[0], ids[1]).unwrap(), "e2 still there");
+        assert!(
+            rel.has_edge(&verts, ids[0], ids[1]).unwrap(),
+            "e2 still there"
+        );
         assert!(rel.remove_edge(&verts, ids[0], ids[1], e2).unwrap());
         assert!(!rel.has_edge(&verts, ids[0], ids[1]).unwrap());
         assert_eq!(rel.degree_out(&verts, ids[0]).unwrap(), 0);
@@ -1972,7 +2258,18 @@ mod tests {
         let e = |i: u64| EdgeId::from_raw(i);
         let mut base = SideTables::default();
         // sources 0, 1, 300, 301, 700; targets 5, 6, 600.
-        for (i, (s, t)) in [(0, 5), (0, 5), (0, 6), (1, 5), (300, 600), (301, 6), (700, 5)].into_iter().enumerate() {
+        for (i, (s, t)) in [
+            (0, 5),
+            (0, 5),
+            (0, 6),
+            (1, 5),
+            (300, 600),
+            (301, 6),
+            (700, 5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             base.insert(s, t, e(i as u64));
         }
         let snapshot_of = |t: &SideTables| t.edges().collect::<std::collections::BTreeSet<_>>();
@@ -1983,40 +2280,88 @@ mod tests {
         let mut adds = BTreeMap::new();
         adds.insert((0u64, 6u64), vec![e(10)]);
         let derived = base.with_changes(&removes, &adds);
-        assert_eq!(snapshot_of(&base), original, "base untouched by with_changes");
+        assert_eq!(
+            snapshot_of(&base),
+            original,
+            "base untouched by with_changes"
+        );
         assert_eq!(derived.list(0, 5), &[e(1)]);
         assert_eq!(derived.list(0, 6), &[e(2), e(10)]);
         assert_eq!(derived.representative(0, 6), Some(e(10)));
         assert_eq!(derived.by_ts.list(6, 0), &[e(2), e(10)]);
         // Untouched sources share; source 0 (same chunk as 1) is a copy, chunk 1 (300/301) and
         // chunk 2 (700) are shared wholesale.
-        assert!(!Arc::ptr_eq(base.by_st.lists_arc(0).unwrap(), derived.by_st.lists_arc(0).unwrap()));
-        assert!(Arc::ptr_eq(base.by_st.lists_arc(1).unwrap(), derived.by_st.lists_arc(1).unwrap()));
-        assert!(!Arc::ptr_eq(base.by_st.chunk_arc(0).unwrap(), derived.by_st.chunk_arc(0).unwrap()));
-        assert!(Arc::ptr_eq(base.by_st.chunk_arc(300).unwrap(), derived.by_st.chunk_arc(300).unwrap()));
-        assert!(Arc::ptr_eq(base.by_st.chunk_arc(700).unwrap(), derived.by_st.chunk_arc(700).unwrap()));
+        assert!(!Arc::ptr_eq(
+            base.by_st.lists_arc(0).unwrap(),
+            derived.by_st.lists_arc(0).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            base.by_st.lists_arc(1).unwrap(),
+            derived.by_st.lists_arc(1).unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            base.by_st.chunk_arc(0).unwrap(),
+            derived.by_st.chunk_arc(0).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            base.by_st.chunk_arc(300).unwrap(),
+            derived.by_st.chunk_arc(300).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            base.by_st.chunk_arc(700).unwrap(),
+            derived.by_st.chunk_arc(700).unwrap()
+        ));
         // by_ts: targets 5 and 6 touched (same chunk 0); target 600's chunk shared.
-        assert!(!Arc::ptr_eq(base.by_ts.lists_arc(5).unwrap(), derived.by_ts.lists_arc(5).unwrap()));
-        assert!(!Arc::ptr_eq(base.by_ts.lists_arc(6).unwrap(), derived.by_ts.lists_arc(6).unwrap()));
-        assert!(Arc::ptr_eq(base.by_ts.chunk_arc(600).unwrap(), derived.by_ts.chunk_arc(600).unwrap()));
+        assert!(!Arc::ptr_eq(
+            base.by_ts.lists_arc(5).unwrap(),
+            derived.by_ts.lists_arc(5).unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            base.by_ts.lists_arc(6).unwrap(),
+            derived.by_ts.lists_arc(6).unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            base.by_ts.chunk_arc(600).unwrap(),
+            derived.by_ts.chunk_arc(600).unwrap()
+        ));
 
         // Vertex cascade on a clone: the original keeps every edge; the clone loses exactly
         // the edges touching 5 (as target) -- including from sources in other chunks.
         let mut cascaded = base.clone();
         cascaded.remove_vertex(5);
-        assert_eq!(snapshot_of(&base), original, "base untouched by remove_vertex on a clone");
-        let expected: std::collections::BTreeSet<_> = original.iter().copied().filter(|&(s, t, _)| s != 5 && t != 5).collect();
+        assert_eq!(
+            snapshot_of(&base),
+            original,
+            "base untouched by remove_vertex on a clone"
+        );
+        let expected: std::collections::BTreeSet<_> = original
+            .iter()
+            .copied()
+            .filter(|&(s, t, _)| s != 5 && t != 5)
+            .collect();
         assert_eq!(snapshot_of(&cascaded), expected);
         assert!(cascaded.by_ts.get(5).is_none());
         assert_eq!(cascaded.degree_out(700), 0);
         assert_eq!(cascaded.degree_out(0), 1);
-        assert!(Arc::ptr_eq(base.by_st.lists_arc(300).unwrap(), cascaded.by_st.lists_arc(300).unwrap()), "source with no edge to 5 shares");
-        assert!(Arc::ptr_eq(base.by_st.chunk_arc(300).unwrap(), cascaded.by_st.chunk_arc(300).unwrap()));
+        assert!(
+            Arc::ptr_eq(
+                base.by_st.lists_arc(300).unwrap(),
+                cascaded.by_st.lists_arc(300).unwrap()
+            ),
+            "source with no edge to 5 shares"
+        );
+        assert!(Arc::ptr_eq(
+            base.by_st.chunk_arc(300).unwrap(),
+            cascaded.by_st.chunk_arc(300).unwrap()
+        ));
 
         // Removing an absent edge copies nothing.
         let mut untouched = base.clone();
         assert!(!untouched.remove(0, 5, e(99)));
-        assert!(Arc::ptr_eq(base.by_st.chunk_arc(0).unwrap(), untouched.by_st.chunk_arc(0).unwrap()));
+        assert!(Arc::ptr_eq(
+            base.by_st.chunk_arc(0).unwrap(),
+            untouched.by_st.chunk_arc(0).unwrap()
+        ));
         // Removing the last edge of a chunk drops the chunk in the clone only.
         assert!(untouched.remove(700, 5, e(6)));
         assert!(untouched.by_st.get(700).is_none() && untouched.by_st.chunk_arc(700).is_none());
@@ -2031,7 +2376,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             self.0
         }
         fn next_below(&mut self, bound: usize) -> usize {
@@ -2064,7 +2412,10 @@ mod tests {
                     2 => {
                         let removed = rel.remove_edge(&verts, s, t).unwrap();
                         let was_present = reference.remove(&(s, t)).is_some();
-                        assert_eq!(removed, was_present, "seed {seed}: remove_edge disagreement");
+                        assert_eq!(
+                            removed, was_present,
+                            "seed {seed}: remove_edge disagreement"
+                        );
                     }
                     _ => {
                         let has = rel.has_edge(&verts, s, t).unwrap();
@@ -2092,8 +2443,14 @@ mod tests {
                 let mut actual_out = rel.neighbours_out(&verts, s).unwrap();
                 actual_out.sort();
                 expected_out.sort();
-                assert_eq!(actual_out, expected_out, "seed {seed}: neighbours_out({s:?}) disagreement");
-                assert_eq!(rel.degree_out(&verts, s).unwrap(), expected_out.len() as u64);
+                assert_eq!(
+                    actual_out, expected_out,
+                    "seed {seed}: neighbours_out({s:?}) disagreement"
+                );
+                assert_eq!(
+                    rel.degree_out(&verts, s).unwrap(),
+                    expected_out.len() as u64
+                );
             }
         }
     }
@@ -2123,7 +2480,10 @@ mod tests {
                         let existing = reference.get(&(s, t)).cloned().unwrap_or_default();
                         if let Some(&edge) = existing.first() {
                             let removed = rel.remove_edge(&verts, s, t, edge).unwrap();
-                            assert!(removed, "seed {seed}: expected edge {edge:?} to be removable");
+                            assert!(
+                                removed,
+                                "seed {seed}: expected edge {edge:?} to be removable"
+                            );
                             let list = reference.get_mut(&(s, t)).unwrap();
                             let pos = list.iter().position(|&e| e == edge).unwrap();
                             list.remove(pos);
@@ -2140,7 +2500,10 @@ mod tests {
                         let mut expected = reference.get(&(s, t)).cloned().unwrap_or_default();
                         got.sort();
                         expected.sort();
-                        assert_eq!(got, expected, "seed {seed}: edges_between({s:?},{t:?}) disagreement");
+                        assert_eq!(
+                            got, expected,
+                            "seed {seed}: edges_between({s:?},{t:?}) disagreement"
+                        );
                     }
                 }
             }
@@ -2159,7 +2522,10 @@ mod tests {
                     let mut expected = reference.get(&(s, t)).cloned().unwrap_or_default();
                     got.sort();
                     expected.sort();
-                    assert_eq!(got, expected, "seed {seed}: final edges_between({s:?},{t:?}) disagreement");
+                    assert_eq!(
+                        got, expected,
+                        "seed {seed}: final edges_between({s:?},{t:?}) disagreement"
+                    );
                 }
                 let mut actual_neighbours = rel.neighbours_out(&verts, s).unwrap();
                 actual_neighbours.sort();
@@ -2168,7 +2534,11 @@ mod tests {
                     actual_neighbours, expected_neighbours,
                     "seed {seed}: neighbours_out({s:?}) disagreement"
                 );
-                assert_eq!(rel.degree_out(&verts, s).unwrap(), expected_degree, "seed {seed}: degree_out({s:?})");
+                assert_eq!(
+                    rel.degree_out(&verts, s).unwrap(),
+                    expected_degree,
+                    "seed {seed}: degree_out({s:?})"
+                );
             }
         }
     }

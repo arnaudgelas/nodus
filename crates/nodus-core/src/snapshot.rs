@@ -74,10 +74,14 @@ use std::time::Duration;
 use graphblas::Context;
 
 use crate::columns::Column;
-use crate::hyper_relation::{HyperRelation, HyperRelationError, PublishedHyperRelation, WorkingHyperRelation};
+use crate::hyper_relation::{
+    HyperRelation, HyperRelationError, PublishedHyperRelation, WorkingHyperRelation,
+};
 use crate::id::{EdgeSlotAllocator, SlotReusePolicy, VertexSlotAllocator};
 use crate::level::CompactionPolicy;
-use crate::maintenance::{compact_pass_gated, CompactionReport, Compactor, CompactorWaker, SnapshotRegistry};
+use crate::maintenance::{
+    compact_pass_gated, CompactionReport, Compactor, CompactorWaker, SnapshotRegistry,
+};
 use crate::relation::{
     CommitStats, IdentifiedRelation, PublishedIdentifiedRelation, PublishedStructuralRelation,
     RelationError, StructuralRelation, WorkingIdentifiedRelation, WorkingStructuralRelation,
@@ -359,7 +363,12 @@ impl WorkingSnapshot {
     /// [`Database::commit`] calls with the database's policy. **Compaction runs here, on the
     /// committing thread, after each touched relation's new level is built** (inside each
     /// working form's `publish`); a background compactor is out of scope for Stage 2.
-    pub fn publish_with_policy(mut self, _ctx: &Context, stats: &mut CommitStats, policy: CompactionPolicy) -> Result<Snapshot> {
+    pub fn publish_with_policy(
+        mut self,
+        _ctx: &Context,
+        stats: &mut CommitStats,
+        policy: CompactionPolicy,
+    ) -> Result<Snapshot> {
         let epoch = self.epoch + 1;
         // Retirement is a per-commit mode; a published allocator never carries it.
         self.vertex_allocator.set_retire_epoch(None);
@@ -424,7 +433,11 @@ impl WorkingSnapshot {
     /// `StructuralRelation::new`, or a checkpoint's `from_entries`) is adopted as this
     /// commit's write-set for the new relation ([`WorkingStructuralRelation::from_relation`],
     /// O(its nnz)); the commit then publishes it as the relation's first level.
-    pub fn insert_structural(&mut self, name: impl Into<String>, rel: StructuralRelation) -> Result<()> {
+    pub fn insert_structural(
+        &mut self,
+        name: impl Into<String>,
+        rel: StructuralRelation,
+    ) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
         let working = WorkingStructuralRelation::from_relation(&rel)?;
@@ -434,7 +447,11 @@ impl WorkingSnapshot {
 
     /// Declares a structural relation already backed by immutable checkpoint levels.
     /// Uses the same shared namespace checks as [`Self::insert_structural`].
-    pub fn insert_working_structural(&mut self, name: impl Into<String>, rel: WorkingStructuralRelation) -> Result<()> {
+    pub fn insert_working_structural(
+        &mut self,
+        name: impl Into<String>,
+        rel: WorkingStructuralRelation,
+    ) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
         self.structural.insert(name, rel);
@@ -456,7 +473,11 @@ impl WorkingSnapshot {
     /// comment on the shared-namespace/name-collision rule. The given [`IdentifiedRelation`]
     /// is adopted as this commit's write-set for the new relation
     /// ([`WorkingIdentifiedRelation::from_relation`], O(its edges), no GraphBLAS call).
-    pub fn insert_identified(&mut self, name: impl Into<String>, rel: IdentifiedRelation) -> Result<()> {
+    pub fn insert_identified(
+        &mut self,
+        name: impl Into<String>,
+        rel: IdentifiedRelation,
+    ) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
         let working = WorkingIdentifiedRelation::from_relation(&rel);
@@ -466,7 +487,11 @@ impl WorkingSnapshot {
 
     /// Declares a named identified relation from an already-restored working form (see
     /// [`crate::relation::IdentifiedRestore`]); same name rule as [`Self::insert_identified`].
-    pub fn insert_working_identified(&mut self, name: impl Into<String>, rel: WorkingIdentifiedRelation) -> Result<()> {
+    pub fn insert_working_identified(
+        &mut self,
+        name: impl Into<String>,
+        rel: WorkingIdentifiedRelation,
+    ) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
         self.identified.insert(name, rel);
@@ -507,7 +532,11 @@ impl WorkingSnapshot {
 
     /// Declares a hyper-relation already backed by immutable checkpoint levels.
     /// Uses the same shared namespace checks as [`Self::insert_hyper`].
-    pub fn insert_working_hyper(&mut self, name: impl Into<String>, rel: WorkingHyperRelation) -> Result<()> {
+    pub fn insert_working_hyper(
+        &mut self,
+        name: impl Into<String>,
+        rel: WorkingHyperRelation,
+    ) -> Result<()> {
         let name = name.into();
         self.check_name_free(&name)?;
         self.hyper.insert(name, rel);
@@ -626,7 +655,9 @@ impl Database {
     /// The oldest epoch any reader can still observe: the minimum over the current snapshot
     /// and every earlier one some reader still holds an `Arc` to.
     pub fn oldest_live_epoch(&self) -> u64 {
-        self.registry.oldest_live_epoch().unwrap_or_else(|| self.read().epoch())
+        self.registry
+            .oldest_live_epoch()
+            .unwrap_or_else(|| self.read().epoch())
     }
 
     /// How many distinct published snapshots are alive (the current one included): 1 means no
@@ -727,7 +758,12 @@ impl Database {
         // a count of pending changes (design section 2, guardrail 2).
         if let CompactionPolicy::Deferred { max_levels } = policy {
             if max_list > max_levels.max(2) / 2 {
-                if let Some(w) = self.compactor_waker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                if let Some(w) = self
+                    .compactor_waker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
                     w.wake();
                 }
             }
@@ -778,9 +814,15 @@ impl Database {
     /// `interval` (and on [`Compactor::wake`]). It holds only a `Weak` reference: dropping the
     /// last `Arc<Database>` ends the thread. Pair with [`CompactionPolicy::Deferred`] so
     /// commits stay O(changes).
-    pub fn spawn_compactor(self: &Arc<Self>, policy: CompactionPolicy, interval: Duration) -> Compactor {
+    pub fn spawn_compactor(
+        self: &Arc<Self>,
+        policy: CompactionPolicy,
+        interval: Duration,
+    ) -> Compactor {
         let weak = Arc::downgrade(self);
-        Compactor::spawn(interval, move || weak.upgrade().map(|db| db.compact_with(policy)))
+        Compactor::spawn(interval, move || {
+            weak.upgrade().map(|db| db.compact_with(policy))
+        })
     }
 
     /// [`Self::spawn_compactor`], plus **wake-on-commit**: under [`CompactionPolicy::Deferred`], a
@@ -788,9 +830,16 @@ impl Database {
     /// immediately instead of waiting out `interval` (which can then be long, as a safety
     /// net). Registers the compactor with this database (one at a time; a later call replaces
     /// the earlier registration, which then runs on its interval only).
-    pub fn spawn_compactor_on_commit(self: &Arc<Self>, policy: CompactionPolicy, interval: Duration) -> Compactor {
+    pub fn spawn_compactor_on_commit(
+        self: &Arc<Self>,
+        policy: CompactionPolicy,
+        interval: Duration,
+    ) -> Compactor {
         let compactor = self.spawn_compactor(policy, interval);
-        *self.compactor_waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(compactor.waker());
+        *self
+            .compactor_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(compactor.waker());
         compactor
     }
 }
@@ -853,7 +902,9 @@ mod tests {
             samples.push(resample());
         }
         let ok = samples.iter().filter(|&&(cl, t)| passes(cl, t)).count();
-        println!("[timing] {what}: first sample failed the ratio; resampled: {samples:?} ({ok}/3 pass)");
+        println!(
+            "[timing] {what}: first sample failed the ratio; resampled: {samples:?} ({ok}/3 pass)"
+        );
         assert!(
             ok >= 2,
             "{what}: container_load should be a minority of the commit in the median of 3 samples \
@@ -967,10 +1018,8 @@ mod tests {
         let db = Database::new();
         let ctx = Context::new();
 
-        db.commit(|snap| {
-            snap.insert_structural("knows", StructuralRelation::new(&ctx).unwrap())
-        })
-        .unwrap();
+        db.commit(|snap| snap.insert_structural("knows", StructuralRelation::new(&ctx).unwrap()))
+            .unwrap();
 
         // A reader grabs a shared `Arc<Snapshot>` *before* the next commit.
         let before = db.read();
@@ -1140,7 +1189,10 @@ mod tests {
                             let a = snap.vertex_allocator_mut().allocate_id();
                             let b = snap.vertex_allocator_mut().allocate_id();
                             let verts = snap.vertex_allocator().clone();
-                            snap.structural_mut("r").unwrap().add_edge(&verts, a, b).unwrap();
+                            snap.structural_mut("r")
+                                .unwrap()
+                                .add_edge(&verts, a, b)
+                                .unwrap();
                             committed = Some((a, b));
                             Ok(())
                         })
@@ -1175,7 +1227,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             self.0 >> 33
         }
         fn below(&mut self, bound: usize) -> usize {
@@ -1190,8 +1245,14 @@ mod tests {
     /// oldest level, so merged levels carry tombstones (`older_levels_remain = true`) that
     /// must keep shadowing the un-merged base.
     const TIERED_POLICIES: [CompactionPolicy; 2] = [
-        CompactionPolicy::SizeTiered { fanout: 1, min_levels: 4 },
-        CompactionPolicy::SizeTiered { fanout: 3, min_levels: 3 },
+        CompactionPolicy::SizeTiered {
+            fanout: 1,
+            min_levels: 4,
+        },
+        CompactionPolicy::SizeTiered {
+            fanout: 3,
+            min_levels: 3,
+        },
     ];
 
     thread_local! {
@@ -1255,24 +1316,54 @@ mod tests {
 
     /// Every accessor of the published relation must agree with the reference set exactly,
     /// for every vertex pair and every vertex, in both directions.
-    fn assert_matches_reference(snap: &Snapshot, name: &str, ids: &[crate::id::VertexId], reference: &Ref, ctx_msg: &str) {
+    fn assert_matches_reference(
+        snap: &Snapshot,
+        name: &str,
+        ids: &[crate::id::VertexId],
+        reference: &Ref,
+        ctx_msg: &str,
+    ) {
         let verts = snap.vertex_allocator();
         let rel = snap.structural(name).expect("relation must exist");
         if !TIERED.with(|t| t.get()) {
-            assert_eq!(rel.levels().len(), 1, "{ctx_msg}: EveryCommit keeps exactly one level after every commit");
-            assert!(rel.levels()[0].tombstones().is_none(), "{ctx_msg}: no tombstones after full compaction");
+            assert_eq!(
+                rel.levels().len(),
+                1,
+                "{ctx_msg}: EveryCommit keeps exactly one level after every commit"
+            );
+            assert!(
+                rel.levels()[0].tombstones().is_none(),
+                "{ctx_msg}: no tombstones after full compaction"
+            );
         }
         note_levels(rel.levels());
         // The merged view (what a checkpoint writes) is the reference set exactly.
         let mut expected_entries: Vec<(u64, u64)> = reference
             .iter()
-            .map(|&(a, b)| (verts.resolve(a).unwrap().index(), verts.resolve(b).unwrap().index()))
+            .map(|&(a, b)| {
+                (
+                    verts.resolve(a).unwrap().index(),
+                    verts.resolve(b).unwrap().index(),
+                )
+            })
             .collect();
         expected_entries.sort_unstable();
-        assert_eq!(rel.entries(), expected_entries, "{ctx_msg}: entries() (merged view)");
+        assert_eq!(
+            rel.entries(),
+            expected_entries,
+            "{ctx_msg}: entries() (merged view)"
+        );
         for &s in ids {
-            let mut expected_out: Vec<_> = ids.iter().copied().filter(|&t| reference.contains(&(s, t))).collect();
-            let mut expected_in: Vec<_> = ids.iter().copied().filter(|&t| reference.contains(&(t, s))).collect();
+            let mut expected_out: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|&t| reference.contains(&(s, t)))
+                .collect();
+            let mut expected_in: Vec<_> = ids
+                .iter()
+                .copied()
+                .filter(|&t| reference.contains(&(t, s)))
+                .collect();
             expected_out.sort();
             expected_in.sort();
             for &t in ids {
@@ -1288,8 +1379,16 @@ mod tests {
             let mut inn = rel.neighbours_in(verts, s).unwrap();
             inn.sort();
             assert_eq!(inn, expected_in, "{ctx_msg}: neighbours_in({s:?})");
-            assert_eq!(rel.degree_out(verts, s).unwrap(), expected_out.len() as u64, "{ctx_msg}: degree_out({s:?})");
-            assert_eq!(rel.degree_in(verts, s).unwrap(), expected_in.len() as u64, "{ctx_msg}: degree_in({s:?})");
+            assert_eq!(
+                rel.degree_out(verts, s).unwrap(),
+                expected_out.len() as u64,
+                "{ctx_msg}: degree_out({s:?})"
+            );
+            assert_eq!(
+                rel.degree_in(verts, s).unwrap(),
+                expected_in.len() as u64,
+                "{ctx_msg}: degree_in({s:?})"
+            );
         }
     }
 
@@ -1299,7 +1398,9 @@ mod tests {
     /// is where merge bugs live), plus in-commit reads (the closure's `has_edge`/`neighbours`
     /// over base+write-set) and occasional vertex-delete cascades. A second, never-touched
     /// relation rides along to exercise the untouched-level reuse path.
-    fn oracle_level_commits_match_reference_hashset_across_60_seeds_under(policy: CompactionPolicy) {
+    fn oracle_level_commits_match_reference_hashset_across_60_seeds_under(
+        policy: CompactionPolicy,
+    ) {
         set_tiered(policy);
         const SEEDS: u64 = 60;
         const VERTICES: usize = 12;
@@ -1337,23 +1438,43 @@ mod tests {
                             match rng.below(5) {
                                 0 | 1 => {
                                     let inserted = rel.add_edge(&verts, s, t).unwrap();
-                                    assert_eq!(inserted, reference_next.insert((s, t)), "seed {seed}: add_edge return");
+                                    assert_eq!(
+                                        inserted,
+                                        reference_next.insert((s, t)),
+                                        "seed {seed}: add_edge return"
+                                    );
                                 }
                                 2 | 3 => {
                                     let removed = rel.remove_edge(&verts, s, t).unwrap();
-                                    assert_eq!(removed, reference_next.remove(&(s, t)), "seed {seed}: remove_edge return");
+                                    assert_eq!(
+                                        removed,
+                                        reference_next.remove(&(s, t)),
+                                        "seed {seed}: remove_edge return"
+                                    );
                                 }
                                 _ => {
                                     // In-commit reads over base + write-set.
-                                    assert_eq!(rel.has_edge(&verts, s, t).unwrap(), reference_next.contains(&(s, t)), "seed {seed}: in-commit has_edge");
+                                    assert_eq!(
+                                        rel.has_edge(&verts, s, t).unwrap(),
+                                        reference_next.contains(&(s, t)),
+                                        "seed {seed}: in-commit has_edge"
+                                    );
                                     let mut out = rel.neighbours_out(&verts, s).unwrap();
                                     out.sort();
-                                    let mut exp: Vec<_> = ids.iter().copied().filter(|&x| reference_next.contains(&(s, x))).collect();
+                                    let mut exp: Vec<_> = ids
+                                        .iter()
+                                        .copied()
+                                        .filter(|&x| reference_next.contains(&(s, x)))
+                                        .collect();
                                     exp.sort();
                                     assert_eq!(out, exp, "seed {seed}: in-commit neighbours_out");
                                     let mut inn = rel.neighbours_in(&verts, t).unwrap();
                                     inn.sort();
-                                    let mut exp: Vec<_> = ids.iter().copied().filter(|&x| reference_next.contains(&(x, t))).collect();
+                                    let mut exp: Vec<_> = ids
+                                        .iter()
+                                        .copied()
+                                        .filter(|&x| reference_next.contains(&(x, t)))
+                                        .collect();
                                     exp.sort();
                                     assert_eq!(inn, exp, "seed {seed}: in-commit neighbours_in");
                                 }
@@ -1377,16 +1498,29 @@ mod tests {
                 assert_matches_reference(&snap, "r", &ids, &reference, &msg);
                 assert_eq!(snap.epoch(), commit_no as u64 + 2, "{msg}: epoch");
                 // The untouched relation is always reused, never re-merged.
-                assert!(stats.relations_reused >= 1, "{msg}: untouched relation must be reused");
-                assert!(snap.structural("untouched").unwrap().levels().iter().all(|l| l.adds_nnz() == 0));
+                assert!(
+                    stats.relations_reused >= 1,
+                    "{msg}: untouched relation must be reused"
+                );
+                assert!(snap
+                    .structural("untouched")
+                    .unwrap()
+                    .levels()
+                    .iter()
+                    .all(|l| l.adds_nnz() == 0));
             }
         }
-        assert_tiering_was_exercised(policy, "oracle_level_commits_match_reference_hashset_across_60_seeds");
+        assert_tiering_was_exercised(
+            policy,
+            "oracle_level_commits_match_reference_hashset_across_60_seeds",
+        );
     }
 
     #[test]
     fn oracle_level_commits_match_reference_hashset_across_60_seeds() {
-        oracle_level_commits_match_reference_hashset_across_60_seeds_under(CompactionPolicy::EveryCommit);
+        oracle_level_commits_match_reference_hashset_across_60_seeds_under(
+            CompactionPolicy::EveryCommit,
+        );
     }
 
     /// The same test under size-tiered compaction (Stage 2): the newest-wins read path is
@@ -1423,18 +1557,35 @@ mod tests {
         let stats = db
             .commit_with_stats(|w| {
                 let verts = w.vertex_allocator().clone();
-                w.structural_mut("a").unwrap().add_edge(&verts, x, y).unwrap();
+                w.structural_mut("a")
+                    .unwrap()
+                    .add_edge(&verts, x, y)
+                    .unwrap();
                 Ok(())
             })
             .unwrap();
         let after = db.read();
         assert_eq!(stats.relations_merged, 1);
         assert_eq!(stats.relations_reused, 1);
-        assert!(Arc::ptr_eq(&before.structural("b").unwrap().levels()[0], &after.structural("b").unwrap().levels()[0]));
-        assert!(!Arc::ptr_eq(&before.structural("a").unwrap().levels()[0], &after.structural("a").unwrap().levels()[0]));
+        assert!(Arc::ptr_eq(
+            &before.structural("b").unwrap().levels()[0],
+            &after.structural("b").unwrap().levels()[0]
+        ));
+        assert!(!Arc::ptr_eq(
+            &before.structural("a").unwrap().levels()[0],
+            &after.structural("a").unwrap().levels()[0]
+        ));
         // The old level is intact and still readable while `before` is alive.
-        assert!(!before.structural("a").unwrap().has_edge(before.vertex_allocator(), x, y).unwrap());
-        assert!(after.structural("a").unwrap().has_edge(after.vertex_allocator(), x, y).unwrap());
+        assert!(!before
+            .structural("a")
+            .unwrap()
+            .has_edge(before.vertex_allocator(), x, y)
+            .unwrap());
+        assert!(after
+            .structural("a")
+            .unwrap()
+            .has_edge(after.vertex_allocator(), x, y)
+            .unwrap());
         assert_eq!(after.structural("a").unwrap().levels()[0].epoch(), 2);
         assert_eq!(after.structural("b").unwrap().levels()[0].epoch(), 1);
     }
@@ -1446,7 +1597,9 @@ mod tests {
     /// not just self-consistency), for as long as the reader holds it -- and the freshest
     /// snapshot must match the writer's log. Same shape as
     /// `readers_share_one_arc_snapshot_concurrent_graphblas_accessors_are_correct` above.
-    fn reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_under(policy: CompactionPolicy) {
+    fn reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_under(
+        policy: CompactionPolicy,
+    ) {
         set_tiered(policy);
         const ITERATIONS: usize = 20;
         const COMMITS: usize = 25;
@@ -1481,7 +1634,10 @@ mod tests {
                     for _ in 0..12 {
                         let s = ids[rng.below(VERTICES)];
                         let t = ids[rng.below(VERTICES)];
-                        w.structural_mut("r").unwrap().add_edge(&verts, s, t).unwrap();
+                        w.structural_mut("r")
+                            .unwrap()
+                            .add_edge(&verts, s, t)
+                            .unwrap();
                         reference.insert((s, t));
                     }
                     Ok(())
@@ -1511,9 +1667,19 @@ mod tests {
                         for &s in ids.iter() {
                             let mut out = rel.neighbours_out(verts, s).unwrap();
                             out.sort();
-                            let mut exp: Vec<_> = ids.iter().copied().filter(|&t| pinned_ref.contains(&(s, t))).collect();
+                            let mut exp: Vec<_> = ids
+                                .iter()
+                                .copied()
+                                .filter(|&t| pinned_ref.contains(&(s, t)))
+                                .collect();
                             exp.sort();
-                            if out != exp || rel.degree_in(verts, s).unwrap() != ids.iter().filter(|&&t| pinned_ref.contains(&(t, s))).count() as u64 {
+                            if out != exp
+                                || rel.degree_in(verts, s).unwrap()
+                                    != ids
+                                        .iter()
+                                        .filter(|&&t| pinned_ref.contains(&(t, s)))
+                                        .count() as u64
+                            {
                                 saw_problem.store(true, Ordering::SeqCst);
                             }
                             let t = ids[(reader_no + round) % VERTICES];
@@ -1543,7 +1709,11 @@ mod tests {
                             for &s in ids.iter() {
                                 let mut out = rel.neighbours_out(verts, s).unwrap();
                                 out.sort();
-                                let mut exp: Vec<_> = ids.iter().copied().filter(|&t| expected.contains(&(s, t))).collect();
+                                let mut exp: Vec<_> = ids
+                                    .iter()
+                                    .copied()
+                                    .filter(|&t| expected.contains(&(s, t)))
+                                    .collect();
                                 exp.sort();
                                 if out != exp {
                                     saw_problem.store(true, Ordering::SeqCst);
@@ -1592,19 +1762,33 @@ mod tests {
                 fold_obs(h.join().unwrap());
             }
             writer.join().unwrap();
-            assert!(!saw_problem.load(Ordering::SeqCst), "iteration {iter}: a pinned or fresh snapshot misreported its edge set");
+            assert!(
+                !saw_problem.load(Ordering::SeqCst),
+                "iteration {iter}: a pinned or fresh snapshot misreported its edge set"
+            );
 
             // Final state matches the writer's last logged reference exactly.
             let final_snap = db.read();
             let final_ref = log.lock().unwrap().last().unwrap().clone();
-            assert_matches_reference(&final_snap, "r", &ids, &final_ref, &format!("iteration {iter}: final"));
+            assert_matches_reference(
+                &final_snap,
+                "r",
+                &ids,
+                &final_ref,
+                &format!("iteration {iter}: final"),
+            );
         }
-        assert_tiering_was_exercised(policy, "reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level");
+        assert_tiering_was_exercised(
+            policy,
+            "reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level",
+        );
     }
 
     #[test]
     fn reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level() {
-        reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_under(CompactionPolicy::EveryCommit);
+        reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_under(
+            CompactionPolicy::EveryCommit,
+        );
     }
 
     /// The same test under size-tiered compaction (Stage 2): the newest-wins read path is
@@ -1612,19 +1796,22 @@ mod tests {
     /// tombstones. Two policies: a narrow band with a long run requirement (many levels
     /// coexist, few merges) and a wider band (frequent partial merges).
     #[test]
-    fn reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_size_tiered() {
+    fn reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_size_tiered(
+    ) {
         for policy in TIERED_POLICIES {
             reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_under(policy);
         }
     }
-
 
     // ---------------------------------------------------------------------------------
     // D-15'/D-16' Stage 1, `IdentifiedRelation` on valued levels (`docs/V0-SCAFFOLD-STATUS.md`
     // §25): oracle-differential, MVCC, level reuse.
     // ---------------------------------------------------------------------------------
 
-    type IdRef = std::collections::HashMap<(crate::id::VertexId, crate::id::VertexId), Vec<crate::id::EdgeId>>;
+    type IdRef = std::collections::HashMap<
+        (crate::id::VertexId, crate::id::VertexId),
+        Vec<crate::id::EdgeId>,
+    >;
 
     /// Every accessor of the published identified relation must agree with the reference
     /// exactly: per pair the full parallel-edge list *in order* (`edges_between`), `has_edge`,
@@ -1632,12 +1819,25 @@ mod tests {
     /// reads it (`matrix_representative`, a real `extractElement` on the published `UINT64`
     /// level); per vertex `neighbours_out`/`neighbours_in` (distinct) and `degree_out`/
     /// `degree_in` (counting parallel edges).
-    fn assert_identified_matches(snap: &Snapshot, name: &str, ids: &[crate::id::VertexId], reference: &IdRef, ctx_msg: &str) {
+    fn assert_identified_matches(
+        snap: &Snapshot,
+        name: &str,
+        ids: &[crate::id::VertexId],
+        reference: &IdRef,
+        ctx_msg: &str,
+    ) {
         let verts = snap.vertex_allocator();
         let rel = snap.identified(name).expect("relation must exist");
         if !TIERED.with(|t| t.get()) {
-            assert_eq!(rel.levels().len(), 1, "{ctx_msg}: EveryCommit keeps exactly one level after every commit");
-            assert!(rel.levels()[0].tombstones().is_none(), "{ctx_msg}: no tombstones after full compaction");
+            assert_eq!(
+                rel.levels().len(),
+                1,
+                "{ctx_msg}: EveryCommit keeps exactly one level after every commit"
+            );
+            assert!(
+                rel.levels()[0].tombstones().is_none(),
+                "{ctx_msg}: no tombstones after full compaction"
+            );
         }
         note_levels(rel.levels());
         let mut expected_nnz = 0u64;
@@ -1648,11 +1848,27 @@ mod tests {
             let mut deg_in = 0u64;
             for &t in ids {
                 let list = reference.get(&(s, t)).cloned().unwrap_or_default();
-                assert_eq!(rel.edges_between(verts, s, t).unwrap(), list, "{ctx_msg}: edges_between({s:?},{t:?})");
-                assert_eq!(rel.has_edge(verts, s, t).unwrap(), !list.is_empty(), "{ctx_msg}: has_edge({s:?},{t:?})");
+                assert_eq!(
+                    rel.edges_between(verts, s, t).unwrap(),
+                    list,
+                    "{ctx_msg}: edges_between({s:?},{t:?})"
+                );
+                assert_eq!(
+                    rel.has_edge(verts, s, t).unwrap(),
+                    !list.is_empty(),
+                    "{ctx_msg}: has_edge({s:?},{t:?})"
+                );
                 let rep = list.last().copied();
-                assert_eq!(rel.representative(verts, s, t).unwrap(), rep, "{ctx_msg}: representative({s:?},{t:?})");
-                assert_eq!(rel.matrix_representative(verts, s, t).unwrap(), rep, "{ctx_msg}: matrix_representative({s:?},{t:?})");
+                assert_eq!(
+                    rel.representative(verts, s, t).unwrap(),
+                    rep,
+                    "{ctx_msg}: representative({s:?},{t:?})"
+                );
+                assert_eq!(
+                    rel.matrix_representative(verts, s, t).unwrap(),
+                    rep,
+                    "{ctx_msg}: matrix_representative({s:?},{t:?})"
+                );
                 if !list.is_empty() {
                     expected_out.push(t);
                     deg_out += list.len() as u64;
@@ -1672,13 +1888,29 @@ mod tests {
             inn.sort();
             expected_in.sort();
             assert_eq!(inn, expected_in, "{ctx_msg}: neighbours_in({s:?})");
-            assert_eq!(rel.degree_out(verts, s).unwrap(), deg_out, "{ctx_msg}: degree_out({s:?})");
-            assert_eq!(rel.degree_in(verts, s).unwrap(), deg_in, "{ctx_msg}: degree_in({s:?})");
+            assert_eq!(
+                rel.degree_out(verts, s).unwrap(),
+                deg_out,
+                "{ctx_msg}: degree_out({s:?})"
+            );
+            assert_eq!(
+                rel.degree_in(verts, s).unwrap(),
+                deg_in,
+                "{ctx_msg}: degree_in({s:?})"
+            );
         }
         // The merged view of the valued levels holds exactly one cell per present pair.
         let merged = crate::level::levels_entries(rel.levels(), rel.capacity(), rel.capacity());
-        assert_eq!(merged.len() as u64, expected_nnz, "{ctx_msg}: merged level nnz == present pairs");
-        assert_eq!(rel.edges().count() as u64, reference.values().map(|l| l.len() as u64).sum::<u64>(), "{ctx_msg}: edges() count");
+        assert_eq!(
+            merged.len() as u64,
+            expected_nnz,
+            "{ctx_msg}: merged level nnz == present pairs"
+        );
+        assert_eq!(
+            rel.edges().count() as u64,
+            reference.values().map(|l| l.len() as u64).sum::<u64>(),
+            "{ctx_msg}: edges() count"
+        );
     }
 
     /// **Mandatory per the design doc:** randomized multi-edge add/remove commits against
@@ -1689,7 +1921,9 @@ mod tests {
     /// edges added in the same commit, bogus removals, in-commit reads over base + write-set,
     /// occasional vertex-delete cascades, and a never-touched identified relation riding along
     /// to exercise the untouched-`Arc` reuse path.
-    fn oracle_identified_level_commits_match_reference_across_60_seeds_under(policy: CompactionPolicy) {
+    fn oracle_identified_level_commits_match_reference_across_60_seeds_under(
+        policy: CompactionPolicy,
+    ) {
         set_tiered(policy);
         const SEEDS: u64 = 60;
         const VERTICES: usize = 8;
@@ -1734,7 +1968,10 @@ mod tests {
                                     if list.is_empty() || rng.below(6) == 0 {
                                         // Bogus removal: a never-minted or already-removed id.
                                         let bogus = crate::id::EdgeId::new(7, 4000).unwrap();
-                                        assert!(!rel.remove_edge(&verts, s, t, bogus).unwrap(), "seed {seed}: bogus removal");
+                                        assert!(
+                                            !rel.remove_edge(&verts, s, t, bogus).unwrap(),
+                                            "seed {seed}: bogus removal"
+                                        );
                                     } else {
                                         // First (oldest), last (the representative), or a middle one.
                                         let pos = match rng.below(3) {
@@ -1743,8 +1980,14 @@ mod tests {
                                             _ => rng.below(list.len()),
                                         };
                                         let e = list[pos];
-                                        assert!(rel.remove_edge(&verts, s, t, e).unwrap(), "seed {seed}: remove_edge");
-                                        assert!(!rel.remove_edge(&verts, s, t, e).unwrap(), "seed {seed}: double remove");
+                                        assert!(
+                                            rel.remove_edge(&verts, s, t, e).unwrap(),
+                                            "seed {seed}: remove_edge"
+                                        );
+                                        assert!(
+                                            !rel.remove_edge(&verts, s, t, e).unwrap(),
+                                            "seed {seed}: double remove"
+                                        );
                                         let l = next.get_mut(&(s, t)).unwrap();
                                         l.remove(pos);
                                         if l.is_empty() {
@@ -1755,22 +1998,63 @@ mod tests {
                                 _ => {
                                     // In-commit reads over base + write-set.
                                     let exp = next.get(&(s, t)).cloned().unwrap_or_default();
-                                    assert_eq!(rel.edges_between(&verts, s, t).unwrap(), exp, "seed {seed}: in-commit edges_between");
-                                    assert_eq!(rel.has_edge(&verts, s, t).unwrap(), !exp.is_empty(), "seed {seed}: in-commit has_edge");
+                                    assert_eq!(
+                                        rel.edges_between(&verts, s, t).unwrap(),
+                                        exp,
+                                        "seed {seed}: in-commit edges_between"
+                                    );
+                                    assert_eq!(
+                                        rel.has_edge(&verts, s, t).unwrap(),
+                                        !exp.is_empty(),
+                                        "seed {seed}: in-commit has_edge"
+                                    );
                                     let mut out = rel.neighbours_out(&verts, s).unwrap();
                                     out.sort();
-                                    let mut exp_out: Vec<_> = ids.iter().copied().filter(|&x| next.get(&(s, x)).is_some_and(|l| !l.is_empty())).collect();
+                                    let mut exp_out: Vec<_> = ids
+                                        .iter()
+                                        .copied()
+                                        .filter(|&x| {
+                                            next.get(&(s, x)).is_some_and(|l| !l.is_empty())
+                                        })
+                                        .collect();
                                     exp_out.sort();
-                                    assert_eq!(out, exp_out, "seed {seed}: in-commit neighbours_out");
+                                    assert_eq!(
+                                        out, exp_out,
+                                        "seed {seed}: in-commit neighbours_out"
+                                    );
                                     let mut inn = rel.neighbours_in(&verts, t).unwrap();
                                     inn.sort();
-                                    let mut exp_in: Vec<_> = ids.iter().copied().filter(|&x| next.get(&(x, t)).is_some_and(|l| !l.is_empty())).collect();
+                                    let mut exp_in: Vec<_> = ids
+                                        .iter()
+                                        .copied()
+                                        .filter(|&x| {
+                                            next.get(&(x, t)).is_some_and(|l| !l.is_empty())
+                                        })
+                                        .collect();
                                     exp_in.sort();
                                     assert_eq!(inn, exp_in, "seed {seed}: in-commit neighbours_in");
-                                    let deg: u64 = ids.iter().map(|&x| next.get(&(s, x)).map(|l| l.len() as u64).unwrap_or(0)).sum();
-                                    assert_eq!(rel.degree_out(&verts, s).unwrap(), deg, "seed {seed}: in-commit degree_out");
-                                    let deg: u64 = ids.iter().map(|&x| next.get(&(x, t)).map(|l| l.len() as u64).unwrap_or(0)).sum();
-                                    assert_eq!(rel.degree_in(&verts, t).unwrap(), deg, "seed {seed}: in-commit degree_in");
+                                    let deg: u64 = ids
+                                        .iter()
+                                        .map(|&x| {
+                                            next.get(&(s, x)).map(|l| l.len() as u64).unwrap_or(0)
+                                        })
+                                        .sum();
+                                    assert_eq!(
+                                        rel.degree_out(&verts, s).unwrap(),
+                                        deg,
+                                        "seed {seed}: in-commit degree_out"
+                                    );
+                                    let deg: u64 = ids
+                                        .iter()
+                                        .map(|&x| {
+                                            next.get(&(x, t)).map(|l| l.len() as u64).unwrap_or(0)
+                                        })
+                                        .sum();
+                                    assert_eq!(
+                                        rel.degree_in(&verts, t).unwrap(),
+                                        deg,
+                                        "seed {seed}: in-commit degree_in"
+                                    );
                                 }
                             }
                         }
@@ -1790,16 +2074,29 @@ mod tests {
                 let msg = format!("seed {seed}, commit {commit_no}, cascade {cascade:?}");
                 assert_identified_matches(&snap, "r", &ids, &reference, &msg);
                 assert_eq!(snap.epoch(), commit_no as u64 + 2, "{msg}: epoch");
-                assert!(stats.relations_reused >= 1, "{msg}: untouched relation must be reused");
-                assert!(snap.identified("untouched").unwrap().levels().iter().all(|l| l.adds_nnz() == 0));
+                assert!(
+                    stats.relations_reused >= 1,
+                    "{msg}: untouched relation must be reused"
+                );
+                assert!(snap
+                    .identified("untouched")
+                    .unwrap()
+                    .levels()
+                    .iter()
+                    .all(|l| l.adds_nnz() == 0));
             }
         }
-        assert_tiering_was_exercised(policy, "oracle_identified_level_commits_match_reference_across_60_seeds");
+        assert_tiering_was_exercised(
+            policy,
+            "oracle_identified_level_commits_match_reference_across_60_seeds",
+        );
     }
 
     #[test]
     fn oracle_identified_level_commits_match_reference_across_60_seeds() {
-        oracle_identified_level_commits_match_reference_across_60_seeds_under(CompactionPolicy::EveryCommit);
+        oracle_identified_level_commits_match_reference_across_60_seeds_under(
+            CompactionPolicy::EveryCommit,
+        );
     }
 
     /// The same test under size-tiered compaction (Stage 2): the newest-wins read path is
@@ -1851,13 +2148,44 @@ mod tests {
         let after = db.read();
         assert_eq!(stats.relations_merged, 1);
         assert_eq!(stats.relations_reused, 1);
-        assert!(Arc::ptr_eq(&before.identified("b").unwrap().levels()[0], &after.identified("b").unwrap().levels()[0]));
-        assert!(!Arc::ptr_eq(&before.identified("a").unwrap().levels()[0], &after.identified("a").unwrap().levels()[0]));
+        assert!(Arc::ptr_eq(
+            &before.identified("b").unwrap().levels()[0],
+            &after.identified("b").unwrap().levels()[0]
+        ));
+        assert!(!Arc::ptr_eq(
+            &before.identified("a").unwrap().levels()[0],
+            &after.identified("a").unwrap().levels()[0]
+        ));
         // The old level and tables are intact while `before` is alive.
-        assert!(!before.identified("a").unwrap().has_edge(before.vertex_allocator(), x, y).unwrap());
-        assert_eq!(before.identified("a").unwrap().matrix_representative(before.vertex_allocator(), x, y).unwrap(), None);
-        assert_eq!(after.identified("a").unwrap().edges_between(after.vertex_allocator(), x, y).unwrap(), vec![e1, e2]);
-        assert_eq!(after.identified("a").unwrap().matrix_representative(after.vertex_allocator(), x, y).unwrap(), Some(e2));
+        assert!(!before
+            .identified("a")
+            .unwrap()
+            .has_edge(before.vertex_allocator(), x, y)
+            .unwrap());
+        assert_eq!(
+            before
+                .identified("a")
+                .unwrap()
+                .matrix_representative(before.vertex_allocator(), x, y)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            after
+                .identified("a")
+                .unwrap()
+                .edges_between(after.vertex_allocator(), x, y)
+                .unwrap(),
+            vec![e1, e2]
+        );
+        assert_eq!(
+            after
+                .identified("a")
+                .unwrap()
+                .matrix_representative(after.vertex_allocator(), x, y)
+                .unwrap(),
+            Some(e2)
+        );
         assert_eq!(after.identified("a").unwrap().levels()[0].epoch(), 2);
 
         // Remove the *non*-representative edge: the representative (e2) is unchanged, so the
@@ -1866,29 +2194,77 @@ mod tests {
         let stats = db
             .commit_with_stats(|w| {
                 let verts = w.vertex_allocator().clone();
-                assert!(w.identified_mut("a").unwrap().remove_edge(&verts, x, y, e1).unwrap());
+                assert!(w
+                    .identified_mut("a")
+                    .unwrap()
+                    .remove_edge(&verts, x, y, e1)
+                    .unwrap());
                 Ok(())
             })
             .unwrap();
         let after2 = db.read();
-        assert_eq!(stats.relations_merged, 1, "tables changed -> relation republished");
+        assert_eq!(
+            stats.relations_merged, 1,
+            "tables changed -> relation republished"
+        );
         assert_eq!(stats.relations_reused, 1);
-        assert!(Arc::ptr_eq(&after.identified("a").unwrap().levels()[0], &after2.identified("a").unwrap().levels()[0]));
-        assert_eq!(after2.identified("a").unwrap().edges_between(after2.vertex_allocator(), x, y).unwrap(), vec![e2]);
-        assert_eq!(after.identified("a").unwrap().edges_between(after.vertex_allocator(), x, y).unwrap(), vec![e1, e2], "pinned tables unchanged");
+        assert!(Arc::ptr_eq(
+            &after.identified("a").unwrap().levels()[0],
+            &after2.identified("a").unwrap().levels()[0]
+        ));
+        assert_eq!(
+            after2
+                .identified("a")
+                .unwrap()
+                .edges_between(after2.vertex_allocator(), x, y)
+                .unwrap(),
+            vec![e2]
+        );
+        assert_eq!(
+            after
+                .identified("a")
+                .unwrap()
+                .edges_between(after.vertex_allocator(), x, y)
+                .unwrap(),
+            vec![e1, e2],
+            "pinned tables unchanged"
+        );
 
         // Remove the representative too: the pair disappears from both level and tables.
         db.commit(|w| {
             let verts = w.vertex_allocator().clone();
-            assert!(w.identified_mut("a").unwrap().remove_edge(&verts, x, y, e2).unwrap());
+            assert!(w
+                .identified_mut("a")
+                .unwrap()
+                .remove_edge(&verts, x, y, e2)
+                .unwrap());
             Ok(())
         })
         .unwrap();
         let after3 = db.read();
-        assert!(!after3.identified("a").unwrap().has_edge(after3.vertex_allocator(), x, y).unwrap());
-        assert_eq!(after3.identified("a").unwrap().matrix_representative(after3.vertex_allocator(), x, y).unwrap(), None);
+        assert!(!after3
+            .identified("a")
+            .unwrap()
+            .has_edge(after3.vertex_allocator(), x, y)
+            .unwrap());
+        assert_eq!(
+            after3
+                .identified("a")
+                .unwrap()
+                .matrix_representative(after3.vertex_allocator(), x, y)
+                .unwrap(),
+            None
+        );
         assert_eq!(after3.identified("a").unwrap().levels()[0].adds_nnz(), 0);
-        assert_eq!(after2.identified("a").unwrap().matrix_representative(after2.vertex_allocator(), x, y).unwrap(), Some(e2), "pinned level unchanged");
+        assert_eq!(
+            after2
+                .identified("a")
+                .unwrap()
+                .matrix_representative(after2.vertex_allocator(), x, y)
+                .unwrap(),
+            Some(e2),
+            "pinned level unchanged"
+        );
     }
 
     /// **Structural sharing of the side tables (§27).** Bulk-load a relation over many
@@ -1927,51 +2303,107 @@ mod tests {
         let (s0, t0) = (ids[7], ids[1_500]);
         let s0_idx = before.vertex_allocator().resolve(s0).unwrap().index();
         let t0_idx = before.vertex_allocator().resolve(t0).unwrap().index();
-        let before_s0_list = before.identified("r").unwrap().edges_between(before.vertex_allocator(), s0, t0).unwrap();
-        let before_s0_out = before.identified("r").unwrap().neighbours_out(before.vertex_allocator(), s0).unwrap();
+        let before_s0_list = before
+            .identified("r")
+            .unwrap()
+            .edges_between(before.vertex_allocator(), s0, t0)
+            .unwrap();
+        let before_s0_out = before
+            .identified("r")
+            .unwrap()
+            .neighbours_out(before.vertex_allocator(), s0)
+            .unwrap();
 
         let mut added = None;
         db.commit(|w| {
             let verts = w.vertex_allocator().clone();
             let mut edges = w.edge_allocator().clone();
-            added = Some(w.identified_mut("r").unwrap().add_edge(&verts, &mut edges, s0, t0).unwrap());
+            added = Some(
+                w.identified_mut("r")
+                    .unwrap()
+                    .add_edge(&verts, &mut edges, s0, t0)
+                    .unwrap(),
+            );
             *w.edge_allocator_mut() = edges;
             Ok(())
         })
         .unwrap();
         let after = db.read();
-        let (tb, ta) = (before.identified("r").unwrap().tables(), after.identified("r").unwrap().tables());
-        assert!(!Arc::ptr_eq(tb, ta), "touched relation publishes new tables");
+        let (tb, ta) = (
+            before.identified("r").unwrap().tables(),
+            after.identified("r").unwrap().tables(),
+        );
+        assert!(
+            !Arc::ptr_eq(tb, ta),
+            "touched relation publishes new tables"
+        );
 
         // by_st: every source but s0 shares its list map; every chunk but s0's is shared.
         let mut shared_sources = 0usize;
         let mut shared_chunks = std::collections::BTreeSet::new();
         for s in tb.by_st.outer_keys() {
-            let (b, a) = (tb.by_st.lists_arc(s).unwrap(), ta.by_st.lists_arc(s).unwrap());
+            let (b, a) = (
+                tb.by_st.lists_arc(s).unwrap(),
+                ta.by_st.lists_arc(s).unwrap(),
+            );
             if s == s0_idx {
-                assert!(!Arc::ptr_eq(b, a), "touched source's list map is a fresh copy");
-                assert!(!Arc::ptr_eq(tb.by_st.chunk_arc(s).unwrap(), ta.by_st.chunk_arc(s).unwrap()), "touched source's chunk is a fresh copy");
+                assert!(
+                    !Arc::ptr_eq(b, a),
+                    "touched source's list map is a fresh copy"
+                );
+                assert!(
+                    !Arc::ptr_eq(
+                        tb.by_st.chunk_arc(s).unwrap(),
+                        ta.by_st.chunk_arc(s).unwrap()
+                    ),
+                    "touched source's chunk is a fresh copy"
+                );
             } else {
-                assert!(Arc::ptr_eq(b, a), "untouched source {s} must share its list map");
+                assert!(
+                    Arc::ptr_eq(b, a),
+                    "untouched source {s} must share its list map"
+                );
                 shared_sources += 1;
                 if s >> 8 != s0_idx >> 8 {
-                    assert!(Arc::ptr_eq(tb.by_st.chunk_arc(s).unwrap(), ta.by_st.chunk_arc(s).unwrap()), "untouched chunk must be shared");
+                    assert!(
+                        Arc::ptr_eq(
+                            tb.by_st.chunk_arc(s).unwrap(),
+                            ta.by_st.chunk_arc(s).unwrap()
+                        ),
+                        "untouched chunk must be shared"
+                    );
                     shared_chunks.insert(s >> 8);
                 }
             }
         }
-        assert!(shared_sources >= VERTICES - 1 - 50, "nearly every source is untouched: {shared_sources}");
-        assert!(shared_chunks.len() >= 6, "several untouched chunks: {}", shared_chunks.len());
+        assert!(
+            shared_sources >= VERTICES - 1 - 50,
+            "nearly every source is untouched: {shared_sources}"
+        );
+        assert!(
+            shared_chunks.len() >= 6,
+            "several untouched chunks: {}",
+            shared_chunks.len()
+        );
 
         // by_ts: the same for targets around t0.
         for t in tb.by_ts.outer_keys() {
-            let (b, a) = (tb.by_ts.lists_arc(t).unwrap(), ta.by_ts.lists_arc(t).unwrap());
+            let (b, a) = (
+                tb.by_ts.lists_arc(t).unwrap(),
+                ta.by_ts.lists_arc(t).unwrap(),
+            );
             if t == t0_idx {
                 assert!(!Arc::ptr_eq(b, a));
             } else {
-                assert!(Arc::ptr_eq(b, a), "untouched target {t} must share its list map");
+                assert!(
+                    Arc::ptr_eq(b, a),
+                    "untouched target {t} must share its list map"
+                );
                 if t >> 8 != t0_idx >> 8 {
-                    assert!(Arc::ptr_eq(tb.by_ts.chunk_arc(t).unwrap(), ta.by_ts.chunk_arc(t).unwrap()));
+                    assert!(Arc::ptr_eq(
+                        tb.by_ts.chunk_arc(t).unwrap(),
+                        ta.by_ts.chunk_arc(t).unwrap()
+                    ));
                 }
             }
         }
@@ -1979,13 +2411,48 @@ mod tests {
         // Semantics: the pinned snapshot is unchanged; the new one has the edge appended as
         // the pair's representative.
         let added = added.unwrap();
-        assert_eq!(before.identified("r").unwrap().edges_between(before.vertex_allocator(), s0, t0).unwrap(), before_s0_list);
-        assert_eq!(before.identified("r").unwrap().neighbours_out(before.vertex_allocator(), s0).unwrap(), before_s0_out);
+        assert_eq!(
+            before
+                .identified("r")
+                .unwrap()
+                .edges_between(before.vertex_allocator(), s0, t0)
+                .unwrap(),
+            before_s0_list
+        );
+        assert_eq!(
+            before
+                .identified("r")
+                .unwrap()
+                .neighbours_out(before.vertex_allocator(), s0)
+                .unwrap(),
+            before_s0_out
+        );
         let mut expected = before_s0_list.clone();
         expected.push(added);
-        assert_eq!(after.identified("r").unwrap().edges_between(after.vertex_allocator(), s0, t0).unwrap(), expected);
-        assert_eq!(after.identified("r").unwrap().representative(after.vertex_allocator(), s0, t0).unwrap(), Some(added));
-        assert_eq!(after.identified("r").unwrap().matrix_representative(after.vertex_allocator(), s0, t0).unwrap(), Some(added));
+        assert_eq!(
+            after
+                .identified("r")
+                .unwrap()
+                .edges_between(after.vertex_allocator(), s0, t0)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            after
+                .identified("r")
+                .unwrap()
+                .representative(after.vertex_allocator(), s0, t0)
+                .unwrap(),
+            Some(added)
+        );
+        assert_eq!(
+            after
+                .identified("r")
+                .unwrap()
+                .matrix_representative(after.vertex_allocator(), s0, t0)
+                .unwrap(),
+            Some(added)
+        );
         assert_eq!(before.identified("r").unwrap().edges().count(), EDGES);
         assert_eq!(after.identified("r").unwrap().edges().count(), EDGES + 1);
     }
@@ -1997,7 +2464,9 @@ mod tests {
     /// `edges_between(s, *)`, `neighbours_in(t)`, `degree_in(t)` and `representative(s, t)`
     /// must be identical before and after every commit -- if `Arc::make_mut` ever wrote
     /// through to a shared node, the pinned reader would see the writer's edits.
-    fn identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_under(policy: CompactionPolicy) {
+    fn identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_under(
+        policy: CompactionPolicy,
+    ) {
         let db = Database::with_policy(policy);
         let ctx = Context::new();
         let mut v = Vec::new();
@@ -2026,7 +2495,9 @@ mod tests {
             (
                 r.neighbours_out(va, s).unwrap(),
                 r.degree_out(va, s).unwrap(),
-                (1..6).map(|i| r.edges_between(va, s, v[i]).unwrap()).collect::<Vec<_>>(),
+                (1..6)
+                    .map(|i| r.edges_between(va, s, v[i]).unwrap())
+                    .collect::<Vec<_>>(),
                 r.neighbours_in(va, v[1]).unwrap(),
                 r.degree_in(va, v[1]).unwrap(),
                 r.representative(va, s, v[1]).unwrap(),
@@ -2045,7 +2516,12 @@ mod tests {
         db.commit(|w| {
             let verts = w.vertex_allocator().clone();
             let mut edges = w.edge_allocator().clone();
-            new_ids.push(w.identified_mut("r").unwrap().add_edge(&verts, &mut edges, s, v[1]).unwrap());
+            new_ids.push(
+                w.identified_mut("r")
+                    .unwrap()
+                    .add_edge(&verts, &mut edges, s, v[1])
+                    .unwrap(),
+            );
             *w.edge_allocator_mut() = edges;
             Ok(())
         })
@@ -2054,7 +2530,11 @@ mod tests {
         // 2. remove a non-representative base edge of (s, v[1]).
         db.commit(|w| {
             let verts = w.vertex_allocator().clone();
-            assert!(w.identified_mut("r").unwrap().remove_edge(&verts, s, v[1], base_edges[0]).unwrap());
+            assert!(w
+                .identified_mut("r")
+                .unwrap()
+                .remove_edge(&verts, s, v[1], base_edges[0])
+                .unwrap());
             Ok(())
         })
         .unwrap();
@@ -2087,7 +2567,11 @@ mod tests {
         let fresh = view(&latest);
         assert_eq!(fresh.0, vec![v[1], v[3], v[5]]);
         assert_eq!(fresh.1, 3);
-        assert_eq!(fresh.2[0], vec![base_edges[1]], "(s, v1): base[0] removed, new_ids[0] removed, base[1] remains");
+        assert_eq!(
+            fresh.2[0],
+            vec![base_edges[1]],
+            "(s, v1): base[0] removed, new_ids[0] removed, base[1] remains"
+        );
         assert_eq!(fresh.2[1], Vec::<crate::id::EdgeId>::new());
         assert_eq!(fresh.2[4], vec![new_ids[1]]);
         assert_eq!(fresh.3, vec![s]);
@@ -2096,20 +2580,32 @@ mod tests {
         assert_eq!(fresh.6, Some(base_edges[1]));
         assert_eq!(fresh.7.len(), 3);
         // And the pinned tables were never the same object as any later snapshot's.
-        assert!(!Arc::ptr_eq(pinned.identified("r").unwrap().tables(), latest.identified("r").unwrap().tables()));
+        assert!(!Arc::ptr_eq(
+            pinned.identified("r").unwrap().tables(),
+            latest.identified("r").unwrap().tables()
+        ));
         drop(pinned);
-        assert_eq!(view(&latest), fresh, "dropping the pinned reader changes nothing");
+        assert_eq!(
+            view(&latest),
+            fresh,
+            "dropping the pinned reader changes nothing"
+        );
     }
 
     #[test]
     fn identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source() {
-        identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_under(CompactionPolicy::EveryCommit);
+        identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_under(
+            CompactionPolicy::EveryCommit,
+        );
     }
 
     #[test]
-    fn identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_size_tiered() {
+    fn identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_size_tiered(
+    ) {
         for policy in TIERED_POLICIES {
-            identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_under(policy);
+            identified_pinned_reader_keeps_its_source_view_while_writer_edits_the_same_source_under(
+                policy,
+            );
         }
     }
 
@@ -2120,7 +2616,9 @@ mod tests {
     /// remove* parallel edges. Every pinned snapshot must keep reporting exactly the edge lists
     /// it was taken at; the freshest snapshot must match the writer's log. Same shape as the
     /// structural test above.
-    fn identified_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_under(policy: CompactionPolicy) {
+    fn identified_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_under(
+        policy: CompactionPolicy,
+    ) {
         set_tiered(policy);
         const ITERATIONS: usize = 20;
         const COMMITS: usize = 25;
@@ -2154,7 +2652,11 @@ mod tests {
                     for _ in 0..12 {
                         let s = ids[rng.below(VERTICES)];
                         let t = ids[rng.below(VERTICES)];
-                        let e = w.identified_mut("r").unwrap().add_edge(&verts, &mut edges, s, t).unwrap();
+                        let e = w
+                            .identified_mut("r")
+                            .unwrap()
+                            .add_edge(&verts, &mut edges, s, t)
+                            .unwrap();
                         reference.entry((s, t)).or_default().push(e);
                     }
                     *w.edge_allocator_mut() = edges;
@@ -2164,13 +2666,22 @@ mod tests {
                 log.lock().unwrap().push(reference);
             }
 
-            let check = |snap: &Snapshot, expected: &IdRef, ids: &[crate::id::VertexId], reader_no: usize, round: usize| -> bool {
+            let check = |snap: &Snapshot,
+                         expected: &IdRef,
+                         ids: &[crate::id::VertexId],
+                         reader_no: usize,
+                         round: usize|
+             -> bool {
                 let verts = snap.vertex_allocator();
                 let rel = snap.identified("r").unwrap();
                 for &s in ids {
                     let mut out = rel.neighbours_out(verts, s).unwrap();
                     out.sort();
-                    let mut exp: Vec<_> = ids.iter().copied().filter(|&t| expected.get(&(s, t)).is_some_and(|l| !l.is_empty())).collect();
+                    let mut exp: Vec<_> = ids
+                        .iter()
+                        .copied()
+                        .filter(|&t| expected.get(&(s, t)).is_some_and(|l| !l.is_empty()))
+                        .collect();
                     exp.sort();
                     if out != exp {
                         return false;
@@ -2268,17 +2779,27 @@ mod tests {
                 fold_obs(h.join().unwrap());
             }
             writer.join().unwrap();
-            assert!(!saw_problem.load(Ordering::SeqCst), "iteration {iter}: a pinned or fresh snapshot misreported its identified edges");
+            assert!(
+                !saw_problem.load(Ordering::SeqCst),
+                "iteration {iter}: a pinned or fresh snapshot misreported its identified edges"
+            );
 
             let final_snap = db.read();
             let final_ref = log.lock().unwrap().last().unwrap().clone();
-            assert_identified_matches(&final_snap, "r", &ids, &final_ref, &format!("iteration {iter}: final"));
+            assert_identified_matches(
+                &final_snap,
+                "r",
+                &ids,
+                &final_ref,
+                &format!("iteration {iter}: final"),
+            );
         }
         assert_tiering_was_exercised(policy, "identified_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level");
     }
 
     #[test]
-    fn identified_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level() {
+    fn identified_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level(
+    ) {
         identified_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_under(CompactionPolicy::EveryCommit);
     }
 
@@ -2287,12 +2808,12 @@ mod tests {
     /// tombstones. Two policies: a narrow band with a long run requirement (many levels
     /// coexist, few merges) and a wider band (frequent partial merges).
     #[test]
-    fn identified_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_size_tiered() {
+    fn identified_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_size_tiered(
+    ) {
         for policy in TIERED_POLICIES {
             identified_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_level_under(policy);
         }
     }
-
 
     // ---------------------------------------------------------------------------------
     // D-15'/D-16' Stage 1, `HyperRelation` on per-role levels (`docs/V0-SCAFFOLD-STATUS.md`
@@ -2300,7 +2821,10 @@ mod tests {
     // ---------------------------------------------------------------------------------
 
     const HROLES: [&str; 2] = ["buyer", "seller"];
-    type HyRef = std::collections::HashMap<(crate::id::EdgeId, &'static str), std::collections::HashSet<crate::id::VertexId>>;
+    type HyRef = std::collections::HashMap<
+        (crate::id::EdgeId, &'static str),
+        std::collections::HashSet<crate::id::VertexId>,
+    >;
 
     /// Every accessor of the published hyper-relation must agree with the reference exactly:
     /// for every hyperedge ever created (live or deleted) x role, `members` (real `mxv`) and
@@ -2320,9 +2844,20 @@ mod tests {
         for role in HROLES {
             let levels = rel.role_levels(role).unwrap();
             if !TIERED.with(|t| t.get()) {
-                assert_eq!(levels.len(), 1, "{ctx_msg}: EveryCommit keeps exactly one level per role");
-                assert!(levels[0].tombstones().is_none(), "{ctx_msg}: no tombstones after full compaction");
-                assert_eq!((levels[0].nrows(), levels[0].ncols()), (rel.vertex_capacity(), rel.edge_capacity()), "{ctx_msg}: level dims == capacities");
+                assert_eq!(
+                    levels.len(),
+                    1,
+                    "{ctx_msg}: EveryCommit keeps exactly one level per role"
+                );
+                assert!(
+                    levels[0].tombstones().is_none(),
+                    "{ctx_msg}: no tombstones after full compaction"
+                );
+                assert_eq!(
+                    (levels[0].nrows(), levels[0].ncols()),
+                    (rel.vertex_capacity(), rel.edge_capacity()),
+                    "{ctx_msg}: level dims == capacities"
+                );
             }
             note_levels(levels);
             // The merged view (what a checkpoint writes) is the reference set exactly.
@@ -2331,11 +2866,16 @@ mod tests {
                 .filter(|((_, r), _)| *r == role)
                 .flat_map(|((e, _), set)| {
                     let e_idx = edges.resolve(*e).unwrap().index();
-                    set.iter().map(move |&v| (verts.resolve(v).unwrap().index(), e_idx))
+                    set.iter()
+                        .map(move |&v| (verts.resolve(v).unwrap().index(), e_idx))
                 })
                 .collect();
             expected_entries.sort_unstable();
-            assert_eq!(rel.role_entries(role).unwrap(), expected_entries, "{ctx_msg}: role_entries({role}) (merged view)");
+            assert_eq!(
+                rel.role_entries(role).unwrap(),
+                expected_entries,
+                "{ctx_msg}: role_entries({role}) (merged view)"
+            );
         }
         for &e in all_hyperedges {
             for role in HROLES {
@@ -2347,7 +2887,11 @@ mod tests {
                 got.sort();
                 assert_eq!(got, expected, "{ctx_msg}: members({e:?}, {role})");
                 for &v in ids {
-                    assert_eq!(rel.is_member(verts, edges, e, role, v).unwrap(), set.contains(&v), "{ctx_msg}: is_member({e:?}, {role}, {v:?})");
+                    assert_eq!(
+                        rel.is_member(verts, edges, e, role, v).unwrap(),
+                        set.contains(&v),
+                        "{ctx_msg}: is_member({e:?}, {role}, {v:?})"
+                    );
                 }
             }
         }
@@ -2426,14 +2970,23 @@ mod tests {
                                     let role = HROLES[rng.below(2)];
                                     let v = ids[rng.below(VERTICES)];
                                     let added = rel.add_member(&verts, &edges, e, role, v).unwrap();
-                                    assert_eq!(added, next.get_mut(&(e, role)).unwrap().insert(v), "seed {seed}: add_member return");
+                                    assert_eq!(
+                                        added,
+                                        next.get_mut(&(e, role)).unwrap().insert(v),
+                                        "seed {seed}: add_member return"
+                                    );
                                 }
                                 6..=8 if !next_live.is_empty() => {
                                     let e = next_live[rng.below(next_live.len())];
                                     let role = HROLES[rng.below(2)];
                                     let v = ids[rng.below(VERTICES)];
-                                    let removed = rel.remove_member(&verts, &edges, e, role, v).unwrap();
-                                    assert_eq!(removed, next.get_mut(&(e, role)).unwrap().remove(&v), "seed {seed}: remove_member return");
+                                    let removed =
+                                        rel.remove_member(&verts, &edges, e, role, v).unwrap();
+                                    assert_eq!(
+                                        removed,
+                                        next.get_mut(&(e, role)).unwrap().remove(&v),
+                                        "seed {seed}: remove_member return"
+                                    );
                                 }
                                 9 | 10 if !next_live.is_empty() => {
                                     let i = rng.below(next_live.len());
@@ -2444,19 +2997,30 @@ mod tests {
                                     }
                                 }
                                 _ => {
-                                    if let Some(&e) = next_live.get(rng.below(next_live.len().max(1))) {
+                                    if let Some(&e) =
+                                        next_live.get(rng.below(next_live.len().max(1)))
+                                    {
                                         let role = HROLES[rng.below(2)];
                                         let v = ids[rng.below(VERTICES)];
                                         let set = &next[&(e, role)];
-                                        assert_eq!(rel.is_member(&verts, &edges, e, role, v).unwrap(), set.contains(&v), "seed {seed}: in-commit is_member");
+                                        assert_eq!(
+                                            rel.is_member(&verts, &edges, e, role, v).unwrap(),
+                                            set.contains(&v),
+                                            "seed {seed}: in-commit is_member"
+                                        );
                                         let mut got = rel.members(&verts, &edges, e, role).unwrap();
                                         got.sort();
                                         let mut exp: Vec<_> = set.iter().copied().collect();
                                         exp.sort();
                                         assert_eq!(got, exp, "seed {seed}: in-commit members");
-                                        let mut got = rel.incident(&verts, &edges, v, role).unwrap();
+                                        let mut got =
+                                            rel.incident(&verts, &edges, v, role).unwrap();
                                         got.sort();
-                                        let mut exp: Vec<_> = next_live.iter().copied().filter(|x| next[&(*x, role)].contains(&v)).collect();
+                                        let mut exp: Vec<_> = next_live
+                                            .iter()
+                                            .copied()
+                                            .filter(|x| next[&(*x, role)].contains(&v))
+                                            .collect();
                                         exp.sort();
                                         assert_eq!(got, exp, "seed {seed}: in-commit incident");
                                     }
@@ -2483,15 +3047,23 @@ mod tests {
                 let msg = format!("seed {seed}, commit {commit_no}, cascade {cascade:?}");
                 assert_hyper_matches(&snap, "h", &ids, &all_hyperedges, &reference, &msg);
                 assert_eq!(snap.epoch(), commit_no as u64 + 2, "{msg}: epoch");
-                assert!(stats.relations_reused >= 1, "{msg}: untouched hyper-relation must be reused");
+                assert!(
+                    stats.relations_reused >= 1,
+                    "{msg}: untouched hyper-relation must be reused"
+                );
             }
         }
-        assert_tiering_was_exercised(policy, "oracle_hyper_level_commits_match_reference_across_60_seeds");
+        assert_tiering_was_exercised(
+            policy,
+            "oracle_hyper_level_commits_match_reference_across_60_seeds",
+        );
     }
 
     #[test]
     fn oracle_hyper_level_commits_match_reference_across_60_seeds() {
-        oracle_hyper_level_commits_match_reference_across_60_seeds_under(CompactionPolicy::EveryCommit);
+        oracle_hyper_level_commits_match_reference_across_60_seeds_under(
+            CompactionPolicy::EveryCommit,
+        );
     }
 
     /// The same test under size-tiered compaction (Stage 2): the newest-wins read path is
@@ -2521,7 +3093,12 @@ mod tests {
             let y = w.vertex_allocator_mut().allocate_id();
             xy = Some((x, y));
             let mut edges = w.edge_allocator().clone();
-            sale = Some(w.hyper_mut("a").unwrap().create_hyperedge(&mut edges).unwrap());
+            sale = Some(
+                w.hyper_mut("a")
+                    .unwrap()
+                    .create_hyperedge(&mut edges)
+                    .unwrap(),
+            );
             *w.edge_allocator_mut() = edges;
             Ok(())
         })
@@ -2534,7 +3111,11 @@ mod tests {
             .commit_with_stats(|w| {
                 let verts = w.vertex_allocator().clone();
                 let edges = w.edge_allocator().clone();
-                assert!(w.hyper_mut("a").unwrap().add_member(&verts, &edges, sale, "buyer", x).unwrap());
+                assert!(w
+                    .hyper_mut("a")
+                    .unwrap()
+                    .add_member(&verts, &edges, sale, "buyer", x)
+                    .unwrap());
                 Ok(())
             })
             .unwrap();
@@ -2542,14 +3123,57 @@ mod tests {
         assert_eq!(stats.relations_merged, 1);
         assert_eq!(stats.relations_reused, 1);
         for role in HROLES {
-            assert!(Arc::ptr_eq(&before.hyper("b").unwrap().role_levels(role).unwrap()[0], &after.hyper("b").unwrap().role_levels(role).unwrap()[0]));
+            assert!(Arc::ptr_eq(
+                &before.hyper("b").unwrap().role_levels(role).unwrap()[0],
+                &after.hyper("b").unwrap().role_levels(role).unwrap()[0]
+            ));
         }
-        assert!(Arc::ptr_eq(&before.hyper("a").unwrap().role_levels("seller").unwrap()[0], &after.hyper("a").unwrap().role_levels("seller").unwrap()[0]), "untouched role reused");
-        assert!(!Arc::ptr_eq(&before.hyper("a").unwrap().role_levels("buyer").unwrap()[0], &after.hyper("a").unwrap().role_levels("buyer").unwrap()[0]), "touched role republished");
-        assert!(before.hyper("a").unwrap().members(before.vertex_allocator(), before.edge_allocator(), sale, "buyer").unwrap().is_empty());
-        assert_eq!(after.hyper("a").unwrap().members(after.vertex_allocator(), after.edge_allocator(), sale, "buyer").unwrap(), vec![x]);
-        assert_eq!(after.hyper("a").unwrap().role_levels("buyer").unwrap()[0].epoch(), 2);
-        assert_eq!(after.hyper("a").unwrap().role_levels("seller").unwrap()[0].epoch(), 1);
+        assert!(
+            Arc::ptr_eq(
+                &before.hyper("a").unwrap().role_levels("seller").unwrap()[0],
+                &after.hyper("a").unwrap().role_levels("seller").unwrap()[0]
+            ),
+            "untouched role reused"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                &before.hyper("a").unwrap().role_levels("buyer").unwrap()[0],
+                &after.hyper("a").unwrap().role_levels("buyer").unwrap()[0]
+            ),
+            "touched role republished"
+        );
+        assert!(before
+            .hyper("a")
+            .unwrap()
+            .members(
+                before.vertex_allocator(),
+                before.edge_allocator(),
+                sale,
+                "buyer"
+            )
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            after
+                .hyper("a")
+                .unwrap()
+                .members(
+                    after.vertex_allocator(),
+                    after.edge_allocator(),
+                    sale,
+                    "buyer"
+                )
+                .unwrap(),
+            vec![x]
+        );
+        assert_eq!(
+            after.hyper("a").unwrap().role_levels("buyer").unwrap()[0].epoch(),
+            2
+        );
+        assert_eq!(
+            after.hyper("a").unwrap().role_levels("seller").unwrap()[0].epoch(),
+            1
+        );
 
         // delete_hyperedge cascades across roles: both roles of "a" get new levels.
         db.commit(|w| {
@@ -2563,10 +3187,36 @@ mod tests {
         .unwrap();
         let after2 = db.read();
         for role in HROLES {
-            assert!(after2.hyper("a").unwrap().members(after2.vertex_allocator(), after2.edge_allocator(), sale, role).unwrap().is_empty());
-            assert_eq!(after2.hyper("a").unwrap().role_levels(role).unwrap()[0].adds_nnz(), 0);
+            assert!(after2
+                .hyper("a")
+                .unwrap()
+                .members(
+                    after2.vertex_allocator(),
+                    after2.edge_allocator(),
+                    sale,
+                    role
+                )
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                after2.hyper("a").unwrap().role_levels(role).unwrap()[0].adds_nnz(),
+                0
+            );
         }
-        assert_eq!(after.hyper("a").unwrap().members(after.vertex_allocator(), after.edge_allocator(), sale, "buyer").unwrap(), vec![x], "pinned level unchanged");
+        assert_eq!(
+            after
+                .hyper("a")
+                .unwrap()
+                .members(
+                    after.vertex_allocator(),
+                    after.edge_allocator(),
+                    sale,
+                    "buyer"
+                )
+                .unwrap(),
+            vec![x],
+            "pinned level unchanged"
+        );
     }
 
     /// **The MVCC property for hyper-relations, under real concurrency:** several reader
@@ -2575,7 +3225,9 @@ mod tests {
     /// members, remove members, and delete whole hyperedges. Every pinned snapshot must keep
     /// reporting exactly the memberships it was taken at; the freshest snapshot must match the
     /// writer's log.
-    fn hyper_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_levels_under(policy: CompactionPolicy) {
+    fn hyper_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_levels_under(
+        policy: CompactionPolicy,
+    ) {
         set_tiered(policy);
         const ITERATIONS: usize = 20;
         const COMMITS: usize = 25;
@@ -2596,7 +3248,12 @@ mod tests {
                 }
                 let mut edges = w.edge_allocator().clone();
                 for _ in 0..HYPEREDGES {
-                    hes.push(w.hyper_mut("h").unwrap().create_hyperedge(&mut edges).unwrap());
+                    hes.push(
+                        w.hyper_mut("h")
+                            .unwrap()
+                            .create_hyperedge(&mut edges)
+                            .unwrap(),
+                    );
                 }
                 *w.edge_allocator_mut() = edges;
                 Ok(())
@@ -2623,7 +3280,10 @@ mod tests {
                         let e = hes[rng.below(HYPEREDGES)];
                         let role = HROLES[rng.below(2)];
                         let v = ids[rng.below(VERTICES)];
-                        w.hyper_mut("h").unwrap().add_member(&verts, &edges, e, role, v).unwrap();
+                        w.hyper_mut("h")
+                            .unwrap()
+                            .add_member(&verts, &edges, e, role, v)
+                            .unwrap();
                         reference.get_mut(&(e, role)).unwrap().insert(v);
                     }
                     Ok(())
@@ -2632,7 +3292,13 @@ mod tests {
                 log.lock().unwrap().push(reference);
             }
 
-            let check = |snap: &Snapshot, expected: &HyRef, ids: &[crate::id::VertexId], hes: &[crate::id::EdgeId], reader_no: usize, round: usize| -> bool {
+            let check = |snap: &Snapshot,
+                         expected: &HyRef,
+                         ids: &[crate::id::VertexId],
+                         hes: &[crate::id::EdgeId],
+                         reader_no: usize,
+                         round: usize|
+             -> bool {
                 let verts = snap.vertex_allocator();
                 let edges = snap.edge_allocator();
                 let rel = snap.hyper("h").unwrap();
@@ -2646,7 +3312,9 @@ mod tests {
                             return false;
                         }
                         let v = ids[(reader_no + round) % ids.len()];
-                        if rel.is_member(verts, edges, e, role, v).unwrap() != expected[&(e, role)].contains(&v) {
+                        if rel.is_member(verts, edges, e, role, v).unwrap()
+                            != expected[&(e, role)].contains(&v)
+                        {
                             return false;
                         }
                     }
@@ -2655,7 +3323,11 @@ mod tests {
                 let role = HROLES[round % 2];
                 let mut got = rel.incident(verts, edges, v, role).unwrap();
                 got.sort();
-                let mut exp: Vec<_> = hes.iter().copied().filter(|e| expected[&(*e, role)].contains(&v)).collect();
+                let mut exp: Vec<_> = hes
+                    .iter()
+                    .copied()
+                    .filter(|e| expected[&(*e, role)].contains(&v))
+                    .collect();
                 exp.sort();
                 got == exp
             };
@@ -2752,17 +3424,28 @@ mod tests {
                 fold_obs(h.join().unwrap());
             }
             writer.join().unwrap();
-            assert!(!saw_problem.load(Ordering::SeqCst), "iteration {iter}: a pinned or fresh snapshot misreported its memberships");
+            assert!(
+                !saw_problem.load(Ordering::SeqCst),
+                "iteration {iter}: a pinned or fresh snapshot misreported its memberships"
+            );
 
             let final_snap = db.read();
             let final_ref = log.lock().unwrap().last().unwrap().clone();
-            assert_hyper_matches(&final_snap, "h", &ids, &hes, &final_ref, &format!("iteration {iter}: final"));
+            assert_hyper_matches(
+                &final_snap,
+                "h",
+                &ids,
+                &hes,
+                &final_ref,
+                &format!("iteration {iter}: final"),
+            );
         }
         assert_tiering_was_exercised(policy, "hyper_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_levels");
     }
 
     #[test]
-    fn hyper_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_levels() {
+    fn hyper_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_levels(
+    ) {
         hyper_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_levels_under(CompactionPolicy::EveryCommit);
     }
 
@@ -2771,7 +3454,8 @@ mod tests {
     /// tombstones. Two policies: a narrow band with a long run requirement (many levels
     /// coexist, few merges) and a wider band (frequent partial merges).
     #[test]
-    fn hyper_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_levels_size_tiered() {
+    fn hyper_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_levels_size_tiered(
+    ) {
         for policy in TIERED_POLICIES {
             hyper_reader_holding_an_arc_snapshot_across_commits_with_deletes_sees_exactly_its_own_levels_under(policy);
         }
@@ -2786,7 +3470,11 @@ mod tests {
     /// quoted in `docs/V0-SCAFFOLD-STATUS.md` §24.
     #[test]
     fn timing_commit_latency_and_container_load_fraction_at_scale() {
-        let edges: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() { 1_000_000 } else { 100_000 };
+        let edges: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() {
+            1_000_000
+        } else {
+            100_000
+        };
         let vertices: u64 = (edges / 10).max(1024);
         let db = Database::new();
         let ctx = Context::new();
@@ -2841,7 +3529,10 @@ mod tests {
         let (add_total, add_stats) = commit_add();
         let after_add = db.read();
         assert_eq!(after_add.structural("big").unwrap().levels().len(), 1);
-        assert_eq!(after_add.structural("big").unwrap().levels()[0].adds_nnz(), edges + 1);
+        assert_eq!(
+            after_add.structural("big").unwrap().levels()[0].adds_nnz(),
+            edges + 1
+        );
 
         // Single-edge delete commit.
         let commit_del = || {
@@ -2863,12 +3554,27 @@ mod tests {
         };
         let (del_total, del_stats) = commit_del();
         let after_del = db.read();
-        assert_eq!(after_del.structural("big").unwrap().levels()[0].adds_nnz(), edges);
+        assert_eq!(
+            after_del.structural("big").unwrap().levels()[0].adds_nnz(),
+            edges
+        );
         // The reader that pinned `after_add` still sees its own level.
-        assert_eq!(after_add.structural("big").unwrap().levels()[0].adds_nnz(), edges + 1);
+        assert_eq!(
+            after_add.structural("big").unwrap().levels()[0].adds_nnz(),
+            edges + 1
+        );
 
-        let pct = |g: std::time::Duration, t: std::time::Duration| 100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12);
-        println!("[timing] edges={edges} vertices={vertices} (profile: {})", if cfg!(debug_assertions) { "debug" } else { "release" });
+        let pct = |g: std::time::Duration, t: std::time::Duration| {
+            100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12)
+        };
+        println!(
+            "[timing] edges={edges} vertices={vertices} (profile: {})",
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        );
         println!(
             "[timing] bulk-load commit: total={bulk_total:?} merge+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
             bulk_stats.rust_build, bulk_stats.container_load, pct(bulk_stats.container_load, bulk_total)
@@ -2885,15 +3591,25 @@ mod tests {
         // fraction of a commit that merges 10^5+ entries. Generous bound, not a benchmark.
         // Resamplers (only run when the first sample fails the ratio): the same kind of commit
         // again; a delete resample first adds an edge so there is one to delete.
-        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit", || {
-            let (t, st) = commit_add();
-            (st.container_load, t)
-        });
-        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit", || {
-            let _ = commit_add();
-            let (t, st) = commit_del();
-            (st.container_load, t)
-        });
+        assert_container_load_is_a_minority(
+            add_stats.container_load,
+            add_total,
+            "add commit",
+            || {
+                let (t, st) = commit_add();
+                (st.container_load, t)
+            },
+        );
+        assert_container_load_is_a_minority(
+            del_stats.container_load,
+            del_total,
+            "delete commit",
+            || {
+                let _ = commit_add();
+                let (t, st) = commit_del();
+                (st.container_load, t)
+            },
+        );
     }
 
     /// **Informational, not a hard assertion (§25):** the same measurement for an
@@ -2903,10 +3619,20 @@ mod tests {
     /// container-load fraction. N is 10^5 (10^6 with `NODUS_TIMING_LARGE=1`).
     #[test]
     fn timing_identified_and_hyper_commit_container_load_fraction_at_scale() {
-        let n: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() { 1_000_000 } else { 100_000 };
+        let n: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() {
+            1_000_000
+        } else {
+            100_000
+        };
         let vertices: u64 = (n / 10).max(1024);
-        let pct = |g: std::time::Duration, t: std::time::Duration| 100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12);
-        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+        let pct = |g: std::time::Duration, t: std::time::Duration| {
+            100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12)
+        };
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
 
         // ---- Identified ----
         let db = Database::new();
@@ -2944,7 +3670,12 @@ mod tests {
                 .commit_with_stats(|w| {
                     let verts = w.vertex_allocator().clone();
                     let mut edges = w.edge_allocator().clone();
-                    added = Some(w.identified_mut("big").unwrap().add_edge(&verts, &mut edges, a, b).unwrap());
+                    added = Some(
+                        w.identified_mut("big")
+                            .unwrap()
+                            .add_edge(&verts, &mut edges, a, b)
+                            .unwrap(),
+                    );
                     *w.edge_allocator_mut() = edges;
                     Ok(())
                 })
@@ -2956,7 +3687,11 @@ mod tests {
             let st = db
                 .commit_with_stats(|w| {
                     let verts = w.vertex_allocator().clone();
-                    assert!(w.identified_mut("big").unwrap().remove_edge(&verts, a, b, added).unwrap());
+                    assert!(w
+                        .identified_mut("big")
+                        .unwrap()
+                        .remove_edge(&verts, a, b, added)
+                        .unwrap());
                     Ok(())
                 })
                 .unwrap();
@@ -2964,13 +3699,32 @@ mod tests {
         };
         let (add_total, add_stats, added) = commit_add(b);
         let after_add = db.read();
-        assert_eq!(after_add.identified("big").unwrap().edges().count() as u64, n + 1);
-        assert_eq!(after_add.identified("big").unwrap().matrix_representative(after_add.vertex_allocator(), a, b).unwrap(), Some(added));
+        assert_eq!(
+            after_add.identified("big").unwrap().edges().count() as u64,
+            n + 1
+        );
+        assert_eq!(
+            after_add
+                .identified("big")
+                .unwrap()
+                .matrix_representative(after_add.vertex_allocator(), a, b)
+                .unwrap(),
+            Some(added)
+        );
         let (del_total, del_stats) = commit_del(b, added);
         let after_del = db.read();
-        assert_eq!(after_del.identified("big").unwrap().edges().count() as u64, n);
-        assert_eq!(after_add.identified("big").unwrap().edges().count() as u64, n + 1, "pinned snapshot unchanged");
-        println!("[timing/identified] edges={n} vertices={vertices} pairs={pairs} (profile: {profile})");
+        assert_eq!(
+            after_del.identified("big").unwrap().edges().count() as u64,
+            n
+        );
+        assert_eq!(
+            after_add.identified("big").unwrap().edges().count() as u64,
+            n + 1,
+            "pinned snapshot unchanged"
+        );
+        println!(
+            "[timing/identified] edges={n} vertices={vertices} pairs={pairs} (profile: {profile})"
+        );
         println!(
             "[timing/identified] bulk-load commit: total={bulk_total:?} merge+copy+tables(rust_build)={:?} container_load={:?} ({:.3}% of total)",
             bulk_stats.rust_build, bulk_stats.container_load, pct(bulk_stats.container_load, bulk_total)
@@ -2990,16 +3744,26 @@ mod tests {
             next.set(next.get() + 1);
             ids[next.get()]
         };
-        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit", || {
-            let (t, st, _) = commit_add(fresh());
-            (st.container_load, t)
-        });
-        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit", || {
-            let b2 = fresh();
-            let (_, _, id) = commit_add(b2);
-            let (t, st) = commit_del(b2, id);
-            (st.container_load, t)
-        });
+        assert_container_load_is_a_minority(
+            add_stats.container_load,
+            add_total,
+            "add commit",
+            || {
+                let (t, st, _) = commit_add(fresh());
+                (st.container_load, t)
+            },
+        );
+        assert_container_load_is_a_minority(
+            del_stats.container_load,
+            del_total,
+            "delete commit",
+            || {
+                let b2 = fresh();
+                let (_, _, id) = commit_add(b2);
+                let (t, st) = commit_del(b2, id);
+                (st.container_load, t)
+            },
+        );
         drop((snap0, after_add, after_del));
 
         // ---- Hyper: two roles, n memberships over n/10 hyperedges ----
@@ -3036,7 +3800,10 @@ mod tests {
             .unwrap();
         let bulk_total = t_bulk.elapsed();
         let snap0 = db.read();
-        let nnz: u64 = HROLES.iter().map(|r| snap0.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz()).sum();
+        let nnz: u64 = HROLES
+            .iter()
+            .map(|r| snap0.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz())
+            .sum();
         assert_eq!(nnz, n);
         let (e0, v0) = (hes[0], ids[0]);
         let commit_add = || {
@@ -3060,18 +3827,36 @@ mod tests {
         };
         let (add_total, add_stats) = commit_add();
         let after_add = db.read();
-        let nnz_after: u64 = HROLES.iter().map(|r| after_add.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz()).sum();
+        let nnz_after: u64 = HROLES
+            .iter()
+            .map(|r| after_add.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz())
+            .sum();
         assert_eq!(nnz_after, n + 1);
         let e0_members: u64 = HROLES
             .iter()
-            .map(|r| after_add.hyper("big").unwrap().members(after_add.vertex_allocator(), after_add.edge_allocator(), e0, r).unwrap().len() as u64)
+            .map(|r| {
+                after_add
+                    .hyper("big")
+                    .unwrap()
+                    .members(
+                        after_add.vertex_allocator(),
+                        after_add.edge_allocator(),
+                        e0,
+                        r,
+                    )
+                    .unwrap()
+                    .len() as u64
+            })
             .sum();
         let commit_del = |e: crate::id::EdgeId| {
             let t = std::time::Instant::now();
             let st = db
                 .commit_with_stats(|w| {
                     let edges = w.edge_allocator().clone();
-                    w.hyper_mut("big").unwrap().delete_hyperedge(&edges, e).unwrap();
+                    w.hyper_mut("big")
+                        .unwrap()
+                        .delete_hyperedge(&edges, e)
+                        .unwrap();
                     Ok(())
                 })
                 .unwrap();
@@ -3079,7 +3864,10 @@ mod tests {
         };
         let (del_total, del_stats) = commit_del(e0);
         let after_del = db.read();
-        let nnz_del: u64 = HROLES.iter().map(|r| after_del.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz()).sum();
+        let nnz_del: u64 = HROLES
+            .iter()
+            .map(|r| after_del.hyper("big").unwrap().role_levels(r).unwrap()[0].adds_nnz())
+            .sum();
         assert_eq!(nnz_del, n + 1 - e0_members);
         assert_eq!(add_stats.relations_merged, 1);
         println!("[timing/hyper] memberships={n} hyperedges={hyperedges} vertices={vertices} roles=2 (profile: {profile})");
@@ -3098,33 +3886,46 @@ mod tests {
         // Resamples (only if the first sample fails the ratio): another member add; for the
         // delete, a fresh hyperedge with as many members as e0 had, built unmeasured, then
         // deleted in the measured commit.
-        assert_container_load_is_a_minority(add_stats.container_load, add_total, "add commit", || {
-            let (t, st) = commit_add();
-            (st.container_load, t)
-        });
-        assert_container_load_is_a_minority(del_stats.container_load, del_total, "delete commit", || {
-            let mut fresh_he = None;
-            db.commit(|w| {
-                let verts = w.vertex_allocator().clone();
-                let mut edges = w.edge_allocator().clone();
-                let rel = w.hyper_mut("big").unwrap();
-                let e = rel.create_hyperedge(&mut edges).unwrap();
-                let mut m = 0u64;
-                let mut k = 0usize;
-                while m < e0_members {
-                    if rel.add_member(&verts, &edges, e, HROLES[k % 2], ids[k / 2]).unwrap() {
-                        m += 1;
+        assert_container_load_is_a_minority(
+            add_stats.container_load,
+            add_total,
+            "add commit",
+            || {
+                let (t, st) = commit_add();
+                (st.container_load, t)
+            },
+        );
+        assert_container_load_is_a_minority(
+            del_stats.container_load,
+            del_total,
+            "delete commit",
+            || {
+                let mut fresh_he = None;
+                db.commit(|w| {
+                    let verts = w.vertex_allocator().clone();
+                    let mut edges = w.edge_allocator().clone();
+                    let rel = w.hyper_mut("big").unwrap();
+                    let e = rel.create_hyperedge(&mut edges).unwrap();
+                    let mut m = 0u64;
+                    let mut k = 0usize;
+                    while m < e0_members {
+                        if rel
+                            .add_member(&verts, &edges, e, HROLES[k % 2], ids[k / 2])
+                            .unwrap()
+                        {
+                            m += 1;
+                        }
+                        k += 1;
                     }
-                    k += 1;
-                }
-                *w.edge_allocator_mut() = edges;
-                fresh_he = Some(e);
-                Ok(())
-            })
-            .unwrap();
-            let (t, st) = commit_del(fresh_he.unwrap());
-            (st.container_load, t)
-        });
+                    *w.edge_allocator_mut() = edges;
+                    fresh_he = Some(e);
+                    Ok(())
+                })
+                .unwrap();
+                let (t, st) = commit_del(fresh_he.unwrap());
+                (st.container_load, t)
+            },
+        );
     }
 
     // ---------------------------------------------------------------------------------
@@ -3135,7 +3936,10 @@ mod tests {
     /// `SizeTiered { fanout: 1, min_levels: 2 }`: adjacent levels merge only when their sizes
     /// are *exactly* equal, so a small deleting commit after a larger adding one leaves two
     /// levels -- the un-merged shadowing configuration these tests need to construct.
-    const EQUAL_SIZES_ONLY: CompactionPolicy = CompactionPolicy::SizeTiered { fanout: 1, min_levels: 2 };
+    const EQUAL_SIZES_ONLY: CompactionPolicy = CompactionPolicy::SizeTiered {
+        fanout: 1,
+        min_levels: 2,
+    };
 
     /// **(b) A tombstone in a newer level shadows an add in an older one, across the entire
     /// read API of all three kinds; after a full compaction every answer is identical.**
@@ -3190,9 +3994,21 @@ mod tests {
         db.commit(|w| {
             let verts = w.vertex_allocator().clone();
             let edges = w.edge_allocator().clone();
-            assert!(w.structural_mut("s").unwrap().remove_edge(&verts, x, y).unwrap());
-            assert!(w.identified_mut("i").unwrap().remove_edge(&verts, x, y, e_xy).unwrap());
-            assert!(w.hyper_mut("h").unwrap().remove_member(&verts, &edges, h1, "buyer", x).unwrap());
+            assert!(w
+                .structural_mut("s")
+                .unwrap()
+                .remove_edge(&verts, x, y)
+                .unwrap());
+            assert!(w
+                .identified_mut("i")
+                .unwrap()
+                .remove_edge(&verts, x, y, e_xy)
+                .unwrap());
+            assert!(w
+                .hyper_mut("h")
+                .unwrap()
+                .remove_member(&verts, &edges, h1, "buyer", x)
+                .unwrap());
             Ok(())
         })
         .unwrap();
@@ -3200,12 +4016,24 @@ mod tests {
         let check = |snap: &Snapshot, what: &str| {
             let verts = snap.vertex_allocator();
             let edges = snap.edge_allocator();
-            let (xi, yi, zi) = (verts.resolve(x).unwrap().index(), verts.resolve(y).unwrap().index(), verts.resolve(z).unwrap().index());
+            let (xi, yi, zi) = (
+                verts.resolve(x).unwrap().index(),
+                verts.resolve(y).unwrap().index(),
+                verts.resolve(z).unwrap().index(),
+            );
             let s = snap.structural("s").unwrap();
             assert!(!s.has_edge(verts, x, y).unwrap(), "{what}: has_edge(x,y)");
             assert!(s.has_edge(verts, x, z).unwrap(), "{what}: has_edge(x,z)");
-            assert_eq!(s.neighbours_out(verts, x).unwrap(), vec![z], "{what}: neighbours_out(x)");
-            assert_eq!(s.neighbours_in(verts, y).unwrap(), Vec::<crate::id::VertexId>::new(), "{what}: neighbours_in(y)");
+            assert_eq!(
+                s.neighbours_out(verts, x).unwrap(),
+                vec![z],
+                "{what}: neighbours_out(x)"
+            );
+            assert_eq!(
+                s.neighbours_in(verts, y).unwrap(),
+                Vec::<crate::id::VertexId>::new(),
+                "{what}: neighbours_in(y)"
+            );
             let mut inn = s.neighbours_in(verts, z).unwrap();
             inn.sort();
             assert_eq!(inn, vec![x, y], "{what}: neighbours_in(z)");
@@ -3214,25 +4042,71 @@ mod tests {
             assert_eq!(s.entries(), vec![(xi, zi), (yi, zi)], "{what}: entries()");
 
             let i = snap.identified("i").unwrap();
-            assert!(!i.has_edge(verts, x, y).unwrap(), "{what}: identified has_edge(x,y)");
-            assert!(i.edges_between(verts, x, y).unwrap().is_empty(), "{what}: edges_between(x,y)");
-            assert_eq!(i.representative(verts, x, y).unwrap(), None, "{what}: representative(x,y)");
-            assert_eq!(i.matrix_representative(verts, x, y).unwrap(), None, "{what}: matrix_representative(x,y)");
-            assert!(i.matrix_representative(verts, x, z).unwrap().is_some(), "{what}: matrix_representative(x,z)");
-            assert_eq!(i.neighbours_out(verts, x).unwrap(), vec![z], "{what}: identified neighbours_out(x)");
-            assert_eq!(i.degree_in(verts, y).unwrap(), 0, "{what}: identified degree_in(y)");
-            assert_eq!(crate::level::levels_entries(i.levels(), i.capacity(), i.capacity()), vec![(xi, zi), (yi, zi)], "{what}: identified merged view");
+            assert!(
+                !i.has_edge(verts, x, y).unwrap(),
+                "{what}: identified has_edge(x,y)"
+            );
+            assert!(
+                i.edges_between(verts, x, y).unwrap().is_empty(),
+                "{what}: edges_between(x,y)"
+            );
+            assert_eq!(
+                i.representative(verts, x, y).unwrap(),
+                None,
+                "{what}: representative(x,y)"
+            );
+            assert_eq!(
+                i.matrix_representative(verts, x, y).unwrap(),
+                None,
+                "{what}: matrix_representative(x,y)"
+            );
+            assert!(
+                i.matrix_representative(verts, x, z).unwrap().is_some(),
+                "{what}: matrix_representative(x,z)"
+            );
+            assert_eq!(
+                i.neighbours_out(verts, x).unwrap(),
+                vec![z],
+                "{what}: identified neighbours_out(x)"
+            );
+            assert_eq!(
+                i.degree_in(verts, y).unwrap(),
+                0,
+                "{what}: identified degree_in(y)"
+            );
+            assert_eq!(
+                crate::level::levels_entries(i.levels(), i.capacity(), i.capacity()),
+                vec![(xi, zi), (yi, zi)],
+                "{what}: identified merged view"
+            );
 
             let h = snap.hyper("h").unwrap();
-            assert!(!h.is_member(verts, edges, h1, "buyer", x).unwrap(), "{what}: is_member(h1, buyer, x)");
-            assert!(h.is_member(verts, edges, h1, "buyer", y).unwrap(), "{what}: is_member(h1, buyer, y)");
+            assert!(
+                !h.is_member(verts, edges, h1, "buyer", x).unwrap(),
+                "{what}: is_member(h1, buyer, x)"
+            );
+            assert!(
+                h.is_member(verts, edges, h1, "buyer", y).unwrap(),
+                "{what}: is_member(h1, buyer, y)"
+            );
             let mut members = h.members(verts, edges, h1, "buyer").unwrap();
             members.sort();
             assert_eq!(members, vec![y, z], "{what}: members(h1, buyer)");
-            assert!(h.incident(verts, edges, x, "buyer").unwrap().is_empty(), "{what}: incident(x, buyer)");
-            assert_eq!(h.incident(verts, edges, y, "buyer").unwrap(), vec![h1], "{what}: incident(y, buyer)");
+            assert!(
+                h.incident(verts, edges, x, "buyer").unwrap().is_empty(),
+                "{what}: incident(x, buyer)"
+            );
+            assert_eq!(
+                h.incident(verts, edges, y, "buyer").unwrap(),
+                vec![h1],
+                "{what}: incident(y, buyer)"
+            );
             let h1i = edges.resolve(h1).unwrap().index();
-            assert_eq!(h.role_entries("buyer").unwrap(), vec![(yi, h1i), (zi, h1i)], "{what}: role_entries(buyer)");
+            assert_eq!(
+                h.role_entries("buyer").unwrap(),
+                vec![(yi, h1i), (zi, h1i)],
+                "{what}: role_entries(buyer)"
+            );
         };
 
         // Before compaction: two levels each, the older one still *physically* holds the
@@ -3240,11 +4114,20 @@ mod tests {
         let before = db.read();
         {
             let verts = before.vertex_allocator();
-            let (xi, yi) = (verts.resolve(x).unwrap().index(), verts.resolve(y).unwrap().index());
+            let (xi, yi) = (
+                verts.resolve(x).unwrap().index(),
+                verts.resolve(y).unwrap().index(),
+            );
             let s = before.structural("s").unwrap();
             assert_eq!(s.levels().len(), 2);
-            assert!(s.levels()[1].adds_contains(xi, yi), "older level still holds x->y");
-            assert!(s.levels()[0].tombstones_contain(xi, yi), "newer level tombstones x->y");
+            assert!(
+                s.levels()[1].adds_contains(xi, yi),
+                "older level still holds x->y"
+            );
+            assert!(
+                s.levels()[0].tombstones_contain(xi, yi),
+                "newer level tombstones x->y"
+            );
             let i = before.identified("i").unwrap();
             assert_eq!(i.levels().len(), 2);
             assert!(i.levels()[1].adds_contains(xi, yi));
@@ -3254,7 +4137,10 @@ mod tests {
             assert_eq!(h.role_levels("buyer").unwrap().len(), 2);
             assert!(h.role_levels("buyer").unwrap()[1].adds_contains(xi, h1i));
             assert!(h.role_levels("buyer").unwrap()[0].tombstones_contain(xi, h1i));
-            assert!(h.role_levels("seller").unwrap().is_empty(), "untouched role declared without entries: no level at all under tiering");
+            assert!(
+                h.role_levels("seller").unwrap().is_empty(),
+                "untouched role declared without entries: no level at all under tiering"
+            );
         }
         check(&before, "two levels, tombstone shadowing");
 
@@ -3262,18 +4148,35 @@ mod tests {
         // reuse rule requires a single level, so every multi-level relation is merged).
         db.set_policy(CompactionPolicy::EveryCommit);
         let stats = db.commit_with_stats(|_| Ok(())).unwrap();
-        assert!(stats.compactions >= 3, "structural, identified and the touched hyper role were compacted");
+        assert!(
+            stats.compactions >= 3,
+            "structural, identified and the touched hyper role were compacted"
+        );
         let after = db.read();
         for (levels, what) in [
             (after.structural("s").unwrap().levels().len(), "s"),
             (after.identified("i").unwrap().levels().len(), "i"),
-            (after.hyper("h").unwrap().role_levels("buyer").unwrap().len(), "h/buyer"),
+            (
+                after
+                    .hyper("h")
+                    .unwrap()
+                    .role_levels("buyer")
+                    .unwrap()
+                    .len(),
+                "h/buyer",
+            ),
         ] {
             assert_eq!(levels, 1, "{what}: one level after full compaction");
         }
-        assert!(after.structural("s").unwrap().levels()[0].tombstones().is_none());
-        assert!(after.identified("i").unwrap().levels()[0].tombstones().is_none());
-        assert!(after.hyper("h").unwrap().role_levels("buyer").unwrap()[0].tombstones().is_none());
+        assert!(after.structural("s").unwrap().levels()[0]
+            .tombstones()
+            .is_none());
+        assert!(after.identified("i").unwrap().levels()[0]
+            .tombstones()
+            .is_none());
+        assert!(after.hyper("h").unwrap().role_levels("buyer").unwrap()[0]
+            .tombstones()
+            .is_none());
         check(&after, "one level, after full compaction");
         // The pinned pre-compaction snapshot is unchanged.
         check(&before, "pinned two-level snapshot after the compaction");
@@ -3310,7 +4213,11 @@ mod tests {
         let st = db
             .commit_with_stats(|w| {
                 let verts = w.vertex_allocator().clone();
-                assert!(w.structural_mut("s").unwrap().remove_edge(&verts, x, y).unwrap());
+                assert!(w
+                    .structural_mut("s")
+                    .unwrap()
+                    .remove_edge(&verts, x, y)
+                    .unwrap());
                 Ok(())
             })
             .unwrap();
@@ -3321,7 +4228,10 @@ mod tests {
         let st = db
             .commit_with_stats(|w| {
                 let verts = w.vertex_allocator().clone();
-                w.structural_mut("s").unwrap().add_edge(&verts, z, q).unwrap();
+                w.structural_mut("s")
+                    .unwrap()
+                    .add_edge(&verts, z, q)
+                    .unwrap();
                 Ok(())
             })
             .unwrap();
@@ -3329,17 +4239,30 @@ mod tests {
         let partial = db.read();
         {
             let verts = partial.vertex_allocator();
-            let (xi, yi) = (verts.resolve(x).unwrap().index(), verts.resolve(y).unwrap().index());
+            let (xi, yi) = (
+                verts.resolve(x).unwrap().index(),
+                verts.resolve(y).unwrap().index(),
+            );
             let s = partial.structural("s").unwrap();
             assert_eq!(s.levels().len(), 2, "[merged(L0+L1), L2]");
             assert_eq!(s.levels()[0].adds_nnz(), 1, "merged level holds z->q");
-            assert_eq!(s.levels()[0].tomb_nnz(), 1, "and carries the x->y tombstone");
+            assert_eq!(
+                s.levels()[0].tomb_nnz(),
+                1,
+                "and carries the x->y tombstone"
+            );
             assert!(s.levels()[0].tombstones_contain(xi, yi));
-            assert!(s.levels()[1].adds_contains(xi, yi), "the un-merged oldest level still holds x->y");
+            assert!(
+                s.levels()[1].adds_contains(xi, yi),
+                "the un-merged oldest level still holds x->y"
+            );
             // The read API honours the carried tombstone.
             assert!(!s.has_edge(verts, x, y).unwrap());
             assert_eq!(s.neighbours_out(verts, x).unwrap(), vec![z]);
-            assert_eq!(s.neighbours_in(verts, y).unwrap(), Vec::<crate::id::VertexId>::new());
+            assert_eq!(
+                s.neighbours_in(verts, y).unwrap(),
+                Vec::<crate::id::VertexId>::new()
+            );
             assert_eq!(s.degree_in(verts, y).unwrap(), 0);
             assert_eq!(s.entries().len(), 3);
         }
@@ -3350,12 +4273,20 @@ mod tests {
         let verts = full.vertex_allocator();
         let s = full.structural("s").unwrap();
         assert_eq!(s.levels().len(), 1);
-        assert_eq!(s.levels()[0].tomb_nnz(), 0, "full compaction leaves no tombstones");
+        assert_eq!(
+            s.levels()[0].tomb_nnz(),
+            0,
+            "full compaction leaves no tombstones"
+        );
         assert_eq!(s.levels()[0].adds_nnz(), 3);
         assert!(!s.has_edge(verts, x, y).unwrap());
         assert_eq!(s.neighbours_out(verts, x).unwrap(), vec![z]);
         // The pinned partial snapshot still answers the same.
-        assert!(!partial.structural("s").unwrap().has_edge(partial.vertex_allocator(), x, y).unwrap());
+        assert!(!partial
+            .structural("s")
+            .unwrap()
+            .has_edge(partial.vertex_allocator(), x, y)
+            .unwrap());
     }
 
     /// Under tiering an untouched relation reuses *every* `Arc<Level>` (pointer-equal), and a
@@ -3363,7 +4294,10 @@ mod tests {
     /// snapshot shares them rather than copying anything.
     #[test]
     fn size_tiered_commit_shares_unmerged_levels_by_arc_and_reuses_untouched_relations() {
-        let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 });
+        let db = Database::with_policy(CompactionPolicy::SizeTiered {
+            fanout: 1,
+            min_levels: 8,
+        });
         let ctx = Context::new();
         let mut ab = None;
         db.commit(|w| {
@@ -3380,33 +4314,71 @@ mod tests {
             db.commit(|w| {
                 let z = w.vertex_allocator_mut().allocate_id();
                 let verts = w.vertex_allocator().clone();
-                w.structural_mut("a").unwrap().add_edge(&verts, x, z).unwrap();
+                w.structural_mut("a")
+                    .unwrap()
+                    .add_edge(&verts, x, z)
+                    .unwrap();
                 Ok(())
             })
             .unwrap();
         }
         let before = db.read();
-        assert_eq!(before.structural("a").unwrap().levels().len(), 3, "one level per touching commit (none for the empty creating commit)");
+        assert_eq!(
+            before.structural("a").unwrap().levels().len(),
+            3,
+            "one level per touching commit (none for the empty creating commit)"
+        );
         let stats = db
             .commit_with_stats(|w| {
                 let verts = w.vertex_allocator().clone();
-                w.structural_mut("a").unwrap().add_edge(&verts, x, y).unwrap();
+                w.structural_mut("a")
+                    .unwrap()
+                    .add_edge(&verts, x, y)
+                    .unwrap();
                 Ok(())
             })
             .unwrap();
         let after = db.read();
         assert_eq!(stats.compactions, 0);
-        assert_eq!(stats.levels_loaded, 1, "exactly one new level container-loaded");
+        assert_eq!(
+            stats.levels_loaded, 1,
+            "exactly one new level container-loaded"
+        );
         assert_eq!((stats.relations_merged, stats.relations_reused), (1, 1));
-        let (a0, a1) = (before.structural("a").unwrap().levels(), after.structural("a").unwrap().levels());
+        let (a0, a1) = (
+            before.structural("a").unwrap().levels(),
+            after.structural("a").unwrap().levels(),
+        );
         assert_eq!(a1.len(), a0.len() + 1);
         for (old, new) in a0.iter().zip(&a1[1..]) {
-            assert!(Arc::ptr_eq(old, new), "un-merged older levels are shared by Arc");
+            assert!(
+                Arc::ptr_eq(old, new),
+                "un-merged older levels are shared by Arc"
+            );
         }
-        assert!(before.structural("b").unwrap().levels().is_empty() && after.structural("b").unwrap().levels().is_empty(), "never-touched relation: empty level list, reused");
-        assert!(!before.structural("a").unwrap().has_edge(before.vertex_allocator(), x, y).unwrap());
-        assert!(after.structural("a").unwrap().has_edge(after.vertex_allocator(), x, y).unwrap());
-        assert_eq!(after.structural("a").unwrap().degree_out(after.vertex_allocator(), x).unwrap(), 4);
+        assert!(
+            before.structural("b").unwrap().levels().is_empty()
+                && after.structural("b").unwrap().levels().is_empty(),
+            "never-touched relation: empty level list, reused"
+        );
+        assert!(!before
+            .structural("a")
+            .unwrap()
+            .has_edge(before.vertex_allocator(), x, y)
+            .unwrap());
+        assert!(after
+            .structural("a")
+            .unwrap()
+            .has_edge(after.vertex_allocator(), x, y)
+            .unwrap());
+        assert_eq!(
+            after
+                .structural("a")
+                .unwrap()
+                .degree_out(after.vertex_allocator(), x)
+                .unwrap(),
+            4
+        );
     }
 
     /// **(e) Informational (§26): commit latency and container-load fraction under `SizeTiered`, and
@@ -3421,11 +4393,24 @@ mod tests {
     /// single-edge commits are cheaper than the full-merge one.
     #[test]
     fn timing_size_tiered_commit_latency_and_read_amplification_at_scale() {
-        let edges: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() { 1_000_000 } else { 100_000 };
+        let edges: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() {
+            1_000_000
+        } else {
+            100_000
+        };
         let vertices: u64 = (edges / 10).max(1024);
-        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-        let pct = |g: std::time::Duration, t: std::time::Duration| 100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12);
-        let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 });
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        let pct = |g: std::time::Duration, t: std::time::Duration| {
+            100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12)
+        };
+        let db = Database::with_policy(CompactionPolicy::SizeTiered {
+            fanout: 1,
+            min_levels: 8,
+        });
         let ctx = Context::new();
         let mut ids = Vec::with_capacity(vertices as usize);
         db.commit(|w| {
@@ -3454,23 +4439,36 @@ mod tests {
         // (column: one `mxv` per level) and `has_edge` (point: extract_element per level),
         // averaged over a fixed sample of vertices/pairs.
         const SAMPLE: usize = 200;
-        let time_reads = |snap: &Snapshot| -> (std::time::Duration, std::time::Duration, std::time::Duration, u64) {
+        let time_reads = |snap: &Snapshot| -> (
+            std::time::Duration,
+            std::time::Duration,
+            std::time::Duration,
+            u64,
+        ) {
             let verts = snap.vertex_allocator();
             let rel = snap.structural("big").unwrap();
             let mut sum = 0u64;
             let t = std::time::Instant::now();
             for k in 0..SAMPLE {
-                sum += rel.neighbours_out(verts, ids[k * 37 % ids.len()]).unwrap().len() as u64;
+                sum += rel
+                    .neighbours_out(verts, ids[k * 37 % ids.len()])
+                    .unwrap()
+                    .len() as u64;
             }
             let out = t.elapsed() / SAMPLE as u32;
             let t = std::time::Instant::now();
             for k in 0..SAMPLE {
-                sum += rel.neighbours_in(verts, ids[k * 37 % ids.len()]).unwrap().len() as u64;
+                sum += rel
+                    .neighbours_in(verts, ids[k * 37 % ids.len()])
+                    .unwrap()
+                    .len() as u64;
             }
             let inn = t.elapsed() / SAMPLE as u32;
             let t = std::time::Instant::now();
             for k in 0..SAMPLE {
-                sum += rel.has_edge(verts, ids[k * 37 % ids.len()], ids[k * 91 % ids.len()]).unwrap() as u64;
+                sum += rel
+                    .has_edge(verts, ids[k * 37 % ids.len()], ids[k * 91 % ids.len()])
+                    .unwrap() as u64;
             }
             let point = t.elapsed() / SAMPLE as u32;
             (out, inn, point, sum)
@@ -3508,10 +4506,21 @@ mod tests {
         assert_eq!(rel5.entries().len() as u64, edges + 4);
         let (out5, in5, pt5, _) = time_reads(&five_levels);
         // Newest-wins across five levels agrees with the reference: a has 4 new out-edges.
-        assert_eq!(rel5.degree_out(five_levels.vertex_allocator(), a).unwrap(), one_level.structural("big").unwrap().degree_out(one_level.vertex_allocator(), a).unwrap() + 4);
+        assert_eq!(
+            rel5.degree_out(five_levels.vertex_allocator(), a).unwrap(),
+            one_level
+                .structural("big")
+                .unwrap()
+                .degree_out(one_level.vertex_allocator(), a)
+                .unwrap()
+                + 4
+        );
 
         // A run-of-four merge of the small levels (partial compaction: the big level remains).
-        db.set_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 4 });
+        db.set_policy(CompactionPolicy::SizeTiered {
+            fanout: 1,
+            min_levels: 4,
+        });
         let (partial_total, partial_stats) = {
             let t = std::time::Instant::now();
             let st = db
@@ -3522,7 +4531,16 @@ mod tests {
                     // sizes [1, 1, 1, 1, 1, N]; the run of five 1s merges (>= 4), N remains, so
                     // the merge is partial and the tombstone is carried into the output.
                     let outs = rel.neighbours_out(&verts, a).unwrap();
-                    let victim = outs.into_iter().find(|&t| !one_level.structural("big").unwrap().has_edge(one_level.vertex_allocator(), a, t).unwrap()).unwrap();
+                    let victim = outs
+                        .into_iter()
+                        .find(|&t| {
+                            !one_level
+                                .structural("big")
+                                .unwrap()
+                                .has_edge(one_level.vertex_allocator(), a, t)
+                                .unwrap()
+                        })
+                        .unwrap();
                     assert!(rel.remove_edge(&verts, a, victim).unwrap());
                     Ok(())
                 })
@@ -3531,10 +4549,24 @@ mod tests {
         };
         let after_partial = db.read();
         assert_eq!(partial_stats.compactions, 1);
-        assert_eq!(after_partial.structural("big").unwrap().levels().len(), 2, "[merged small run, big]");
-        assert_eq!(after_partial.structural("big").unwrap().levels()[0].adds_nnz(), 3);
-        assert_eq!(after_partial.structural("big").unwrap().levels()[0].tomb_nnz(), 1, "tombstone carried: the big level remains");
-        assert_eq!(after_partial.structural("big").unwrap().entries().len() as u64, edges + 3);
+        assert_eq!(
+            after_partial.structural("big").unwrap().levels().len(),
+            2,
+            "[merged small run, big]"
+        );
+        assert_eq!(
+            after_partial.structural("big").unwrap().levels()[0].adds_nnz(),
+            3
+        );
+        assert_eq!(
+            after_partial.structural("big").unwrap().levels()[0].tomb_nnz(),
+            1,
+            "tombstone carried: the big level remains"
+        );
+        assert_eq!(
+            after_partial.structural("big").unwrap().entries().len() as u64,
+            edges + 3
+        );
 
         // Stage 1's full merge, for comparison.
         db.set_policy(CompactionPolicy::EveryCommit);
@@ -3558,8 +4590,14 @@ mod tests {
         };
         let after_full = db.read();
         assert_eq!(after_full.structural("big").unwrap().levels().len(), 1);
-        assert_eq!(after_full.structural("big").unwrap().levels()[0].tomb_nnz(), 0);
-        assert_eq!(after_full.structural("big").unwrap().levels()[0].adds_nnz(), edges + 4);
+        assert_eq!(
+            after_full.structural("big").unwrap().levels()[0].tomb_nnz(),
+            0
+        );
+        assert_eq!(
+            after_full.structural("big").unwrap().levels()[0].adds_nnz(),
+            edges + 4
+        );
 
         println!("[timing/tiered] edges={edges} vertices={vertices} (profile: {profile})");
         for (k, (total, st)) in tiered_commits.iter().enumerate() {
@@ -3576,7 +4614,9 @@ mod tests {
             "[timing/tiered] single-edge ADD commit under EveryCommit (full merge @ nnz={}): total={full_total:?} merge+copy(rust_build)={:?} container_load={:?} ({:.3}% of total)",
             edges + 3, full_stats.rust_build, full_stats.container_load, pct(full_stats.container_load, full_total)
         );
-        let amp = |a: std::time::Duration, b: std::time::Duration| b.as_secs_f64() / a.as_secs_f64().max(1e-12);
+        let amp = |a: std::time::Duration, b: std::time::Duration| {
+            b.as_secs_f64() / a.as_secs_f64().max(1e-12)
+        };
         println!(
             "[timing/tiered] read latency (avg over {SAMPLE}): neighbours_out 1 level={out1:?} 5 levels={out5:?} (x{:.2}); neighbours_in 1 level={in1:?} 5 levels={in5:?} (x{:.2}); has_edge 1 level={pt1:?} 5 levels={pt5:?} (x{:.2})",
             amp(out1, out5), amp(in1, in5), amp(pt1, pt5)
@@ -3606,13 +4646,22 @@ mod tests {
         };
         for (total, st) in &tiered_commits {
             assert_container_load_is_a_minority(st.container_load, *total, "commit", || {
-                resample_edge(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 1000 })
+                resample_edge(CompactionPolicy::SizeTiered {
+                    fanout: 1,
+                    min_levels: 1000,
+                })
             });
-            assert!(*total < full_total, "a no-merge tiered commit must be cheaper than the full merge");
+            assert!(
+                *total < full_total,
+                "a no-merge tiered commit must be cheaper than the full merge"
+            );
         }
-        assert_container_load_is_a_minority(full_stats.container_load, full_total, "full commit", || {
-            resample_edge(CompactionPolicy::EveryCommit)
-        });
+        assert_container_load_is_a_minority(
+            full_stats.container_load,
+            full_total,
+            "full commit",
+            || resample_edge(CompactionPolicy::EveryCommit),
+        );
     }
 
     /// The same measurement for an identified relation, and the §27 side-table measurement:
@@ -3624,16 +4673,29 @@ mod tests {
     /// the side-table part alone. N is 10^5 (10^6 with `NODUS_TIMING_LARGE=1`).
     #[test]
     fn timing_size_tiered_identified_commit_side_tables_are_copy_on_write() {
-        let n: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() { 1_000_000 } else { 100_000 };
+        let n: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() {
+            1_000_000
+        } else {
+            100_000
+        };
         let vertices: u64 = (n / 10).max(1024);
-        let pct = |g: std::time::Duration, t: std::time::Duration| 100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12);
-        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+        let pct = |g: std::time::Duration, t: std::time::Duration| {
+            100.0 * g.as_secs_f64() / t.as_secs_f64().max(1e-12)
+        };
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
         // `min_levels: 1000` rather than 8: this test asserts the level counts 2 and 3 (no merge),
         // and the resampled commits below (only run if a first sample fails the ratio) add up to
         // six more levels; with 8 they could trigger a merge and change what is being timed.
         // Neither value is ever reached by the original two commits, so the first samples are
         // identical.
-        let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 1000 });
+        let db = Database::with_policy(CompactionPolicy::SizeTiered {
+            fanout: 1,
+            min_levels: 1000,
+        });
         let ctx = Context::new();
         let mut ids = Vec::with_capacity(vertices as usize);
         db.commit(|w| {
@@ -3658,8 +4720,16 @@ mod tests {
         // of whatever the previous tables no longer share once unreferenced.
         let pinned_previous = db.read();
         let (a, b) = (ids[0], ids[1]);
-        let a_idx = pinned_previous.vertex_allocator().resolve(a).unwrap().index();
-        let b_idx = pinned_previous.vertex_allocator().resolve(b).unwrap().index();
+        let a_idx = pinned_previous
+            .vertex_allocator()
+            .resolve(a)
+            .unwrap()
+            .index();
+        let b_idx = pinned_previous
+            .vertex_allocator()
+            .resolve(b)
+            .unwrap()
+            .index();
 
         // Side-table part alone, on the published tables, exactly as `publish` derives them.
         let tables_before = Arc::clone(pinned_previous.identified("big").unwrap().tables());
@@ -3678,7 +4748,10 @@ mod tests {
         let t_tab = std::time::Instant::now();
         let derived_back = derived.with_changes(&removes, &std::collections::BTreeMap::new());
         let tables_remove = t_tab.elapsed();
-        assert_eq!(derived_back.by_st.get(a_idx).map(|l| l.len()), tables_before.by_st.get(a_idx).map(|l| l.len()));
+        assert_eq!(
+            derived_back.by_st.get(a_idx).map(|l| l.len()),
+            tables_before.by_st.get(a_idx).map(|l| l.len())
+        );
         drop((derived, derived_back));
 
         let commit_add = |b: crate::id::VertexId| {
@@ -3688,7 +4761,12 @@ mod tests {
                 .commit_with_stats(|w| {
                     let verts = w.vertex_allocator().clone();
                     let mut edges = w.edge_allocator().clone();
-                    added = Some(w.identified_mut("big").unwrap().add_edge(&verts, &mut edges, a, b).unwrap());
+                    added = Some(
+                        w.identified_mut("big")
+                            .unwrap()
+                            .add_edge(&verts, &mut edges, a, b)
+                            .unwrap(),
+                    );
                     *w.edge_allocator_mut() = edges;
                     Ok(())
                 })
@@ -3700,7 +4778,11 @@ mod tests {
             let st = db
                 .commit_with_stats(|w| {
                     let verts = w.vertex_allocator().clone();
-                    assert!(w.identified_mut("big").unwrap().remove_edge(&verts, a, b, added).unwrap());
+                    assert!(w
+                        .identified_mut("big")
+                        .unwrap()
+                        .remove_edge(&verts, a, b, added)
+                        .unwrap());
                     Ok(())
                 })
                 .unwrap();
@@ -3710,15 +4792,33 @@ mod tests {
         let after_add = db.read();
         assert_eq!(after_add.identified("big").unwrap().levels().len(), 2);
         assert_eq!(add_stats.compactions, 0);
-        assert_eq!(after_add.identified("big").unwrap().matrix_representative(after_add.vertex_allocator(), a, b).unwrap(), Some(added));
+        assert_eq!(
+            after_add
+                .identified("big")
+                .unwrap()
+                .matrix_representative(after_add.vertex_allocator(), a, b)
+                .unwrap(),
+            Some(added)
+        );
 
         let (del_total, del_stats) = commit_del(b, added);
         let after_del = db.read();
         assert_eq!(after_del.identified("big").unwrap().levels().len(), 3);
         assert_eq!(del_stats.compactions, 0);
-        assert_eq!(after_del.identified("big").unwrap().edges().count() as u64, n);
-        assert_eq!(after_add.identified("big").unwrap().edges().count() as u64, n + 1, "pinned snapshot unchanged");
-        assert_eq!(pinned_previous.identified("big").unwrap().edges().count() as u64, n, "pinned snapshot unchanged");
+        assert_eq!(
+            after_del.identified("big").unwrap().edges().count() as u64,
+            n
+        );
+        assert_eq!(
+            after_add.identified("big").unwrap().edges().count() as u64,
+            n + 1,
+            "pinned snapshot unchanged"
+        );
+        assert_eq!(
+            pinned_previous.identified("big").unwrap().edges().count() as u64,
+            n,
+            "pinned snapshot unchanged"
+        );
 
         println!("[timing/tiered/identified] edges={n} vertices={vertices} (profile: {profile})");
         println!(
@@ -3746,26 +4846,53 @@ mod tests {
         let tables_del_c = after_del.identified("big").unwrap().tables();
         let total_chunks = tables_prev.by_st.chunk_sharing(&tables_prev.by_st).0;
         let total_lists = tables_prev.by_st.list_sharing(&tables_prev.by_st).0;
-        assert!(total_chunks >= 16 && total_lists >= (vertices as usize) / 2, "the table is big enough that a full copy would be visible");
-        assert!(!Arc::ptr_eq(tables_prev, tables_add_c), "the commit derived new tables");
+        assert!(
+            total_chunks >= 16 && total_lists >= (vertices as usize) / 2,
+            "the table is big enough that a full copy would be visible"
+        );
+        assert!(
+            !Arc::ptr_eq(tables_prev, tables_add_c),
+            "the commit derived new tables"
+        );
         // ADD (a -> b): one chunk and one list map in each direction are new; all else is shared.
-        for (what, new, old) in [("by_st", &tables_add_c.by_st, &tables_prev.by_st), ("by_ts", &tables_add_c.by_ts, &tables_prev.by_ts)] {
+        for (what, new, old) in [
+            ("by_st", &tables_add_c.by_st, &tables_prev.by_st),
+            ("by_ts", &tables_add_c.by_ts, &tables_prev.by_ts),
+        ] {
             let (cs, cu) = new.chunk_sharing(old);
             let (ls, lu) = new.list_sharing(old);
-            assert_eq!(cu, 1, "ADD {what}: exactly the touched chunk is reallocated ({cs} shared)");
-            assert_eq!(lu, 1, "ADD {what}: exactly the touched source's list map is reallocated ({ls} shared)");
+            assert_eq!(
+                cu, 1,
+                "ADD {what}: exactly the touched chunk is reallocated ({cs} shared)"
+            );
+            assert_eq!(
+                lu, 1,
+                "ADD {what}: exactly the touched source's list map is reallocated ({ls} shared)"
+            );
         }
         // REMOVE (the same edge): at most the same one chunk and list map per direction.
-        for (what, new, old) in [("by_st", &tables_del_c.by_st, &tables_add_c.by_st), ("by_ts", &tables_del_c.by_ts, &tables_add_c.by_ts)] {
+        for (what, new, old) in [
+            ("by_st", &tables_del_c.by_st, &tables_add_c.by_st),
+            ("by_ts", &tables_del_c.by_ts, &tables_add_c.by_ts),
+        ] {
             let (_, cu) = new.chunk_sharing(old);
             let (_, lu) = new.list_sharing(old);
-            assert!(cu <= 1, "REMOVE {what}: at most the touched chunk is reallocated, got {cu}");
-            assert!(lu <= 1, "REMOVE {what}: at most the touched list map is reallocated, got {lu}");
+            assert!(
+                cu <= 1,
+                "REMOVE {what}: at most the touched chunk is reallocated, got {cu}"
+            );
+            assert!(
+                lu <= 1,
+                "REMOVE {what}: at most the touched list map is reallocated, got {lu}"
+            );
         }
         // The derivation measured directly (`with_changes` on the published tables, run above):
         // same sharing, independent of the commit around it.
         let derived_check = tables_before.with_changes(&std::collections::BTreeMap::new(), &adds);
-        for (new, old) in [(&derived_check.by_st, &tables_before.by_st), (&derived_check.by_ts, &tables_before.by_ts)] {
+        for (new, old) in [
+            (&derived_check.by_st, &tables_before.by_st),
+            (&derived_check.by_ts, &tables_before.by_ts),
+        ] {
             assert_eq!(new.chunk_sharing(old).1, 1);
             assert_eq!(new.list_sharing(old).1, 1);
         }
@@ -3780,8 +4907,15 @@ mod tests {
     use crate::id::{EdgeId, VertexId};
 
     /// Reference in-neighbours of `v` from an edge set.
-    fn ref_in(edges: &std::collections::HashSet<(VertexId, VertexId)>, v: VertexId) -> Vec<VertexId> {
-        let mut r: Vec<VertexId> = edges.iter().filter(|&&(_, t)| t == v).map(|&(s, _)| s).collect();
+    fn ref_in(
+        edges: &std::collections::HashSet<(VertexId, VertexId)>,
+        v: VertexId,
+    ) -> Vec<VertexId> {
+        let mut r: Vec<VertexId> = edges
+            .iter()
+            .filter(|&&(_, t)| t == v)
+            .map(|&(s, _)| s)
+            .collect();
         r.sort();
         r
     }
@@ -3843,8 +4977,16 @@ mod tests {
         db.commit(|w| {
             let verts = w.vertex_allocator().clone();
             let edges = w.edge_allocator().clone();
-            assert!(w.structural_mut("s").unwrap().add_edge(&verts, b, z).unwrap());
-            assert!(w.hyper_mut("h").unwrap().add_member(&verts, &edges, h1, "seller", b).unwrap());
+            assert!(w
+                .structural_mut("s")
+                .unwrap()
+                .add_edge(&verts, b, z)
+                .unwrap());
+            assert!(w
+                .hyper_mut("h")
+                .unwrap()
+                .add_member(&verts, &edges, h1, "seller", b)
+                .unwrap());
             Ok(())
         })
         .unwrap();
@@ -3854,7 +4996,11 @@ mod tests {
         let edges = snap.edge_allocator();
         let s = snap.structural("s").unwrap();
         let h = snap.hyper("h").unwrap();
-        assert_eq!(s.levels().len(), 3, "sizes [1, 2, 3] never band under EQUAL_SIZES_ONLY");
+        assert_eq!(
+            s.levels().len(),
+            3,
+            "sizes [1, 2, 3] never band under EQUAL_SIZES_ONLY"
+        );
         assert_eq!(h.role_levels("seller").unwrap().len(), 3);
         let (ai, bi, ci, zi) = (
             verts.resolve(a).unwrap().index(),
@@ -3863,7 +5009,10 @@ mod tests {
             verts.resolve(z).unwrap().index(),
         );
         for l in s.levels() {
-            assert!(!l.transpose_built(), "no column read yet: no transpose may exist");
+            assert!(
+                !l.transpose_built(),
+                "no column read yet: no transpose may exist"
+            );
         }
 
         // The column read: newest wins -> {b, c}; a is shadowed, b resurrected.
@@ -3879,11 +5028,26 @@ mod tests {
         // level's transpose, the tombstone in the middle one's, the resurrection in the newest.
         let [l0, l1, l2] = [&s.levels()[0], &s.levels()[1], &s.levels()[2]];
         assert!(l0.transpose_built() && l1.transpose_built() && l2.transpose_built());
-        let (t0, t1, t2) = (l0.transpose_if_built().unwrap(), l1.transpose_if_built().unwrap(), l2.transpose_if_built().unwrap());
-        assert_eq!(t2.adds_row(zi), vec![ai, bi, ci], "oldest level's transpose still holds a->z and b->z");
-        assert!(t1.tombstones_contain(zi, ai) && t1.tombstones_contain(zi, bi), "middle level's transposed tombstones");
+        let (t0, t1, t2) = (
+            l0.transpose_if_built().unwrap(),
+            l1.transpose_if_built().unwrap(),
+            l2.transpose_if_built().unwrap(),
+        );
+        assert_eq!(
+            t2.adds_row(zi),
+            vec![ai, bi, ci],
+            "oldest level's transpose still holds a->z and b->z"
+        );
+        assert!(
+            t1.tombstones_contain(zi, ai) && t1.tombstones_contain(zi, bi),
+            "middle level's transposed tombstones"
+        );
         assert_eq!(t1.adds_row(zi), Vec::<u64>::new());
-        assert_eq!(t0.adds_row(zi), vec![bi], "newest level's transposed re-add");
+        assert_eq!(
+            t0.adds_row(zi),
+            vec![bi],
+            "newest level's transposed re-add"
+        );
         assert_eq!((t2.nrows(), t2.ncols()), (l2.ncols(), l2.nrows()));
 
         // The pre-D-08 `mxv` path agrees, column by column, for both kinds.
@@ -3908,7 +5072,10 @@ mod tests {
         // write-set; deleting z removes every in-edge; then a full compaction agrees.
         db.commit(|w| {
             let slot = w.vertex_allocator().resolve(z).unwrap();
-            w.structural_mut("s").unwrap().on_vertex_deleted(slot).unwrap();
+            w.structural_mut("s")
+                .unwrap()
+                .on_vertex_deleted(slot)
+                .unwrap();
             Ok(())
         })
         .unwrap();
@@ -3917,9 +5084,15 @@ mod tests {
         let after = db.read();
         let s2 = after.structural("s").unwrap();
         assert_eq!(s2.levels().len(), 1);
-        assert!(!s2.levels()[0].transpose_built(), "a merged level starts with an empty cache");
+        assert!(
+            !s2.levels()[0].transpose_built(),
+            "a merged level starts with an empty cache"
+        );
         assert_eq!(s2.entries(), Vec::<(u64, u64)>::new());
-        assert_eq!(s2.neighbours_in(after.vertex_allocator(), b).unwrap(), Vec::<VertexId>::new());
+        assert_eq!(
+            s2.neighbours_in(after.vertex_allocator(), b).unwrap(),
+            Vec::<VertexId>::new()
+        );
         // The old snapshot, still pinned, keeps its levels and their transposes untouched.
         let mut inn = s.neighbours_in(verts, z).unwrap();
         inn.sort();
@@ -3951,8 +5124,12 @@ mod tests {
             })
             .unwrap();
             // Several commits of adds and deletes -> several levels, some tombstones.
-            let mut edges_ref: std::collections::HashSet<(VertexId, VertexId)> = std::collections::HashSet::new();
-            let mut members_ref: std::collections::HashMap<(EdgeId, &str), std::collections::HashSet<VertexId>> = std::collections::HashMap::new();
+            let mut edges_ref: std::collections::HashSet<(VertexId, VertexId)> =
+                std::collections::HashSet::new();
+            let mut members_ref: std::collections::HashMap<
+                (EdgeId, &str),
+                std::collections::HashSet<VertexId>,
+            > = std::collections::HashMap::new();
             let mut hes: Vec<EdgeId> = Vec::new();
             let mut rng = Lcg(0xD08_0000 + round as u64);
             for commit in 0..12 {
@@ -3996,8 +5173,14 @@ mod tests {
             let h = snap.hyper("h").unwrap();
             let nlevels_s = s.levels().len();
             let nlevels_h: usize = HROLES.iter().map(|r| h.role_levels(r).unwrap().len()).sum();
-            assert!(nlevels_s >= 2, "policy {policy:?} left {nlevels_s} structural levels; need several");
-            assert!(s.levels().iter().any(|l| l.tomb_nnz() > 0), "need at least one tombstone-carrying level");
+            assert!(
+                nlevels_s >= 2,
+                "policy {policy:?} left {nlevels_s} structural levels; need several"
+            );
+            assert!(
+                s.levels().iter().any(|l| l.tomb_nnz() > 0),
+                "need at least one tombstone-carrying level"
+            );
             for l in s.levels() {
                 assert!(!l.transpose_built());
             }
@@ -4008,8 +5191,14 @@ mod tests {
             let barrier = Arc::new(Barrier::new(readers + 3));
             let mut handles = Vec::new();
             for t in 0..readers {
-                let (snap, barrier, ids, edges_ref, members_ref, hes) =
-                    (Arc::clone(&snap), Arc::clone(&barrier), ids.clone(), edges_ref.clone(), members_ref.clone(), hes.clone());
+                let (snap, barrier, ids, edges_ref, members_ref, hes) = (
+                    Arc::clone(&snap),
+                    Arc::clone(&barrier),
+                    ids.clone(),
+                    edges_ref.clone(),
+                    members_ref.clone(),
+                    hes.clone(),
+                );
                 handles.push(thread::spawn(move || {
                     barrier.wait();
                     let verts = snap.vertex_allocator();
@@ -4022,14 +5211,23 @@ mod tests {
                         let v = ids[(k + t * 7) % ids.len()];
                         let mut got = s.neighbours_in(verts, v).unwrap();
                         got.sort();
-                        assert_eq!(got, ref_in(&edges_ref, v), "thread {t}: neighbours_in({v:?})");
+                        assert_eq!(
+                            got,
+                            ref_in(&edges_ref, v),
+                            "thread {t}: neighbours_in({v:?})"
+                        );
                         assert_eq!(s.degree_in(verts, v).unwrap() as usize, got.len());
                     }
                     for &e in &hes {
                         for role in HROLES {
                             let mut got = h.members(verts, edges, e, role).unwrap();
                             got.sort();
-                            let mut exp: Vec<VertexId> = members_ref.get(&(e, role)).cloned().unwrap_or_default().into_iter().collect();
+                            let mut exp: Vec<VertexId> = members_ref
+                                .get(&(e, role))
+                                .cloned()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .collect();
                             exp.sort();
                             assert_eq!(got, exp, "thread {t}: members({e:?}, {role})");
                         }
@@ -4037,14 +5235,25 @@ mod tests {
                 }));
             }
             for t in 0..2 {
-                let (snap, barrier, ids, edges_ref) = (Arc::clone(&snap), Arc::clone(&barrier), ids.clone(), edges_ref.clone());
+                let (snap, barrier, ids, edges_ref) = (
+                    Arc::clone(&snap),
+                    Arc::clone(&barrier),
+                    ids.clone(),
+                    edges_ref.clone(),
+                );
                 handles.push(thread::spawn(move || {
                     barrier.wait();
                     let verts = snap.vertex_allocator();
                     let s = snap.structural("s").unwrap();
                     for k in 0..400 {
-                        let (x, y) = (ids[(k * 13 + t) % ids.len()], ids[(k * 29 + 3 * t) % ids.len()]);
-                        assert_eq!(s.has_edge(verts, x, y).unwrap(), edges_ref.contains(&(x, y)));
+                        let (x, y) = (
+                            ids[(k * 13 + t) % ids.len()],
+                            ids[(k * 29 + 3 * t) % ids.len()],
+                        );
+                        assert_eq!(
+                            s.has_edge(verts, x, y).unwrap(),
+                            edges_ref.contains(&(x, y))
+                        );
                     }
                 }));
             }
@@ -4059,7 +5268,8 @@ mod tests {
                         db.commit(|w| {
                             let verts = w.vertex_allocator().clone();
                             let s = w.structural_mut("s").unwrap();
-                            s.add_edge(&verts, ids[k], ids[(k * 5 + 1) % ids.len()]).unwrap();
+                            s.add_edge(&verts, ids[k], ids[(k * 5 + 1) % ids.len()])
+                                .unwrap();
                             // A column read inside the writer's closure too (the working
                             // form's base transposes, built or being built by the readers).
                             let _ = s.neighbours_in(&verts, ids[(k * 3) % ids.len()]).unwrap();
@@ -4077,8 +5287,21 @@ mod tests {
             let pinned = writer.join().expect("writer panicked");
             // Every level the readers read in the column direction has a transpose ...
             let built: u64 = s.levels().iter().filter(|l| l.transpose_built()).count() as u64
-                + HROLES.iter().map(|r| h.role_levels(r).unwrap().iter().filter(|l| l.transpose_built()).count() as u64).sum::<u64>();
-            assert_eq!(built as usize, nlevels_s + nlevels_h, "every level read in the column direction has a transpose");
+                + HROLES
+                    .iter()
+                    .map(|r| {
+                        h.role_levels(r)
+                            .unwrap()
+                            .iter()
+                            .filter(|l| l.transpose_built())
+                            .count() as u64
+                    })
+                    .sum::<u64>();
+            assert_eq!(
+                built as usize,
+                nlevels_s + nlevels_h,
+                "every level read in the column direction has a transpose"
+            );
             // ... and no level -- across the reader snapshot and every writer snapshot, by
             // `Arc` identity -- ran its build more than once.
             let mut all_levels: Vec<Arc<crate::level::Level<bool>>> = s.levels().to_vec();
@@ -4088,18 +5311,35 @@ mod tests {
             for p in &pinned {
                 all_levels.extend(p.structural("s").unwrap().levels().iter().cloned());
                 for r in HROLES {
-                    all_levels.extend(p.hyper("h").unwrap().role_levels(r).unwrap().iter().cloned());
+                    all_levels.extend(
+                        p.hyper("h")
+                            .unwrap()
+                            .role_levels(r)
+                            .unwrap()
+                            .iter()
+                            .cloned(),
+                    );
                 }
             }
             all_levels.sort_by_key(|l| Arc::as_ptr(l) as usize);
             all_levels.dedup_by(|x, y| Arc::ptr_eq(x, y));
             let distinct_built = all_levels.iter().filter(|l| l.transpose_built()).count() as u64;
-            let builds: u64 = all_levels.iter().map(|l| l.transpose_build_count() as u64).sum();
+            let builds: u64 = all_levels
+                .iter()
+                .map(|l| l.transpose_build_count() as u64)
+                .sum();
             for l in &all_levels {
-                assert!(l.transpose_build_count() <= 1, "policy {policy:?}: a level was built {} times", l.transpose_build_count());
+                assert!(
+                    l.transpose_build_count() <= 1,
+                    "policy {policy:?}: a level was built {} times",
+                    l.transpose_build_count()
+                );
                 assert_eq!(l.transpose_build_count() == 1, l.transpose_built());
             }
-            assert_eq!(builds, distinct_built, "policy {policy:?}: {builds} builds for {distinct_built} built levels");
+            assert_eq!(
+                builds, distinct_built,
+                "policy {policy:?}: {builds} builds for {distinct_built} built levels"
+            );
             assert!(builds >= built);
             println!("[d08/concurrent] policy {policy:?}: {distinct_built} distinct levels built once each across {} snapshots ({builds} builds)", pinned.len() + 1);
         }
@@ -4114,15 +5354,28 @@ mod tests {
     /// (`println!`); asserts only that the transposed path is not slower than `mxv`.
     #[test]
     fn timing_d08_transpose_column_reads_before_after_and_build_cost() {
-        let edges: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() { 1_000_000 } else { 100_000 };
+        let edges: u64 = if std::env::var_os("NODUS_TIMING_LARGE").is_some() {
+            1_000_000
+        } else {
+            100_000
+        };
         let vertices: u64 = (edges / 10).max(1024);
-        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
         const SAMPLE: usize = 200;
         let avg = |t: std::time::Duration| t / SAMPLE as u32;
-        let ratio = |before: std::time::Duration, after: std::time::Duration| before.as_secs_f64() / after.as_secs_f64().max(1e-12);
+        let ratio = |before: std::time::Duration, after: std::time::Duration| {
+            before.as_secs_f64() / after.as_secs_f64().max(1e-12)
+        };
 
         // ---- Structural: 1 level, then 5 ----
-        let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 });
+        let db = Database::with_policy(CompactionPolicy::SizeTiered {
+            fanout: 1,
+            min_levels: 8,
+        });
         let ctx = Context::new();
         let mut ids = Vec::with_capacity(vertices as usize);
         db.commit(|w| {
@@ -4135,7 +5388,14 @@ mod tests {
             let mut rng = Lcg(0xD08_7177);
             let mut n = 0u64;
             while n < edges {
-                if rel.add_edge(&verts, ids[rng.below(vertices as usize)], ids[rng.below(vertices as usize)]).unwrap() {
+                if rel
+                    .add_edge(
+                        &verts,
+                        ids[rng.below(vertices as usize)],
+                        ids[rng.below(vertices as usize)],
+                    )
+                    .unwrap()
+                {
                     n += 1;
                 }
             }
@@ -4172,7 +5432,9 @@ mod tests {
             let t = std::time::Instant::now();
             let mut sum = 0usize;
             for k in 0..SAMPLE {
-                sum += crate::level::levels_col_mxv(rel.levels(), vidx(k)).unwrap().len();
+                sum += crate::level::levels_col_mxv(rel.levels(), vidx(k))
+                    .unwrap()
+                    .len();
             }
             let before = avg(t.elapsed());
             // Build cost: the Rust sort alone, then the first real column read.
@@ -4183,7 +5445,9 @@ mod tests {
             drop(csr);
             // At 5 levels the big level is the same `Arc` as at 1 level (already built by
             // the reads above); only the four new small levels are un-built here.
-            assert!(rel.levels()[..target - 1].iter().all(|l| !l.transpose_built()));
+            assert!(rel.levels()[..target - 1]
+                .iter()
+                .all(|l| !l.transpose_built()));
             assert_eq!(big.transpose_built(), target == 5);
             let t = std::time::Instant::now();
             let first = rel.neighbours_in(verts, ids[0]).unwrap().len();
@@ -4192,10 +5456,16 @@ mod tests {
             let t = std::time::Instant::now();
             let mut sum2 = 0usize;
             for k in 0..SAMPLE {
-                sum2 += rel.neighbours_in(verts, ids[k * 37 % ids.len()]).unwrap().len();
+                sum2 += rel
+                    .neighbours_in(verts, ids[k * 37 % ids.len()])
+                    .unwrap()
+                    .len();
             }
             let after = avg(t.elapsed());
-            assert_eq!(sum, sum2, "mxv path and transpose path must agree on every sampled column");
+            assert_eq!(
+                sum, sum2,
+                "mxv path and transpose path must agree on every sampled column"
+            );
             let (bytes, tbytes): (usize, usize) = (
                 rel.levels().iter().map(|l| l.arena_bytes()).sum(),
                 rel.levels().iter().map(|l| l.transpose_bytes()).sum(),
@@ -4212,7 +5482,10 @@ mod tests {
         }
 
         // ---- Hyper: two roles, `members` at 1 level then 5 ----
-        let db = Database::with_policy(CompactionPolicy::SizeTiered { fanout: 1, min_levels: 8 });
+        let db = Database::with_policy(CompactionPolicy::SizeTiered {
+            fanout: 1,
+            min_levels: 8,
+        });
         let hyperedges: u64 = (edges / 10).max(16);
         let mut hes = Vec::with_capacity(hyperedges as usize);
         let mut vids = Vec::with_capacity(vertices as usize);
@@ -4232,7 +5505,10 @@ mod tests {
             while m < edges {
                 let e = hes[rng.below(hyperedges as usize)];
                 let v = vids[rng.below(vertices as usize)];
-                if rel.add_member(&verts, &e_alloc, e, HROLES[rng.below(2)], v).unwrap() {
+                if rel
+                    .add_member(&verts, &e_alloc, e, HROLES[rng.below(2)], v)
+                    .unwrap()
+                {
                     m += 1;
                 }
             }
@@ -4251,7 +5527,10 @@ mod tests {
                         let e_alloc = w.edge_allocator().clone();
                         let rel = w.hyper_mut("big").unwrap();
                         let mut j = 1 + k * 3;
-                        while !rel.add_member(&verts, &e_alloc, hes[0], "buyer", vids[j]).unwrap() {
+                        while !rel
+                            .add_member(&verts, &e_alloc, hes[0], "buyer", vids[j])
+                            .unwrap()
+                        {
                             j += 1;
                         }
                         Ok(())
@@ -4279,7 +5558,10 @@ mod tests {
             let t = std::time::Instant::now();
             let mut sum2 = 0usize;
             for k in 0..SAMPLE {
-                sum2 += rel.members(verts, e_alloc, hes[k * 37 % hes.len()], "buyer").unwrap().len();
+                sum2 += rel
+                    .members(verts, e_alloc, hes[k * 37 % hes.len()], "buyer")
+                    .unwrap()
+                    .len();
             }
             let after = avg(t.elapsed());
             assert_eq!(sum, sum2);
@@ -4297,8 +5579,15 @@ mod tests {
         for l in structural_lines.iter().chain(hyper_lines.iter()) {
             println!("{l}");
         }
-        for (b, a) in in_before.iter().zip(&in_after).chain(mem_before.iter().zip(&mem_after)) {
-            assert!(a <= b, "the transposed-level read ({a:?}) must not be slower than the mxv path ({b:?})");
+        for (b, a) in in_before
+            .iter()
+            .zip(&in_after)
+            .chain(mem_before.iter().zip(&mem_after))
+        {
+            assert!(
+                a <= b,
+                "the transposed-level read ({a:?}) must not be slower than the mxv path ({b:?})"
+            );
         }
     }
 }

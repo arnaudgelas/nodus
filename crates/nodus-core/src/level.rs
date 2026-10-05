@@ -174,7 +174,10 @@ impl<V: LevelValue> std::fmt::Debug for Level<V> {
             .field("nrows", &self.nrows)
             .field("ncols", &self.ncols)
             .field("adds_nnz", &self.adds.arena().nvals())
-            .field("tombstones_nnz", &self.tombstones.as_ref().map(|t| t.arena().nvals()))
+            .field(
+                "tombstones_nnz",
+                &self.tombstones.as_ref().map(|t| t.arena().nvals()),
+            )
             .field("transpose_built", &self.transpose.get().is_some())
             .finish()
     }
@@ -182,7 +185,13 @@ impl<V: LevelValue> std::fmt::Debug for Level<V> {
 
 impl Level<bool> {
     /// Loads one tombstone-free BOOL checkpoint image without expanding CSR entries.
-    pub fn from_bool_csr(nrows: u64, ncols: u64, ap: &[u64], ai: &[u64], epoch: u64) -> Result<Level<bool>> {
+    pub fn from_bool_csr(
+        nrows: u64,
+        ncols: u64,
+        ap: &[u64],
+        ai: &[u64],
+        epoch: u64,
+    ) -> Result<Level<bool>> {
         Level::from_arenas(LevelArenas {
             adds: CsrArena::<bool>::from_csr(nrows, ncols, ap, ai, &[true], true)?,
             tombstones: None,
@@ -196,8 +205,19 @@ impl Level<bool> {
 impl Level<bool> {
     /// Adopts an already-built, validated iso BOOL arena (see `graphblas::container::
     /// CsrArenaBuilder`) as one tombstone-free level: no copy of the arrays.
-    pub fn from_bool_arena(nrows: u64, ncols: u64, adds: CsrArena<bool>, epoch: u64) -> Result<Level<bool>> {
-        Level::from_arenas(LevelArenas { adds, tombstones: None, epoch, nrows, ncols })
+    pub fn from_bool_arena(
+        nrows: u64,
+        ncols: u64,
+        adds: CsrArena<bool>,
+        epoch: u64,
+    ) -> Result<Level<bool>> {
+        Level::from_arenas(LevelArenas {
+            adds,
+            tombstones: None,
+            epoch,
+            nrows,
+            ncols,
+        })
     }
 }
 
@@ -294,7 +314,14 @@ impl<V: LevelValue> Level<V> {
         let tombstones = if csr.tomb_ai.is_empty() {
             None
         } else {
-            Some(CsrArena::<bool>::from_csr(nrows, ncols, &csr.tomb_ap, &csr.tomb_ai, &[true], true)?)
+            Some(CsrArena::<bool>::from_csr(
+                nrows,
+                ncols,
+                &csr.tomb_ap,
+                &csr.tomb_ai,
+                &[true],
+                true,
+            )?)
         };
         Ok(LevelArenas {
             adds,
@@ -389,7 +416,10 @@ impl<V: LevelValue> Level<V> {
         if let Some(t) = self.transpose.get() {
             return Ok(t);
         }
-        let _building = self.transpose_build.lock().expect("transpose build mutex poisoned");
+        let _building = self
+            .transpose_build
+            .lock()
+            .expect("transpose build mutex poisoned");
         if let Some(t) = self.transpose.get() {
             return Ok(t);
         }
@@ -398,9 +428,7 @@ impl<V: LevelValue> Level<V> {
         let csr = self.transpose_csr();
         let arenas = Level::arenas_from_csr(&csr)?;
         // The O(1) container load(s), nothing else.
-        let level = {
-            Level::from_arenas(arenas)?
-        };
+        let level = { Level::from_arenas(arenas)? };
         self.transpose_builds.fetch_add(1, Ordering::Relaxed);
         // `set` cannot fail: the build mutex is held and the cache was empty under it.
         let _ = self.transpose.set(Arc::new(level));
@@ -410,7 +438,8 @@ impl<V: LevelValue> Level<V> {
     /// The transpose of this level as a Rust CSR (`ncols x nrows`), adds and tombstones,
     /// via [`transpose_csr`]. Pure Rust, no FFI. Public for tests/tooling.
     pub fn transpose_csr(&self) -> LevelCsr<V> {
-        let (adds_ap, adds_ai, adds_ax) = transpose_csr(&RowSource::Arena(self.adds.arena()), self.ncols);
+        let (adds_ap, adds_ai, adds_ax) =
+            transpose_csr(&RowSource::Arena(self.adds.arena()), self.ncols);
         let (tomb_ap, tomb_ai, _) = match &self.tombstones {
             Some(t) => transpose_csr(&RowSource::Arena(t.arena()), self.ncols),
             None => transpose_csr(&RowSource::<bool>::EMPTY, self.ncols),
@@ -436,7 +465,10 @@ impl<V: LevelValue> Level<V> {
         }
         fn matrix_bytes<T: GraphBlasType>(m: &PublishedMatrix<T>) -> usize {
             let a = m.arena();
-            index_bytes(a.ap()) + a.ah().map_or(0, index_bytes) + index_bytes(a.ai()) + std::mem::size_of_val(a.ax())
+            index_bytes(a.ap())
+                + a.ah().map_or(0, index_bytes)
+                + index_bytes(a.ai())
+                + std::mem::size_of_val(a.ax())
         }
         matrix_bytes(&self.adds) + self.tombstones.as_ref().map_or(0, matrix_bytes)
     }
@@ -454,7 +486,10 @@ impl<V: LevelValue> Level<V> {
 /// source is walked in increasing row order and its columns are sorted within a row -- so
 /// the result is directly loadable as a non-jumbled sparse arena. O(nnz + ncols): two passes
 /// over the source (count, then place) and one over a permutation for the values.
-pub fn transpose_csr<V: LevelValue>(src: &RowSource<'_, V>, ncols: u64) -> (Vec<u64>, Vec<u64>, Vec<V>) {
+pub fn transpose_csr<V: LevelValue>(
+    src: &RowSource<'_, V>,
+    ncols: u64,
+) -> (Vec<u64>, Vec<u64>, Vec<V>) {
     let ncols = ncols as usize;
     let mut ap = vec![0u64; ncols + 1];
     src.for_each_entry(|_, k| ap[src.col(k) as usize + 1] += 1);
@@ -470,7 +505,11 @@ pub fn transpose_csr<V: LevelValue>(src: &RowSource<'_, V>, ncols: u64) -> (Vec<
         ai[pos] = r;
         perm[pos] = k;
     });
-    let ax: Vec<V> = if V::ISO { Vec::new() } else { perm.iter().map(|&k| src.val(k)).collect() };
+    let ax: Vec<V> = if V::ISO {
+        Vec::new()
+    } else {
+        perm.iter().map(|&k| src.val(k)).collect()
+    };
     (ap, ai, ax)
 }
 
@@ -529,8 +568,14 @@ impl<V: LevelValue> LevelCsr<V> {
         let mut tomb_ai = Vec::new();
         let mut last: Option<(u64, u64)> = None;
         for ((r, c), write) in writes {
-            debug_assert!(last.is_none_or(|l| l < (r, c)), "writes must be sorted and unique");
-            debug_assert!(r < nrows && c < ncols, "write ({r},{c}) out of range for {nrows}x{ncols}");
+            debug_assert!(
+                last.is_none_or(|l| l < (r, c)),
+                "writes must be sorted and unique"
+            );
+            debug_assert!(
+                r < nrows && c < ncols,
+                "write ({r},{c}) out of range for {nrows}x{ncols}"
+            );
             last = Some((r, c));
             match write {
                 Some(v) => {
@@ -1057,17 +1102,29 @@ pub fn levels_row<V: LevelValue>(levels: &[Arc<Level<V>>], r: u64) -> Vec<u64> {
 
 /// [`levels_row`] over borrowed levels, newest first (what [`levels_col`] runs over the
 /// transposed levels without materialising a second `Vec<Arc<_>>`).
-fn levels_row_refs<'a, V: LevelValue>(levels: impl IntoIterator<Item = &'a Level<V>>, r: u64) -> Vec<u64> {
+fn levels_row_refs<'a, V: LevelValue>(
+    levels: impl IntoIterator<Item = &'a Level<V>>,
+    r: u64,
+) -> Vec<u64> {
     let inputs: Vec<LevelInput<'_, V>> = levels.into_iter().map(LevelInput::from_level).collect();
     if inputs.len() == 1 && matches!(inputs[0].tombstones, RowSource::Rust { ai: &[], .. }) {
         return inputs[0].adds.row(r);
     }
     let mut add_cur: Vec<(usize, usize)> = inputs.iter().map(|i| i.adds.row_range(r)).collect();
-    let mut tomb_cur: Vec<(usize, usize)> = inputs.iter().map(|i| i.tombstones.row_range(r)).collect();
+    let mut tomb_cur: Vec<(usize, usize)> =
+        inputs.iter().map(|i| i.tombstones.row_range(r)).collect();
     let mut cols = Vec::new();
     let mut vals = Vec::new();
     let mut tombs = Vec::new();
-    merge_row(&inputs, &mut add_cur, &mut tomb_cur, false, &mut cols, &mut vals, &mut tombs);
+    merge_row(
+        &inputs,
+        &mut add_cur,
+        &mut tomb_cur,
+        false,
+        &mut cols,
+        &mut vals,
+        &mut tombs,
+    );
     cols
 }
 
@@ -1137,7 +1194,11 @@ pub fn levels_col_mxv(levels: &[Arc<Level<bool>>], c: u64) -> Result<Vec<u64>> {
 /// one tombstone-free level this is a plain walk of its arena. Used where a *complete* image
 /// of the relation is needed -- the checkpoint writer (a checkpoint is a full compaction)
 /// and read-side operators that need one matrix (`nodus-algo`'s matrix-form co-membership).
-pub fn levels_entries<V: LevelValue>(levels: &[Arc<Level<V>>], nrows: u64, ncols: u64) -> Vec<(u64, u64)> {
+pub fn levels_entries<V: LevelValue>(
+    levels: &[Arc<Level<V>>],
+    nrows: u64,
+    ncols: u64,
+) -> Vec<(u64, u64)> {
     if levels.len() == 1 && levels[0].tombstones.is_none() {
         return RowSource::Arena(levels[0].adds.arena()).pairs(levels[0].nrows);
     }
@@ -1236,7 +1297,10 @@ impl CompactionPolicy {
     /// which is exactly the shape guardrail 2 forbids.
     pub fn size_tiered(fanout: u64, min_levels: usize) -> Self {
         assert!(fanout >= 1, "SizeTiered: fanout must be >= 1");
-        assert!(min_levels >= 2, "SizeTiered: min_levels must be >= 2 (a level never triggers a merge by itself)");
+        assert!(
+            min_levels >= 2,
+            "SizeTiered: min_levels must be >= 2 (a level never triggers a merge by itself)"
+        );
         CompactionPolicy::SizeTiered { fanout, min_levels }
     }
 
@@ -1254,7 +1318,11 @@ impl CompactionPolicy {
     /// is nothing cheap to merge and the commit proceeds without a merge; the list is allowed
     /// to exceed `max_levels` for as long as the compactor holds its inputs. With
     /// `frozen_tail == 0` this is exactly [`Self::next_merge`].
-    pub fn next_merge_frozen(&self, sizes: &[u64], frozen_tail: usize) -> Option<std::ops::Range<usize>> {
+    pub fn next_merge_frozen(
+        &self,
+        sizes: &[u64],
+        frozen_tail: usize,
+    ) -> Option<std::ops::Range<usize>> {
         match *self {
             CompactionPolicy::Deferred { max_levels } if frozen_tail > 0 => {
                 let free = sizes.len().saturating_sub(frozen_tail);
@@ -1454,7 +1522,10 @@ impl<V: LevelValue> WorkingLevels<V> {
     /// resized (guardrail 5) -- base levels stay at theirs and remain valid because every
     /// index they hold is below the new dimensions. Dimensions never shrink.
     pub fn set_dims(&mut self, nrows: u64, ncols: u64) {
-        debug_assert!(nrows >= self.nrows && ncols >= self.ncols, "dimensions only grow");
+        debug_assert!(
+            nrows >= self.nrows && ncols >= self.ncols,
+            "dimensions only grow"
+        );
         self.nrows = nrows;
         self.ncols = ncols;
     }
@@ -1593,7 +1664,9 @@ impl<V: LevelValue> WorkingLevels<V> {
             // one empty level, as it always has).
             let reusable = match policy {
                 CompactionPolicy::EveryCommit => {
-                    self.base.len() == 1 && self.base[0].nrows == self.nrows && self.base[0].ncols == self.ncols
+                    self.base.len() == 1
+                        && self.base[0].nrows == self.nrows
+                        && self.base[0].ncols == self.ncols
                 }
                 CompactionPolicy::SizeTiered { .. } | CompactionPolicy::Deferred { .. } => true,
             };
@@ -1621,7 +1694,10 @@ impl<V: LevelValue> WorkingLevels<V> {
         // The oldest levels a background compactor is merging right now stay out of any
         // foreground merge (Deferred backpressure only; see `next_merge_frozen`).
         let frozen_tail = if matches!(policy, CompactionPolicy::Deferred { .. }) {
-            list.iter().rev().take_while(|p| matches!(p, Pending::Published(l) if l.is_pinned())).count()
+            list.iter()
+                .rev()
+                .take_while(|p| matches!(p, Pending::Published(l) if l.is_pinned()))
+                .count()
         } else {
             0
         };
@@ -1632,10 +1708,14 @@ impl<V: LevelValue> WorkingLevels<V> {
             };
             let older_levels_remain = run.end < list.len();
             let merged = {
-                let inputs: Vec<LevelInput<'_, V>> = list[run.clone()].iter().map(Pending::input).collect();
+                let inputs: Vec<LevelInput<'_, V>> =
+                    list[run.clone()].iter().map(Pending::input).collect();
                 merge_levels(&inputs, self.nrows, self.ncols, epoch, older_levels_remain)
             };
-            debug_assert!(older_levels_remain || merged.tomb_nnz() == 0, "full compaction leaves no tombstones");
+            debug_assert!(
+                older_levels_remain || merged.tomb_nnz() == 0,
+                "full compaction leaves no tombstones"
+            );
             stats.compactions += 1;
             stats.merged_nnz += merged.adds_nnz() as u64;
             // The run's inputs are dropped here (Rust CSRs freed; published levels only lose
@@ -1673,7 +1753,10 @@ impl<V: LevelValue> WorkingLevels<V> {
             levels
         };
 
-        Ok(PublishedLevels { levels, merged: true })
+        Ok(PublishedLevels {
+            levels,
+            merged: true,
+        })
     }
 }
 
@@ -1732,13 +1815,21 @@ pub fn plan_level_merges<V: LevelValue>(
         let inputs: Vec<Arc<Level<V>>> = list[run.clone()].to_vec();
         let epoch = inputs.iter().map(|l| l.epoch()).max().unwrap_or(0);
         let csr = {
-            let views: Vec<LevelInput<'_, V>> = inputs.iter().map(|l| LevelInput::from_level(l)).collect();
+            let views: Vec<LevelInput<'_, V>> =
+                inputs.iter().map(|l| LevelInput::from_level(l)).collect();
             merge_levels(&views, nrows, ncols, epoch, older_levels_remain)
         };
-        debug_assert!(older_levels_remain || csr.tomb_nnz() == 0, "full compaction leaves no tombstones");
+        debug_assert!(
+            older_levels_remain || csr.tomb_nnz() == 0,
+            "full compaction leaves no tombstones"
+        );
         let merged = Arc::new(Level::from_arenas(Level::arenas_from_csr(&csr)?)?);
         list.splice(run, std::iter::once(Arc::clone(&merged)));
-        out.push(LevelMerge { inputs, older_levels_remain, merged });
+        out.push(LevelMerge {
+            inputs,
+            older_levels_remain,
+            merged,
+        });
     }
     Ok(out)
 }
@@ -1768,7 +1859,12 @@ pub fn apply_level_merges<V: LevelValue>(
         let pos = if list.len() < n {
             None
         } else {
-            (0..=list.len() - n).find(|&i| list[i..i + n].iter().zip(&m.inputs).all(|(a, b)| Arc::ptr_eq(a, b)))
+            (0..=list.len() - n).find(|&i| {
+                list[i..i + n]
+                    .iter()
+                    .zip(&m.inputs)
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+            })
         };
         match pos {
             Some(i) if (i + n < list.len()) == m.older_levels_remain => {
@@ -1778,7 +1874,11 @@ pub fn apply_level_merges<V: LevelValue>(
             _ => stale += 1,
         }
     }
-    (applied > 0).then_some(AppliedMerges { levels: list, applied, stale })
+    (applied > 0).then_some(AppliedMerges {
+        levels: list,
+        applied,
+        stale,
+    })
 }
 
 /// Smallest batch for which [`WorkingLevels::import_sorted_adds`] builds a level directly
@@ -1803,12 +1903,16 @@ impl WorkingLevels<bool> {
     /// is accumulated into an existing matrix). With pending writes, or a small batch into a
     /// non-empty relation, it falls back to per-entry recording.
     pub fn import_sorted_adds(&mut self, pairs: &[(u64, u64)]) -> Result<usize> {
-        debug_assert!(pairs.windows(2).all(|w| w[0] < w[1]), "batch must be sorted and deduplicated");
+        debug_assert!(
+            pairs.windows(2).all(|w| w[0] < w[1]),
+            "batch must be sorted and deduplicated"
+        );
         assert!(
             pairs.iter().all(|&(r, c)| r < self.nrows && c < self.ncols),
             "import batch outside the list's dimensions"
         );
-        let direct = self.writes.is_empty() && (self.base.is_empty() || pairs.len() >= DIRECT_IMPORT_MIN);
+        let direct =
+            self.writes.is_empty() && (self.base.is_empty() || pairs.len() >= DIRECT_IMPORT_MIN);
         if !direct {
             let mut added = 0;
             for &(r, c) in pairs {
@@ -1822,7 +1926,13 @@ impl WorkingLevels<bool> {
         let fresh: std::borrow::Cow<'_, [(u64, u64)]> = if self.base.is_empty() {
             std::borrow::Cow::Borrowed(pairs)
         } else {
-            std::borrow::Cow::Owned(pairs.iter().copied().filter(|&(r, c)| !levels_contain(&self.base, r, c)).collect())
+            std::borrow::Cow::Owned(
+                pairs
+                    .iter()
+                    .copied()
+                    .filter(|&(r, c)| !levels_contain(&self.base, r, c))
+                    .collect(),
+            )
         };
         if fresh.is_empty() {
             return Ok(0);
@@ -1859,7 +1969,12 @@ impl WorkingLevels<bool> {
 
 /// Row `r` of a published BOOL matrix, as column indices, via `vxm` with a one-hot vector
 /// over the `LOR_LAND_BOOL` semiring. No lock is required.
-pub fn published_row(matrix: &PublishedMatrix<bool>, nrows: u64, ncols: u64, r: u64) -> Result<Vec<u64>> {
+pub fn published_row(
+    matrix: &PublishedMatrix<bool>,
+    nrows: u64,
+    ncols: u64,
+    r: u64,
+) -> Result<Vec<u64>> {
     let ctx = Context::new();
     let mut u = Vector::<bool>::new(&ctx, nrows)?;
     u.set_element(r, true)?;
@@ -1875,7 +1990,12 @@ pub fn published_row(matrix: &PublishedMatrix<bool>, nrows: u64, ncols: u64, r: 
 
 /// Column `c` of a published BOOL matrix, as row indices, via `mxv` with a one-hot vector
 /// over the `LOR_LAND_BOOL` semiring. No lock is required.
-pub fn published_column(matrix: &PublishedMatrix<bool>, nrows: u64, ncols: u64, c: u64) -> Result<Vec<u64>> {
+pub fn published_column(
+    matrix: &PublishedMatrix<bool>,
+    nrows: u64,
+    ncols: u64,
+    c: u64,
+) -> Result<Vec<u64>> {
     let ctx = Context::new();
     let mut u = Vector::<bool>::new(&ctx, ncols)?;
     u.set_element(c, true)?;
@@ -1900,7 +2020,10 @@ mod tests {
             writes.insert(p, Some(true));
         }
         for &p in dels {
-            assert!(writes.insert(p, None).is_none(), "test fixture: pair both added and deleted");
+            assert!(
+                writes.insert(p, None).is_none(),
+                "test fixture: pair both added and deleted"
+            );
         }
         LevelCsr::from_sorted_writes(dim, dim, epoch, writes)
     }
@@ -1910,7 +2033,10 @@ mod tests {
         let l = csr(4, 1, &[(0, 1), (0, 3), (2, 0)], &[(1, 1), (3, 2)]);
         assert_eq!(l.adds_ap, vec![0, 2, 2, 3, 3]);
         assert_eq!(l.adds_ai, vec![1, 3, 0]);
-        assert!(l.adds_ax.is_empty(), "bool levels are iso: no per-entry values");
+        assert!(
+            l.adds_ax.is_empty(),
+            "bool levels are iso: no per-entry values"
+        );
         assert_eq!(l.tomb_ap, vec![0, 0, 1, 1, 2]);
         assert_eq!(l.tomb_ai, vec![1, 2]);
         assert_eq!(l.adds_pairs(), vec![(0, 1), (0, 3), (2, 0)]);
@@ -1921,9 +2047,19 @@ mod tests {
     fn merge_newest_tombstone_shadows_older_add_and_is_dropped_on_full_compaction() {
         let old = csr(4, 1, &[(0, 1), (0, 3), (2, 0), (3, 3)], &[]);
         let new = csr(4, 2, &[(0, 2), (1, 1)], &[(0, 3), (3, 3)]);
-        let merged = merge_levels(&[LevelInput::from_csr(&new), LevelInput::from_csr(&old)], 4, 4, 2, false);
+        let merged = merge_levels(
+            &[LevelInput::from_csr(&new), LevelInput::from_csr(&old)],
+            4,
+            4,
+            2,
+            false,
+        );
         assert_eq!(merged.adds_pairs(), vec![(0, 1), (0, 2), (1, 1), (2, 0)]);
-        assert_eq!(merged.tomb_nnz(), 0, "full compaction drops every tombstone");
+        assert_eq!(
+            merged.tomb_nnz(),
+            0,
+            "full compaction drops every tombstone"
+        );
         assert_eq!(merged.epoch, 2);
     }
 
@@ -1931,7 +2067,13 @@ mod tests {
     fn merge_keeps_tombstones_while_older_levels_remain() {
         let old = csr(4, 1, &[(0, 1)], &[]);
         let new = csr(4, 2, &[], &[(0, 1), (2, 2)]);
-        let merged = merge_levels(&[LevelInput::from_csr(&new), LevelInput::from_csr(&old)], 4, 4, 2, true);
+        let merged = merge_levels(
+            &[LevelInput::from_csr(&new), LevelInput::from_csr(&old)],
+            4,
+            4,
+            2,
+            true,
+        );
         assert_eq!(merged.adds_nnz(), 0);
         // Both tombstones survive: (0,1) because an even-older level might hold it, (2,2)
         // likewise -- the merge cannot know, so the standard LSM rule keeps them.
@@ -1944,7 +2086,11 @@ mod tests {
         let mid = csr(4, 2, &[], &[(1, 2)]);
         let newest = csr(4, 3, &[(1, 2)], &[]);
         let merged = merge_levels(
-            &[LevelInput::from_csr(&newest), LevelInput::from_csr(&mid), LevelInput::from_csr(&oldest)],
+            &[
+                LevelInput::from_csr(&newest),
+                LevelInput::from_csr(&mid),
+                LevelInput::from_csr(&oldest),
+            ],
             4,
             4,
             3,
@@ -1957,7 +2103,13 @@ mod tests {
     fn merge_grows_dimension_without_touching_inputs() {
         let old = csr(4, 1, &[(3, 3)], &[]);
         let new = csr(8, 2, &[(7, 0)], &[]);
-        let merged = merge_levels(&[LevelInput::from_csr(&new), LevelInput::from_csr(&old)], 8, 8, 2, false);
+        let merged = merge_levels(
+            &[LevelInput::from_csr(&new), LevelInput::from_csr(&old)],
+            8,
+            8,
+            2,
+            false,
+        );
         assert_eq!(merged.nrows, 8);
         assert_eq!(merged.adds_ap.len(), 9);
         assert_eq!(merged.adds_pairs(), vec![(3, 3), (7, 0)]);
@@ -1976,7 +2128,13 @@ mod tests {
         w.insert((7, 5), Some(true));
         w.insert((3, 0), None);
         let new = LevelCsr::from_sorted_writes(8, 6, 2, w);
-        let merged = merge_levels(&[LevelInput::from_csr(&new), LevelInput::from_csr(&old)], 8, 6, 2, false);
+        let merged = merge_levels(
+            &[LevelInput::from_csr(&new), LevelInput::from_csr(&old)],
+            8,
+            6,
+            2,
+            false,
+        );
         assert_eq!((merged.nrows, merged.ncols), (8, 6));
         assert_eq!(merged.adds_pairs(), vec![(1, 5), (7, 5)]);
     }
@@ -1991,16 +2149,29 @@ mod tests {
         w.insert((0, 2), Some(EdgeIdRaw(20)));
         w.insert((2, 2), Some(EdgeIdRaw(30)));
         let old = LevelCsr::from_sorted_writes(4, 4, 1, w);
-        assert_eq!(old.adds_ax, vec![EdgeIdRaw(10), EdgeIdRaw(20), EdgeIdRaw(30)]);
+        assert_eq!(
+            old.adds_ax,
+            vec![EdgeIdRaw(10), EdgeIdRaw(20), EdgeIdRaw(30)]
+        );
         let mut w: BTreeMap<(u64, u64), Option<EdgeIdRaw>> = BTreeMap::new();
         w.insert((0, 1), Some(EdgeIdRaw(11))); // representative changed
         w.insert((0, 2), None); // pair deleted
         w.insert((3, 3), Some(EdgeIdRaw(40))); // new pair
         let new = LevelCsr::from_sorted_writes(4, 4, 2, w);
-        let merged = merge_levels(&[LevelInput::from_csr(&new), LevelInput::from_csr(&old)], 4, 4, 2, false);
+        let merged = merge_levels(
+            &[LevelInput::from_csr(&new), LevelInput::from_csr(&old)],
+            4,
+            4,
+            2,
+            false,
+        );
         assert_eq!(
             merged.adds_entries(),
-            vec![(0, 1, EdgeIdRaw(11)), (2, 2, EdgeIdRaw(30)), (3, 3, EdgeIdRaw(40))]
+            vec![
+                (0, 1, EdgeIdRaw(11)),
+                (2, 2, EdgeIdRaw(30)),
+                (3, 3, EdgeIdRaw(40))
+            ]
         );
         assert_eq!(merged.adds_ax.len(), merged.adds_ai.len());
         // And the same through a real published level (arena `Ax`, non-iso).
@@ -2016,7 +2187,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             self.0 >> 33
         }
     }
@@ -2045,15 +2219,21 @@ mod tests {
                 }
                 levels.push(LevelCsr::from_sorted_writes(dim, dim, epoch, writes));
             }
-            let newest_first: Vec<LevelInput<'_, bool>> = levels.iter().rev().map(LevelInput::from_csr).collect();
+            let newest_first: Vec<LevelInput<'_, bool>> =
+                levels.iter().rev().map(LevelInput::from_csr).collect();
             let merged = merge_levels(&newest_first, dim, dim, nlevels as u64, false);
-            let expected: Vec<(u64, u64)> = oracle.iter().filter(|(_, &a)| a).map(|(&p, _)| p).collect();
+            let expected: Vec<(u64, u64)> =
+                oracle.iter().filter(|(_, &a)| a).map(|(&p, _)| p).collect();
             assert_eq!(merged.adds_pairs(), expected, "seed {seed}");
             assert_eq!(merged.tomb_nnz(), 0, "seed {seed}");
 
             // With older levels remaining, every winning tombstone must be carried.
             let merged_partial = merge_levels(&newest_first, dim, dim, nlevels as u64, true);
-            let expected_tombs: Vec<(u64, u64)> = oracle.iter().filter(|(_, &a)| !a).map(|(&p, _)| p).collect();
+            let expected_tombs: Vec<(u64, u64)> = oracle
+                .iter()
+                .filter(|(_, &a)| !a)
+                .map(|(&p, _)| p)
+                .collect();
             assert_eq!(merged_partial.tomb_pairs(), expected_tombs, "seed {seed}");
             assert_eq!(merged_partial.adds_pairs(), expected, "seed {seed}");
         }
@@ -2087,14 +2267,26 @@ mod tests {
                 }
                 levels.push(LevelCsr::from_sorted_writes(dim, dim, epoch, writes));
             }
-            let published: Vec<Level<bool>> = levels.iter().map(|l| Level::from_csr(l).unwrap()).collect();
+            let published: Vec<Level<bool>> =
+                levels.iter().map(|l| Level::from_csr(l).unwrap()).collect();
             // Alternate Rust-CSR and published-arena inputs.
             let newest_first: Vec<LevelInput<'_, bool>> = (0..nlevels)
                 .rev()
-                .map(|i| if i % 2 == 0 { LevelInput::from_csr(&levels[i]) } else { LevelInput::from_level(&published[i]) })
+                .map(|i| {
+                    if i % 2 == 0 {
+                        LevelInput::from_csr(&levels[i])
+                    } else {
+                        LevelInput::from_level(&published[i])
+                    }
+                })
                 .collect();
-            let expected: Vec<(u64, u64)> = oracle.iter().filter(|(_, &a)| a).map(|(&p, _)| p).collect();
-            let expected_tombs: Vec<(u64, u64)> = oracle.iter().filter(|(_, &a)| !a).map(|(&p, _)| p).collect();
+            let expected: Vec<(u64, u64)> =
+                oracle.iter().filter(|(_, &a)| a).map(|(&p, _)| p).collect();
+            let expected_tombs: Vec<(u64, u64)> = oracle
+                .iter()
+                .filter(|(_, &a)| !a)
+                .map(|(&p, _)| p)
+                .collect();
             let full = merge_levels(&newest_first, dim, dim, 9, false);
             assert_eq!(full.adds_ap.len() as u64, dim + 1);
             assert_eq!(full.adds_pairs(), expected, "seed {seed}");
@@ -2121,7 +2313,11 @@ mod tests {
                 let mut writes: BTreeMap<(u64, u64), Option<EdgeIdRaw>> = BTreeMap::new();
                 for _ in 0..(rng.next() % 16) {
                     let p = (rng.next() % dim, rng.next() % dim);
-                    let w = if rng.next().is_multiple_of(2) { Some(EdgeIdRaw(1 + rng.next() % 1000)) } else { None };
+                    let w = if rng.next().is_multiple_of(2) {
+                        Some(EdgeIdRaw(1 + rng.next() % 1000))
+                    } else {
+                        None
+                    };
                     writes.insert(p, w);
                 }
                 for (&p, &w) in &writes {
@@ -2129,10 +2325,13 @@ mod tests {
                 }
                 levels.push(LevelCsr::from_sorted_writes(dim, dim, epoch, writes));
             }
-            let newest_first: Vec<LevelInput<'_, EdgeIdRaw>> = levels.iter().rev().map(LevelInput::from_csr).collect();
+            let newest_first: Vec<LevelInput<'_, EdgeIdRaw>> =
+                levels.iter().rev().map(LevelInput::from_csr).collect();
             let merged = merge_levels(&newest_first, dim, dim, nlevels as u64, false);
-            let expected: Vec<(u64, u64, EdgeIdRaw)> =
-                oracle.iter().filter_map(|(&(r, c), w)| w.map(|v| (r, c, v))).collect();
+            let expected: Vec<(u64, u64, EdgeIdRaw)> = oracle
+                .iter()
+                .filter_map(|(&(r, c), w)| w.map(|v| (r, c, v)))
+                .collect();
             assert_eq!(merged.adds_entries(), expected, "seed {seed}");
             assert_eq!(merged.tomb_nnz(), 0, "seed {seed}");
         }
@@ -2144,7 +2343,11 @@ mod tests {
     fn every_commit_merges_the_whole_list_and_never_a_single_level() {
         let p = CompactionPolicy::EveryCommit;
         assert_eq!(p.next_merge(&[]), None);
-        assert_eq!(p.next_merge(&[7]), None, "one level: nothing to merge, whatever its size");
+        assert_eq!(
+            p.next_merge(&[7]),
+            None,
+            "one level: nothing to merge, whatever its size"
+        );
         assert_eq!(p.next_merge(&[1, 100_000]), Some(0..2));
         assert_eq!(p.next_merge(&[3, 3, 3, 3]), Some(0..4));
         assert_eq!(CompactionPolicy::default(), CompactionPolicy::EveryCommit);
@@ -2154,14 +2357,38 @@ mod tests {
     fn size_tiered_merges_only_runs_of_comparable_sizes_of_the_required_length() {
         let p = CompactionPolicy::size_tiered(2, 3);
         assert_eq!(p.next_merge(&[]), None);
-        assert_eq!(p.next_merge(&[1]), None, "a level never triggers a merge by itself");
+        assert_eq!(
+            p.next_merge(&[1]),
+            None,
+            "a level never triggers a merge by itself"
+        );
         assert_eq!(p.next_merge(&[1_000_000]), None, "however large");
-        assert_eq!(p.next_merge(&[1, 1]), None, "two comparable levels < min_levels");
+        assert_eq!(
+            p.next_merge(&[1, 1]),
+            None,
+            "two comparable levels < min_levels"
+        );
         assert_eq!(p.next_merge(&[1, 1, 1]), Some(0..3));
-        assert_eq!(p.next_merge(&[1, 1, 1, 100]), Some(0..3), "the big old level is out of band and stays");
-        assert_eq!(p.next_merge(&[1, 2, 4, 100]), None, "4 > 2 x 1: the run [1, 2] is too short");
-        assert_eq!(p.next_merge(&[2, 4, 4, 100]), Some(0..3), "max 4 <= 2 x min 2");
-        assert_eq!(p.next_merge(&[0, 0, 1]), Some(0..3), "size 0 is clamped to 1 for the band");
+        assert_eq!(
+            p.next_merge(&[1, 1, 1, 100]),
+            Some(0..3),
+            "the big old level is out of band and stays"
+        );
+        assert_eq!(
+            p.next_merge(&[1, 2, 4, 100]),
+            None,
+            "4 > 2 x 1: the run [1, 2] is too short"
+        );
+        assert_eq!(
+            p.next_merge(&[2, 4, 4, 100]),
+            Some(0..3),
+            "max 4 <= 2 x min 2"
+        );
+        assert_eq!(
+            p.next_merge(&[0, 0, 1]),
+            Some(0..3),
+            "size 0 is clamped to 1 for the band"
+        );
     }
 
     #[test]
@@ -2223,20 +2450,30 @@ mod tests {
     fn levels_col_and_levels_row_agree_with_the_merge_across_real_published_levels() {
         // Two real published levels: the older adds (0,1),(0,2),(1,2),(2,0); the newer
         // tombstones (0,1),(2,0) and adds (1,0). Newest-wins: {(0,2),(1,0),(1,2)}.
-        let older = Arc::new(Level::from_csr(&csr(4, 1, &[(0, 1), (0, 2), (1, 2), (2, 0)], &[])).unwrap());
+        let older =
+            Arc::new(Level::from_csr(&csr(4, 1, &[(0, 1), (0, 2), (1, 2), (2, 0)], &[])).unwrap());
         let newer = Arc::new(Level::from_csr(&csr(4, 2, &[(1, 0)], &[(0, 1), (2, 0)])).unwrap());
         let levels = vec![newer, older];
         assert_eq!(levels_row(&levels, 0), vec![2]);
         assert_eq!(levels_row(&levels, 1), vec![0, 2]);
         assert_eq!(levels_row(&levels, 2), Vec::<u64>::new());
-        assert_eq!(levels_col(&levels, 0).unwrap(), vec![1], "(2,0) shadowed, (1,0) present");
-        assert_eq!(levels_col(&levels, 1).unwrap(), Vec::<u64>::new(), "(0,1) shadowed");
+        assert_eq!(
+            levels_col(&levels, 0).unwrap(),
+            vec![1],
+            "(2,0) shadowed, (1,0) present"
+        );
+        assert_eq!(
+            levels_col(&levels, 1).unwrap(),
+            Vec::<u64>::new(),
+            "(0,1) shadowed"
+        );
         assert_eq!(levels_col(&levels, 2).unwrap(), vec![0, 1]);
         assert!(!levels_contain(&levels, 0, 1));
         assert!(levels_contain(&levels, 1, 0));
         assert_eq!(levels_entries(&levels, 4, 4), vec![(0, 2), (1, 0), (1, 2)]);
         // Same answers off a full compaction of the two.
-        let inputs: Vec<LevelInput<'_, bool>> = levels.iter().map(|l| LevelInput::from_level(l)).collect();
+        let inputs: Vec<LevelInput<'_, bool>> =
+            levels.iter().map(|l| LevelInput::from_level(l)).collect();
         let merged = merge_levels(&inputs, 4, 4, 3, false);
         assert_eq!(merged.adds_pairs(), levels_entries(&levels, 4, 4));
         assert_eq!(merged.tomb_nnz(), 0);
@@ -2268,7 +2505,11 @@ mod tests {
         // And the transposed CSR loads as a valid level whose rows are the original's columns.
         let tl = Level::from_csr(&t).unwrap();
         assert_eq!(tl.adds_row(4), vec![0, 2]);
-        assert!(tl.tombstones_contain(3, 0) && tl.tombstones_contain(3, 2) && !tl.tombstones_contain(3, 1));
+        assert!(
+            tl.tombstones_contain(3, 0)
+                && tl.tombstones_contain(3, 2)
+                && !tl.tombstones_contain(3, 1)
+        );
     }
 
     /// A level adopted from a GraphBLAS-built matrix can be **hypersparse** (`Ah` present);
@@ -2283,10 +2524,16 @@ mod tests {
         }
         m.wait().unwrap();
         let published = graphblas::container::publish(&ctx, m).unwrap();
-        assert!(published.arena().ah().is_some(), "fixture must be hypersparse for this test to mean anything");
+        assert!(
+            published.arena().ah().is_some(),
+            "fixture must be hypersparse for this test to mean anything"
+        );
         let level = Level::<bool>::from_published(published, 1, dim, dim);
         let t = level.transpose_csr();
-        assert_eq!(t.adds_pairs(), vec![(7, 5), (7, 4090), (4000, 5), (4095, 4095)]);
+        assert_eq!(
+            t.adds_pairs(),
+            vec![(7, 5), (7, 4090), (4000, 5), (4095, 4095)]
+        );
         let levels = vec![Arc::new(level)];
         assert_eq!(levels_col(&levels, 7).unwrap(), vec![5, 4090]);
         assert_eq!(levels_col(&levels, 4000).unwrap(), vec![5]);
@@ -2307,7 +2554,11 @@ mod tests {
         let t = level.transpose_csr();
         assert_eq!(
             t.adds_entries(),
-            vec![(0, 1, EdgeIdRaw(11)), (2, 0, EdgeIdRaw(10)), (2, 1, EdgeIdRaw(12))]
+            vec![
+                (0, 1, EdgeIdRaw(11)),
+                (2, 0, EdgeIdRaw(10)),
+                (2, 1, EdgeIdRaw(12))
+            ]
         );
         assert_eq!(t.tomb_pairs(), vec![(1, 2)]);
         let tl = level.transposed().unwrap();
@@ -2322,11 +2573,15 @@ mod tests {
     #[test]
     fn first_column_read_builds_the_transpose_once_and_later_reads_reuse_it() {
         let _serial = TRANSPOSE_TEST_LOCK.lock().unwrap();
-        let level = Arc::new(Level::from_csr(&csr(4, 1, &[(0, 1), (0, 2), (1, 2), (2, 0)], &[])).unwrap());
+        let level =
+            Arc::new(Level::from_csr(&csr(4, 1, &[(0, 1), (0, 2), (1, 2), (2, 0)], &[])).unwrap());
         let levels = vec![Arc::clone(&level)];
         assert!(!level.transpose_built());
         let _ = levels_row(&levels, 0);
-        assert!(!level.transpose_built(), "a row read must not build a transpose");
+        assert!(
+            !level.transpose_built(),
+            "a row read must not build a transpose"
+        );
         assert_eq!(levels_col(&levels, 2).unwrap(), vec![0, 1]);
         assert!(level.transpose_built());
         let first = level.transpose_if_built().unwrap();
@@ -2335,11 +2590,21 @@ mod tests {
             let _ = levels_col(&levels, c).unwrap();
         }
         let again = level.transpose_if_built().unwrap();
-        assert!(Arc::ptr_eq(&first, &again), "later reads must reuse the one built transpose");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "later reads must reuse the one built transpose"
+        );
         assert!(Arc::ptr_eq(level.transposed().unwrap(), &first));
-        assert_eq!(Arc::strong_count(&first), 3, "held by the cache + our two clones, nothing else");
+        assert_eq!(
+            Arc::strong_count(&first),
+            3,
+            "held by the cache + our two clones, nothing else"
+        );
         // The transposed level is `ncols x nrows`, same epoch, same size.
-        assert_eq!((first.nrows(), first.ncols(), first.epoch(), first.size()), (4, 4, 1, 4));
+        assert_eq!(
+            (first.nrows(), first.ncols(), first.epoch(), first.size()),
+            (4, 4, 1, 4)
+        );
         assert!(level.transpose_bytes() > 0 && level.transpose_bytes() == first.arena_bytes());
     }
 
@@ -2365,14 +2630,27 @@ mod tests {
                 for (&p, &a) in &writes {
                     oracle.insert(p, a.is_some());
                 }
-                levels.insert(0, Arc::new(Level::from_csr(&LevelCsr::from_sorted_writes(nrows, ncols, epoch, writes)).unwrap()));
+                levels.insert(
+                    0,
+                    Arc::new(
+                        Level::from_csr(&LevelCsr::from_sorted_writes(nrows, ncols, epoch, writes))
+                            .unwrap(),
+                    ),
+                );
             }
             for c in 0..ncols {
-                let expected: Vec<u64> = oracle.iter().filter(|(&(_, cc), &a)| a && cc == c).map(|(&(r, _), _)| r).collect();
+                let expected: Vec<u64> = oracle
+                    .iter()
+                    .filter(|(&(_, cc), &a)| a && cc == c)
+                    .map(|(&(r, _), _)| r)
+                    .collect();
                 let via_mxv = levels_col_mxv(&levels, c).unwrap();
                 let via_transpose = levels_col(&levels, c).unwrap();
                 assert_eq!(via_mxv, expected, "seed {seed} col {c}: mxv path vs oracle");
-                assert_eq!(via_transpose, expected, "seed {seed} col {c}: transpose path vs oracle");
+                assert_eq!(
+                    via_transpose, expected,
+                    "seed {seed} col {c}: transpose path vs oracle"
+                );
             }
             for l in &levels {
                 assert!(l.transpose_built());
@@ -2426,8 +2704,14 @@ mod tests {
         let dim = 512u64;
         let seed_batch = sorted_batch(dim, 3000, 7);
         let big = sorted_batch(dim, 9000, 11);
-        assert!(big.len() >= DIRECT_IMPORT_MIN, "must exercise the direct path");
-        for policy in [CompactionPolicy::EveryCommit, CompactionPolicy::size_tiered(4, 2)] {
+        assert!(
+            big.len() >= DIRECT_IMPORT_MIN,
+            "must exercise the direct path"
+        );
+        for policy in [
+            CompactionPolicy::EveryCommit,
+            CompactionPolicy::size_tiered(4, 2),
+        ] {
             for pending_write in [false, true] {
                 // (1) commit an initial relation so the second batch meets a real base
                 let publish = |w: WorkingLevels<bool>, epoch| {
@@ -2436,14 +2720,24 @@ mod tests {
                 };
                 let mut direct = WorkingLevels::<bool>::new_empty(dim, dim);
                 let mut oracle = WorkingLevels::<bool>::new_empty(dim, dim);
-                assert_eq!(direct.import_sorted_adds(&seed_batch).unwrap(), seed_batch.len());
+                assert_eq!(
+                    direct.import_sorted_adds(&seed_batch).unwrap(),
+                    seed_batch.len()
+                );
                 for &(r, c) in &seed_batch {
                     oracle.record_add(r, c, true);
                 }
-                assert_eq!(direct.pending_writes(), 0, "an empty relation imports without a write-set");
+                assert_eq!(
+                    direct.pending_writes(),
+                    0,
+                    "an empty relation imports without a write-set"
+                );
                 let base_direct = publish(direct, 2);
                 let base_oracle = publish(oracle, 2);
-                assert!(base_direct.iter().all(|l| l.epoch() == 2), "staged levels are stamped with the commit epoch");
+                assert!(
+                    base_direct.iter().all(|l| l.epoch() == 2),
+                    "staged levels are stamped with the commit epoch"
+                );
 
                 // (2) second batch into the populated relation
                 let mut direct = WorkingLevels::from_base(base_direct, dim, dim);
@@ -2462,7 +2756,11 @@ mod tests {
                     oracle.record_add(r, c, true);
                 }
                 assert_eq!(added, expected, "policy {policy:?} pending {pending_write}");
-                assert_eq!(direct.pending_writes() == 0, !pending_write, "direct path only without pending writes");
+                assert_eq!(
+                    direct.pending_writes() == 0,
+                    !pending_write,
+                    "direct path only without pending writes"
+                );
                 // reads inside the transaction agree, including after a later per-entry write
                 let (r, c) = big[big.len() / 2];
                 assert!(direct.contains(r, c));
@@ -2473,7 +2771,10 @@ mod tests {
 
                 let direct_levels = publish(direct, 3);
                 let oracle_levels = publish(oracle, 3);
-                assert_eq!(published_entries(&direct_levels, dim), published_entries(&oracle_levels, dim));
+                assert_eq!(
+                    published_entries(&direct_levels, dim),
+                    published_entries(&oracle_levels, dim)
+                );
                 assert!(direct_levels.iter().all(|l| l.epoch() <= 3));
                 assert!(direct_levels.iter().map(|l| l.adds_nnz()).sum::<u64>() >= 1);
             }
@@ -2488,7 +2789,10 @@ mod tests {
         let mut w = WorkingLevels::<bool>::new_empty(dim, dim);
         w.import_sorted_adds(&batch).unwrap();
         let mut stats = CommitStats::default();
-        let levels = w.publish(2, &mut stats, CompactionPolicy::EveryCommit).unwrap().levels;
+        let levels = w
+            .publish(2, &mut stats, CompactionPolicy::EveryCommit)
+            .unwrap()
+            .levels;
         assert_eq!(levels.len(), 1);
         let mut again = WorkingLevels::from_base(levels, dim, dim);
         assert_eq!(again.import_sorted_adds(&batch).unwrap(), 0);
