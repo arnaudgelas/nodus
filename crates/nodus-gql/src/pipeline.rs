@@ -217,6 +217,8 @@ struct ItemPlan {
     out: Kind,
     /// The slot a `WITH` writes (unused by `RETURN`).
     dst: usize,
+    /// Whether the item aggregates a scalar (a scalar has no identity, see [`project`]).
+    scalar_agg: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -229,7 +231,7 @@ struct RowPred {
 #[derive(Debug, Clone)]
 enum Stage {
     Match { ci: usize, optional: bool, row_preds: Vec<RowPred>, bound_in: BTreeSet<usize>, new_vars: Vec<usize> },
-    With { items: Vec<ItemPlan>, limit: Option<usize>, preds: Vec<RowPred> },
+    With { items: Vec<ItemPlan>, limit: Option<usize>, preds: Vec<RowPred>, scope: Vec<usize> },
 }
 
 /// A bound pipeline query (one branch).
@@ -239,6 +241,7 @@ pub(crate) struct StagedPlan {
     nvars: usize,
     stages: Vec<Stage>,
     ret: Vec<ItemPlan>,
+    ret_scope: Vec<usize>,
     limit: Option<usize>,
     has_optional: bool,
 }
@@ -303,6 +306,14 @@ fn resolve_item(scope: &Scope, it: &Item, with: bool) -> Result<(ItemKind, Strin
         (None, e) => item_default_name(e),
     };
     Ok((kind, name, out))
+}
+
+/// Whether `it` aggregates a scalar variable.
+fn aggregates_scalar(scope: &Scope, it: &Item) -> bool {
+    match &it.expr {
+        Expr::Count(v) | Expr::Agg(_, v, _) => scope.get(v).is_some_and(|(_, k)| *k == Kind::Scalar),
+        _ => false,
+    }
 }
 
 fn resolve_pred(scope: &Scope, p: &StagedPred) -> Result<RowPred> {
@@ -397,21 +408,23 @@ fn lower_part(part: &Part) -> Result<StagedPlan> {
                     }
                     let dst = b.add_var(&format!("{name}#w{with_count}"), out == Kind::Edge);
                     next.insert(name.clone(), (dst, out));
-                    items.push(ItemPlan { kind, name, out, dst });
+                    items.push(ItemPlan { kind, name, out, dst, scalar_agg: aggregates_scalar(&scope, it) });
                 }
                 let preds = w.predicates.iter().map(|p| resolve_pred(&next, p)).collect::<Result<Vec<_>>>()?;
+                let before: Vec<usize> = scope.values().map(|(s, _)| *s).collect();
                 scope = next;
-                stages.push(Stage::With { items, limit: w.limit, preds });
+                stages.push(Stage::With { items, limit: w.limit, preds, scope: before });
             }
         }
     }
     let mut ret = Vec::new();
     for it in &part.returns {
         let (kind, name, out) = resolve_item(&scope, it, false)?;
-        ret.push(ItemPlan { kind, name, out, dst: 0 });
+        ret.push(ItemPlan { kind, name, out, dst: 0, scalar_agg: aggregates_scalar(&scope, it) });
     }
+    let ret_scope: Vec<usize> = scope.values().map(|(s, _)| *s).collect();
     let nvars = b.var_count();
-    Ok(StagedPlan { prog: b.finish(), nvars, stages, ret, limit: part.limit, has_optional })
+    Ok(StagedPlan { prog: b.finish(), nvars, stages, ret, ret_scope, limit: part.limit, has_optional })
 }
 
 // --------------------------------------------------------------------------------------
@@ -493,8 +506,23 @@ fn keys(cells: &[Cell]) -> Vec<Key> {
 /// Project `rows` onto `items`: distinct over the mentioned variables first, then values;
 /// non-aggregate items group the aggregates. Output is sorted by value. With `dedupe`, equal
 /// output rows collapse (a `WITH` result is a set).
-fn project(snap: &Snapshot, ints: &Interner, rows: &[Row], items: &[ItemPlan], dedupe: bool) -> Result<Vec<Vec<Cell>>> {
+///
+/// A scalar has no identity (two vertices can carry the same `n`), so an aggregate over a
+/// scalar (`SUM(n)`, `COUNT(n)`) is taken over the distinct rows of *every* variable in
+/// `scope`, not just of the mentioned ones; otherwise equal scalars of different vertices
+/// would collapse before they are summed.
+fn project(
+    snap: &Snapshot,
+    ints: &Interner,
+    rows: &[Row],
+    items: &[ItemPlan],
+    scope: &[usize],
+    dedupe: bool,
+) -> Result<Vec<Vec<Cell>>> {
     let mut refs: Vec<usize> = Vec::new();
+    if items.iter().any(|i| i.scalar_agg) {
+        refs.extend_from_slice(scope);
+    }
     for it in items {
         let v = it.kind.src();
         if !refs.contains(&v) {
@@ -617,8 +645,8 @@ impl StagedPlan {
                     budget(out.len())?;
                     rows = out;
                 }
-                Stage::With { items, limit, preds } => {
-                    let cells = project(snap, &ints, &rows, items, true)?;
+                Stage::With { items, limit, preds, scope } => {
+                    let cells = project(snap, &ints, &rows, items, scope, true)?;
                     let mut out: Vec<Row> = Vec::new();
                     for cs in cells.iter().take(limit.unwrap_or(usize::MAX)) {
                         let mut row = vec![Bind::Unbound; self.nvars];
@@ -644,7 +672,7 @@ impl StagedPlan {
     /// The final table (columns, rows) with `limit` applied when `apply_limit`.
     fn run_table(&self, snap: &Snapshot, apply_limit: bool) -> Result<(Vec<String>, Vec<Vec<Cell>>)> {
         let (rows, ints) = self.run_stages(snap)?;
-        let mut out = project(snap, &ints, &rows, &self.ret, false)?;
+        let mut out = project(snap, &ints, &rows, &self.ret, &self.ret_scope, false)?;
         if apply_limit {
             if let Some(n) = self.limit {
                 out.truncate(n);
@@ -655,7 +683,7 @@ impl StagedPlan {
 
     fn run(&self, snap: &Snapshot) -> Result<Output> {
         let (rows, ints) = self.run_stages(snap)?;
-        let cells = project(snap, &ints, &rows, &self.ret, false)?;
+        let cells = project(snap, &ints, &rows, &self.ret, &self.ret_scope, false)?;
         let columns: Vec<String> = self.ret.iter().map(|i| i.name.clone()).collect();
         let has_agg = self.ret.iter().any(|i| i.kind.is_agg());
         if !has_agg && !self.has_optional {
@@ -711,7 +739,7 @@ impl StagedPlan {
                         out.push_str(&format!("  row filter x{}\n", row_preds.len()));
                     }
                 }
-                Stage::With { items, limit, preds } => {
+                Stage::With { items, limit, preds, .. } => {
                     let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
                     out.push_str(&format!(
                         "with {}{}{}\n",

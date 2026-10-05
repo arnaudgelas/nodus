@@ -1,6 +1,8 @@
 //! Shared fixture and independent naive evaluator for the nodus-gql integration tests.
 #![allow(dead_code)]
 
+pub mod staged;
+
 use std::collections::BTreeSet;
 
 use nodus::{Database, Value, VertexId};
