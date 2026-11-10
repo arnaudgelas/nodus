@@ -1,8 +1,10 @@
-# 06 — Concurrency and versioning (v1 design, unfunded)
+# 06 — Concurrency and versioning
 
-v0 has one mutating thread and no concurrent readers. This document exists so that v0's
-data structures do not have to be rewritten when v1 is funded. Nothing here is built
-before v0 ships and Phase P's workload answer (Q-02) is known.
+This document began as the v1 design. The immutable-level snapshot model,
+single-writer facade, concurrent readers, compaction, epoch retirement,
+WAL/recovery, and maintenance APIs are now implemented. The document retains
+original design rationale; remaining
+recovery and concurrency qualification work is tracked by EP-12–EP-19.
 
 ## 1. Snapshot model (D-14) — v1 design
 
@@ -124,13 +126,16 @@ unreferenced" idea of D-16, obtained for free). The compactor:
    not-yet-compacted level might still hold the edge it shadows (the standard LSM rule),
    otherwise dropped. Deletions are therefore resolved *here*, at merge — this is where the
    v5 design's Δ⁻ "column recheck" went.
-3. Produces a **new** `PublishedMatrix` level (container load, O(1)).
+3. Produces a **new** `PublishedMatrix` level (container load;
+   `nnz`-independent but
+   linear in stored row/vector descriptors).
 4. Publishes a snapshot with the merged level replacing its inputs. Inputs stay alive
    exactly as long as some reader's `Arc<Snapshot>` references them, then are freed.
 
 Compaction is O(size of inputs), amortized O(changes) per commit under tiering. **No
-GraphBLAS arithmetic runs on the write path** — the only GraphBLAS calls are O(1) container
-loads.
+GraphBLAS arithmetic runs on the write path** — the only GraphBLAS calls are
+container loads; their measured cost is independent of entries but not strictly
+O(1) in row count.
 
 ### Hard guardrails (requirements, not preferences)
 
@@ -153,7 +158,8 @@ An implementation that needs to break one must stop and raise it, not work aroun
 
 - **Stage 1 (v1 now):** level-list snapshot with policy = *compact after every commit*. This
   degenerates to a single-level relation — semantically today's D-14 — but with the O(nnz)
-  copy done as a Rust merge, so a commit costs the O(1) container load
+  copy done as a Rust merge, so a commit costs the row-count-dependent container
+  load
   plus the O(nnz) copy (readers are never blocked: the guard that once excluded them is gone). Measure commit latency at 10⁷–10⁸ edges.
 - **Stage 2 (if P-005 shows OLTP-like writes):** enable size-tiered compaction and the
   tombstone read path. No redesign; a policy change plus the newest-wins read loop.
@@ -165,8 +171,10 @@ An implementation that needs to break one must stop and raise it, not work aroun
   is level-count backpressure (a commit over the bound merges the list itself), not a
   changes knob. `SlotReusePolicy::EpochRetired` implements section 3: a freed slot is reusable
   only once the oldest snapshot any reader still holds (weak-ref ledger, `SnapshotRegistry`) is
-  at least as new as the commit that freed it. Known limit: slots pending retirement are not in
-  `free_list()`, so a checkpoint written while some are pending records them dead-forever.
+  at least as new as the commit that freed it. Checkpoint save uses
+  `free_list_for_checkpoint()` so pending retired slots reload as reusable; the
+  remaining recovery question is their interaction with subsequent WAL
+  allocation order (EP-12).
   Oracle-differential coverage (pins verified against their own model) is
   `crates/nodus-oracle/tests/maintenance.rs`; measurements are in `docs/measurements/maintenance/`.
 

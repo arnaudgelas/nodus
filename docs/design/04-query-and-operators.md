@@ -2,9 +2,11 @@
 
 ## 1. v0 surface (D-27) — Decided
 
-A **typed Rust builder** over a small logical IR; Python mirrors it one-to-one. No text
-language in v0 (the v2 language is a documented GQL-flavoured subset with a hyperedge
-pattern extension, D-31, and makes no compatibility claim).
+A **typed Rust builder** over a small logical IR; Python mirrors it one-to-one.
+The
+original v0 scope had no text language. The later `nodus-gql` crate implements a
+GQL-flavoured subset with a hyperedge pattern extension and no compatibility
+claim.
 
 | Operator | Kind | Implementation |
 |---|---|---|
@@ -19,7 +21,10 @@ pattern extension, D-31, and makes no compatibility claim).
 | gather | terminal | ids → batched column gathers → typed row batches (T-026, §7 — built) |
 | project · limit · count | terminal | Rust |
 
-Excluded from v0: joins, aggregation beyond count, path enumeration, text language.
+The original v0 exclusions were joins, aggregation beyond count, path
+enumeration, and text language. Joins and a substantial text-language/path
+surface now exist; current
+composition limits are recorded in `gql-conformance.md` and EP-29–EP-35.
 
 ## 2. Set semantics and the type rule
 

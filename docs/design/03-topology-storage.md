@@ -1,7 +1,9 @@
 # 03 — Topology storage and the GraphBLAS boundary
 
-This is the load-bearing design. It replaced two earlier attempts (v3's `GxB_NEVER_HYPER`
-and v4's iterator-shim CSR view) and answers the review's two structural objections:
+This is the load-bearing implemented design. It replaced two earlier attempts
+(v3's
+`GxB_NEVER_HYPER` and v4's iterator-shim CSR view) and answers the review's two
+structural objections:
 "you reach into undocumented struct layouts" and "immutability is a convention".
 
 ## 1. Rust-owned arrays, read-only GraphBLAS views (D-33'') — Decided
@@ -108,10 +110,10 @@ trait TopologyRead {
 }
 ```
 
-- v0 implementation: the immutable snapshot above.
-- v1 implementation: `Base + Δ⁺/Δ⁻`. The plan is honest that the Δ⁻ column recheck
-  still changes set-operator inner loops (≈ 3–4 weeks, budgeted in Part II); the trait
-  keeps the *callers* stable, not the kernels.
+- The published read view is the immutable snapshot above.
+- The implemented mutable view uses newest-wins immutable levels plus Rust write
+  sets. The earlier `Base + Δ⁺/Δ⁻` proposal was withdrawn; see
+  [06](06-concurrency-v1.md) §2.
 
 ## 4. Hyper-hash (D-32'') — Decided (T-015-P complete)
 
@@ -194,7 +196,10 @@ read-only flag. Fork safety (`GxB_atfork_*`, Python `multiprocessing` `spawn`) i
 - `GxB_WILL_WAIT == false`.
 - `GxB_SPARSITY_STATUS ∈ {HYPERSPARSE, SPARSE}`.
 - Hyper-hash state matches the D-32'' policy.
-- Publication cost benchmarked and expected O(1) (pointer moves only).
+- Publication cost is independent of `nnz` but linear in the number of stored
+  row/vector descriptors loaded by GraphBLAS. The historical measurement was
+  about 2.3 ms at
+  10^7 rows; EP-10 owns a committed benchmark across row and entry counts.
 
 **All four assertions are now also re-checkable after the fact, non-fatally** (T-082,
 2026-09-27). `PublishedMatrix::assert_invariants` uses `assert_eq!`, which is right at

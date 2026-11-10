@@ -1,12 +1,11 @@
 # 09 — v2 query language (D-31)
 
-**Status: v2 design sketch, not built, no compatibility claim.** This is the one item left
-in Part II that is genuinely a documentation task rather than code: `docs/PLAN.md`'s D-31
-says the v2 language is "a documented GQL-flavoured subset + hyperedge pattern extension,"
-and nothing in the plan asks for it to be implemented before v2. Writing a parser or
-executor for this now — under any "v1 swarm" framing — would be building ahead of what any
-phase of the plan actually funds; this document exists so that decision doesn't get made by
-default while the idea is fresh, not to justify starting the implementation.
+**Status: implemented subset in `crates/nodus-gql`; no compatibility claim.**
+Sections 1–6 preserve the original design sketch and therefore contain
+superseded limitations. Section 7 records the implemented parser, binder,
+executors, writes, paths, pattern extensions, and conformance coverage. A
+normative current grammar remains open as EP-29
+in `docs/EXECUTION-PLAN.md`.
 
 **The one thing this document is *not* free to invent:** execution semantics. Every
 construct below is defined by pointing at an operator the v0/v1 engine already implements
@@ -132,13 +131,11 @@ not, promise path enumeration (that stays v2-of-v2 / genuinely future work, per 
   selection. This matches D-28's own current scope exactly, not a new limitation invented
   here.
 
-## 6. Status and next step, stated honestly
+## 6. Original pre-implementation status (historical)
 
-Nothing in this document has been built, and per D-31 nothing should be until v2 is
-actually funded. The concrete, useful next step if v2 work is ever taken up: a parser from
-this grammar sketch into `nodus-algo`'s existing `PlanOp`/`Query` builder calls — a
-translation layer, not a new execution engine, since every construct above already has a
-tested implementation to compile down to.
+This was the status when the sketch was written. It is superseded by the
+implementation
+record below and retained only to explain the original design context.
 
 ## 7. Implementation record (`crates/nodus-gql`)
 

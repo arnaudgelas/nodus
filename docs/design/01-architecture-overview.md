@@ -8,9 +8,8 @@ package first (Q-08). It is delivered in three phases with hard gates between th
 
 | Phase | Deliverable | Status |
 |---|---|---|
-| **P** | Python prototype over `python-graphblas`; real datasets; ≥ 5 external users; all architecture-deciding experiments. | Funded, 10–12 weeks. |
-| **v0** | In-memory engine: single mutating thread, save/load, traversal, reachability, co-membership, analytics, Rust crate + Python wheels. **A library**, not a database. | Conditional on P's exit criteria (see [08](08-phase-p.md)). |
-| **v1** | Durable, concurrent database: snapshots, single writer / many readers, append-only log, relational pipeline. | Design only, unfunded. Built on v0 evidence. |
+| **v0** | In-memory engine: mutation, save/load, traversal, reachability, co-membership, analytics, Rust crate + Python bindings. | Implemented; distribution-matrix validation remains open. |
+| **v1** | Opt-in durable mode: snapshots, single writer / many readers, WAL/replay, group commit, concurrent checkpoint, relational pipeline. | Implemented, with supported-profile qualification gaps tracked by EP-12–EP-19 in the execution plan. |
 
 **Not this project:** a Cypher-first LPG engine. Anyone wanting that should fork
 LadybugDB (a Kùzu fork; Kùzu was archived 2025-10-10).
@@ -72,7 +71,7 @@ operators → gather → typed rows → Python/Arrow-shaped results).
 | `graphblas-sys` | bindgen over the vendored submodule; CMake from `build.rs`; `system` feature for distro builds. Owned because the crates.io bindings are CC BY-NC. |
 | `graphblas` | Safe core: `Context`, typed `Matrix<T>`/`Vector<T>`/`Scalar<T>`, `Drop`, `Send`, descriptors, built-in ops/monoids/semirings (incl. positional), `mxm/mxv/vxm`, eWise, apply, select, reduce, assign/extract, transpose, build, `GxB_Container` load/unload, iterators, sparsity control. |
 | `nodus-core` | Ids, slots, generations, relations, hyper-relations, CSR arena, `TopologyRead`, labels, columns, catalog, mutation API, `Database::check()`. |
-| `nodus-store` | Checkpoint format (`snap/`, `MANIFEST`), loader, orphan GC; v1: log segments, recovery. |
+| `nodus-store` | Checkpoint format (`snap/`, `MANIFEST`), loader, orphan GC, log segments, and recovery. |
 | `nodus-algo` | Set operators, reachability, co-membership, LAGraph-backed and hypergraph-native analytics, live-induced views. |
 | `nodus` | Public facade (T-090, built). `Database`/`WriteTxn`/`Snapshot`, the D-27 builder re-exported through facade types plus an owned `QuerySpec` form, `CsrView`, HIF import, one `Error` enum. Depends on `nodus-core`/`nodus-algo`/`nodus-store` only; `tests/no_graphblas_in_api.rs` checks the manifest and `cargo metadata` and exercises every public type. |
 | `nodus-py` | PyO3 bindings (T-094, built): module `nodus`, `abi3-py39`, maturin. Zero-copy NumPy CSR export (SciPy re-casts indices itself), HIF import, pytest suite. Wheel is self-contained for `libgraphblas` only with `maturin build --auditwheel=repair`; the default build links by build-tree rpath -- see [07](07-build-packaging.md) §5. |

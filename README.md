@@ -5,15 +5,16 @@ as sparse matrices and queried with semiring algebra on
 [SuiteSparse:GraphBLAS](https://github.com/DrTimothyAldenDavis/GraphBLAS). Rust core,
 Python first.
 
-> Its honest state, including what is deferred, is [`docs/V0-SCAFFOLD-STATUS.md`](docs/V0-SCAFFOLD-
-> STATUS.md).
+> The facade implements durable open/replay, group commit, concurrent checkpoints, and maintenance
+> APIs. These capabilities are implemented but do not yet constitute a supported durable-release
+> claim. See the current backlog in [`docs/EXECUTION-PLAN.md`](docs/EXECUTION-PLAN.md).
 
 ## Where things actually are
 
 | Phase | What it is | Status |
 |---|---|---|
-| **v0 — engine** | In-memory Rust engine + Python package. A library, not a database. | **Scaffold built (this branch).** Immutable-level storage, query IR with two executors, analytics (BFS, CC, PageRank, triangles, weighted SSSP), hash joins (inner/left/right/full), checkpoints with per-file CRC32C (format v2), facade and Python bindings. Still open: zstd, release-runner validation, and LDBC. Checkpoint memory work and the current backlog are tracked in `docs/REPOSITORY-STATUS.md`. Funding is still conditional on Phase P's exit criteria — see `docs/PLAN.md` Part 0. |
-| **v1 — database** | Durable, concurrent, on evidence from v0. | Design only (`docs/design/06-concurrency-v1.md`), unfunded. |
+| **v0 — engine** | In-memory Rust engine + Python package. | **Built.** Immutable-level storage, query executors, analytics, joins, checkpoint v2, facade, GQL, and Python bindings. Release-runner validation and some planned capabilities remain open. |
+| **v1 — durable mode** | WAL-backed recovery, snapshots, group commit, concurrent checkpoints, and maintenance. | **Implemented, qualification incomplete.** Recovery and concurrency combinations still need the evidence listed under EP-12–EP-19 in `docs/EXECUTION-PLAN.md`; do not read implementation as a supported durable-preview guarantee. |
 
 ## Branches
 
@@ -26,12 +27,19 @@ Python first.
 
 The original owner override allowing engineering before every Phase P exit criterion was met
 remains recorded in `docs/V0-SCAFFOLD-STATUS.md` §0. Consolidation does not satisfy those human gates.
-See [`docs/REPOSITORY-STATUS.md`](docs/REPOSITORY-STATUS.md) for current verification and remaining work.
+See [`docs/REPOSITORY-STATUS.md`](docs/REPOSITORY-STATUS.md) for the 2026-10-04
+consolidation record and
+[`docs/EXECUTION-PLAN.md`](docs/EXECUTION-PLAN.md) for current priorities and
+remaining work.
 
 ## Start here
 
-- [`docs/PLAN.md`](docs/PLAN.md) — the plan, v5. Authoritative; every design doc below is
-  derived from it and non-authoritative where they'd conflict.
+- [`docs/EXECUTION-PLAN.md`](docs/EXECUTION-PLAN.md) — current prioritized
+  backlog and
+  dependency map, prepared against the revision named in its header.
+- [`docs/PLAN.md`](docs/PLAN.md) — historical plan v5 and requirement
+  provenance. Its
+  architecture decisions remain useful, but its completion state is not current.
 - [`docs/design/README.md`](docs/design/README.md) — architecture and design docs
   (start at `01-architecture-overview.md`), with a reading order for different purposes.
 - [`docs/design/decision-log.md`](docs/design/decision-log.md) — every numbered decision
@@ -148,12 +156,8 @@ The Rust facade behind this is `crates/nodus` (`cargo doc -p nodus --open`).
 
 ## Licence
 
-Apache-2.0 (see [`LICENSE`](LICENSE)). External contributions require a signed CLA
-(see [`CLA.md`](CLA.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md)) — chosen so the project
-can stay genuinely open source now while keeping a commercial path open later without
-renegotiating with every past contributor. See
-[`docs/design/07-build-packaging.md`](docs/design/07-build-packaging.md) for
-the reasoning.
+Apache-2.0 (see [`LICENSE`](LICENSE)). [`CLA.md`](CLA.md) is an unreviewed draft and is not
+currently required.
 
 ## Contributing
 

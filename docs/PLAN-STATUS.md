@@ -1,10 +1,28 @@
 # Plan task status — evidence record
 
+> **Historical audit snapshot.** The statuses and totals in this file describe
+> the revision and commands named below; they are not the completion percentage
+> of current
+> HEAD. The current prioritized backlog is `docs/EXECUTION-PLAN.md`. At HEAD
+> `170700e`, the ordered-predicate Python test and pending-retirement checkpoint
+> leak called out by this audit are fixed; the original observations remain
+> below as dated
+> evidence.
+
 Audited **2026-10-05** against `main` at `2ed76e4` (macOS arm64, system SuiteSparse:GraphBLAS 10.5.1; the GQL
 "patterns" lane and the conformance-matrix refresh landed after this audit and only touch v2-language tasks). Every task in
 `docs/PLAN.md` and `docs/PLAN.v{1..4}.md` was audited by one agent and then independently re-checked by an adversarial
 verifier who re-ran tests/commands and looked for over- and under-claiming. **Where they disagreed the verifier's (more
 conservative) status is used.** One disagreement occurred: T-026.
+
+Post-audit reconciliation through `170700e`:
+
+| Later change | Current interpretation |
+|---|---|
+| `2247147`, `cd1e134`, `2ed76e4` | Pattern extensions and conformance coverage landed after the audit baseline; they are represented in EP-29/EP-30 rather than retroactively changing the counts below. |
+| `170700e` | Fixed the stale Python ordered-comparison expectation and added shaping coverage. |
+| Pending-retirement checkpoint fix | `free_list_for_checkpoint()` and `save_with_pending_retired_slots_reloads_them_reusable` close the leak reported later in `REPOSITORY-STATUS.md`; EP-12 retains the recovery-order follow-up. |
+| Documentation reconciliation | CONTRIBUTING's engine/unsafe text, the GQL status header, the publication-cost claim, and the draft-CLA contradiction are corrected in the active documents. |
 
 How to read this file: each ID has the status of the definition **in force** (the latest plan version that defines or
 overrides it; `PLAN.md` v5 deltas override v4, v4 overrides v3 …). Older plan files mark their task lines as
@@ -21,7 +39,8 @@ overrides it; `PLAN.md` v5 deltas override v4, v4 overrides v3 …). Older plan 
 Numeric acceptance criteria without evidence of that number make a task PARTIAL, not DONE. CI/Linux/power-cut items cannot be
 DONE from local evidence: no git remote is configured and no workflow has ever run.
 
-**Totals (79 records):** DONE 25, EXTERNAL 3, NOT STARTED 3, PARTIAL 43, SUPERSEDED 5.
+**Audit totals at `2ed76e4` (79 records):** DONE 25, EXTERNAL 3, NOT STARTED 3,
+PARTIAL 43, SUPERSEDED 5. Do not reuse these counts for another revision.
 
 | ID | Status | Title | What is missing |
 |---|---|---|---|
@@ -99,12 +118,13 @@ DONE from local evidence: no git remote is configured and no workflow has ever r
 | [T-091](#t-091) | PARTIAL | Import/export: CSV, Parquet, MatrixMarket, HIF; staged validation | Parquet import/export (blocked by a licence-policy decision: deny.toml exception or a different dependency). Also CSV/MatrixMarket structural-only; HIF export drops edge attributes. |
 | [T-092](#t-092) | NOT STARTED | nodus-cli: create, import, export, stats, check, bench | Entire CLI: create, import, export, stats, check. Library functions it would wrap exist (T-091 import/export, Snapshot stats, core check()). Note T-001's v2 crate list included nodus-cli, which was not created. |
 | [T-093](#t-093) | DONE | Docs: architecture, data model, memory model, format, API guide, threa |  |
-| [T-094](#t-094) | PARTIAL | Python package (PyO3/maturin) | HyperNetX import; wheels for any T-003 target unbuilt/unverified here (EXTERNAL: runners/remote); 1 stale Python test (see notes). |
-| [T-100](#t-100) | PARTIAL | Grammar spec incl. hyperedge patterns (v2 language) | A single up-to-date normative grammar (the only EBNF is the original illustrative sketch, now out of date); stale status header in design 09 contradicting its own section 7; Q-06 not formally closed. Implementation (T-101-T-105) exists i… |
+| [T-094](#t-094) | PARTIAL | Python package (PyO3/maturin) | HyperNetX import; wheels for any T-003 target unbuilt/unverified here (EXTERNAL: runners/remote). The stale ordered-predicate test recorded by this audit is fixed at HEAD. |
+| [T-100](#t-100) | PARTIAL | Grammar spec incl. hyperedge patterns (v2 language) | A single up-to-date normative grammar is still missing and Q-06 is not formally closed. The stale design-09 status header is fixed at HEAD; implementation exists in `nodus-gql`. |
 
 ## Judgement calls and plan-text drift found by the audit
 
-These are findings, not edits: the plan's decisions belong to the owner, so the plan text above was **not** rewritten.
+These are findings at the audited revision. The historical plan was not
+rewritten; active entry-point corrections made later are called out inline.
 
 - **P-003 correctness (prototype):** the Phase P prototype's unbounded `Reach` with `min_len >= 1` returns wrong endpoints on cycles
   (2-cycle a<->b, seed a, `min=1` gives {b}, `min=2` gives {} — both should be {a,b}). The Rust engine was fixed later; the prototype
@@ -114,12 +134,13 @@ These are findings, not edits: the plan's decisions belong to the owner, so the 
 - **P-006:** the go/no-go report is stale (criterion 4 recorded as unknown although the value split later ran).
 - **PLAN.md D-10 / D-15 / D-16** still state the pre-experiment decisions; `docs/design/decision-log.md` records D-10' (doubling
   capacity) and D-15'/D-16' (LSM levels). The plan text lags the decision log.
-- **T-004:** `CONTRIBUTING.md`'s "unsafe code rules" section still says "Not yet written - there is no Rust code yet".
 - **T-005:** no LDBC Graphalytics fetcher/loader.
 - **T-015:** DONE only under the v5 (shrunk) definition — the Rust-side TSan re-run on macOS. Under the stronger v4 reading that
   includes Linux it would be PARTIAL/EXTERNAL. The Phase-P C harness (T-015-P) lives only on branch `phase-p-prototype`.
-- **T-019'':** `docs/design/03-topology-storage.md` §8 says publication is O(1); measurement shows it is linear in the number of
-  matrix rows (about 2.3 ms at 10^7 rows) and independent of entry count. No committed benchmark exists.
+- **T-019'':** the audit found the publication O(1) claim false: measurement
+  shows it is linear in matrix rows (about 2.3 ms at 10^7 rows) and independent
+  of entry count. The active design text is corrected; a committed benchmark
+  remains open under EP-10.
 - **T-011:** DONE on the v4 text; the CI wiring has never run on a runner.
 - **S-03, S-05, T-060:** borderline DONE (see the records). **T-026** was downgraded from DONE to PARTIAL by the verifier.
 - **T-002/T-003:** the `cargo deny` gate works locally; the workflows were written but have never run (no git remote).
@@ -1894,7 +1915,10 @@ Definition used: PLAN.v4 WS9 ('Python package (PyO3/maturin): open/save/load, CR
 - not checkable: T-017 packaging dependency (NumPy+PyTorch coexistence test)  
   Evidence: ci/wheel-smoke.sh CHECK_TORCH exists but never executed (EXTERNAL).
 
-**Missing:** HyperNetX import; wheels for any T-003 target unbuilt/unverified here (EXTERNAL: runners/remote); 1 stale Python test (see notes).
+**Missing at current HEAD:** HyperNetX import; wheels for any T-003 target
+remain unbuilt/unverified here (EXTERNAL: runners/remote). The stale Python
+expectation below was corrected in `170700e`; ordered predicates and shaping now
+have passing assertions.
 
 Commands run by the auditor:
 - `cargo build -p nodus-py -p graphblas-sys --features graphblas-sys/system -> ok (33s)`
@@ -1902,9 +1926,18 @@ Commands run by the auditor:
 - `pytest -k 'scipy or csr or zero' -> 10 passed`
 - `python3 scripts/check-api-guide.py -> ok`
 
-Notes: REPOSITORY-STATUS claims 97 Python tests passing at its time; current count is 108 with the one stale expectation. A cheap fix is to update test_gql_errors, outside this audit's scope.
+Notes from the `2ed76e4` audit: REPOSITORY-STATUS claimed 97 Python tests
+passing at its time; this audit found 108 with one stale expectation. That dated
+result
+is retained to show why the audit was PARTIAL. Commit `170700e` updated the
+expectation and added the
+shaping test.
 
-Verifier: HyperNetX: no code references (re-grepped crates); wheels EXTERNAL; v3/v4 text names HyperNetX import. One stale Python test. Agree PARTIAL.
+Verifier at the audited revision: HyperNetX: no code references (re-grepped
+crates);
+wheels EXTERNAL; v3/v4 text names HyperNetX import. One stale Python test. Agree
+PARTIAL. The test observation is superseded at HEAD, while the other gaps
+remain.
 
 ### T-100
 
@@ -1918,9 +1951,15 @@ Definition used: PLAN.v2 v2 section ('T-100 GQL-subset grammar + hyperedge exten
 - met: conformance/non-claim stated and machine-checked  
   Evidence: docs/design/gql-conformance.md, checked by crates/nodus-gql/tests/conformance_matrix.rs (every named test must exist, refusals must stay refused).
 - not checkable: open question Q-06 (language surface) decided  
-  Evidence: PLAN.md v5 Q: 'Q-06 v2 language ... unchanged assumptions'; no recorded owner decision closing Q-06; design 09 header still says 'v2 design sketch, not built' (:3) although docs section 7 and the nodus-gql crate say otherwise: internal staleness.
+  Evidence: PLAN.md v5 Q: 'Q-06 v2 language ... unchanged assumptions'; no
+  recorded owner decision closing Q-06. The stale design-09 header found by the
+  audit has since been corrected.
 
-**Missing:** A single up-to-date normative grammar (the only EBNF is the original illustrative sketch, now out of date); stale status header in design 09 contradicting its own section 7; Q-06 not formally closed. Implementation (T-101-T-105) exists in crates/nodus-gql but is outside this partition.
+**Missing at current HEAD:** A single up-to-date normative grammar (the only
+EBNF is the
+original illustrative sketch, now out of date) and a recorded Q-06 decision.
+Implementation (T-101–T-105) exists in `crates/nodus-gql`; the design header now
+says so.
 
 Commands run by the auditor:
 - `grep -n '::=' docs/design/*.md crates/nodus-gql/src -> only 09-v2-language.md:44-57`

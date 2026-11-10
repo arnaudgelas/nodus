@@ -1,5 +1,13 @@
 # HPC & Systems C-FFI Architecture Audit: `docs/PLAN.md` (v3)
 
+> **Historical review scope.** This audit targets the v3 sparse-only, lock
+> fallback,
+> iterator/extract, and packaging proposals. The current engine uses Rust-owned
+> sparse/hypersparse arenas, immutable levels, direct row slicing, and later
+> safety fixes. Revalidate each risk against current code; use
+> `docs/EXECUTION-PLAN.md` for the
+> reconciled backlog.
+
 **Auditor:** Elite HPC Systems Architect & C-FFI Systems Engineer  
 **Target:** `docs/PLAN.md` (Draft v3, 2026-09-19)  
 **Classification:** Hostile Architecture Review — Memory Models, C-FFI Concurrency, OpenMP Runtime Hazards, and Algorithmic Realities  

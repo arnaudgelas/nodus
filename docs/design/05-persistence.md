@@ -1,7 +1,10 @@
 # 05 — Persistence
 
-v0 ships **save/load only**. v1 adds a single append-only log and recovery. The
-checkpoint format is shared by both, which is why it is designed fully now.
+The engine supports checkpoint save/load and an opt-in durable facade with an
+append-only log, replay, group commit, and concurrent checkpoints. The
+checkpoint format is shared by in-memory and durable modes. Remaining
+support-contract gaps
+are tracked in EP-12–EP-20.
 
 ## 1. Checkpoint format (D-24) — Decided; [`docs/format.md`](../format.md) §6–§15 is the normative spec (T-054, written)
 
@@ -243,14 +246,16 @@ all three formats (25 seeds each). **Parquet was evaluated and deferred** -- 89 
 against the workspace's 64, one of them CC0-1.0 and so outside `deny.toml`'s allow list; see
 `docs/format.md` section 5 and `docs/V0-SCAFFOLD-STATUS.md` section 34.
 
-## 2. v0 save/load semantics
+## 2. Checkpoint-only save/load semantics
 
 - `save()` writes a complete checkpoint of the current state (single mutating thread, so
   the state is quiescent by definition).
 - `load()` opens the most recent checkpoint named by `MANIFEST`.
-- There is no log; anything not saved is lost. This is a library, and the plan says so.
+- A database opened in checkpoint-only/in-memory mode has no log; anything not
+  saved is
+  lost. `Database::open` selects the durable WAL-backed facade described below.
 
-## 3. v1: append-only log (D-23) — v1 design
+## 3. Append-only log (D-23) — implemented durable mode
 
 One log, columns and matrices remain **checkpoint-only** (the log carries operations,
 never column or matrix images).

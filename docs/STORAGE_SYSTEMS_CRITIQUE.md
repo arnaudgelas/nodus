@@ -1,5 +1,11 @@
 # Storage Engine & Systems Reliability Critique: `docs/PLAN.md` (v2)
 
+> **Historical review scope.** This critique evaluates the v2 `redb`/blob and
+> mutable delta architecture, not the current immutable-level, WAL, streaming
+> checkpoint/load implementation. Use it as a risk catalogue and validate each
+> concern against current code before creating work. Current reconciled tasks
+> are in `docs/EXECUTION-PLAN.md`.
+
 **Author:** Battle-Hardened Storage Engine & Systems Reliability Engineer  
 **Target:** `docs/PLAN.md` (Draft v2, 2026-09-19)  
 **Status:** Hostile Architecture Review — Durability, Concurrency, Memory Model, and Identity  

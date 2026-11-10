@@ -1,10 +1,11 @@
 # nodus — design documents
 
-Derived from `docs/PLAN.md` (plan v5, 2026-09-20) and the decisions it carries forward
-from `docs/PLAN.v4.md`. The plan is the schedule and the review record; these documents
-are the **design**: what the system is, how its parts fit, and why each decision was
-taken. When the two disagree, the plan wins and these documents are wrong — file the
-discrepancy.
+Originally derived from `docs/PLAN.md` (plan v5, 2026-09-20) and the decisions
+it carries forward from `docs/PLAN.v4.md`. Those plans preserve requirement and
+decision history; they are not a current completion report.
+`docs/EXECUTION-PLAN.md` is the current prioritized backlog. These documents
+describe the design, but sections explicitly marked as historical or superseded
+must not override the current implementation and tests.
 
 Status vocabulary used throughout:
 
@@ -12,7 +13,7 @@ Status vocabulary used throughout:
 |---|---|
 | **Decided** | Fixed for v0 unless a Phase P experiment explicitly reopens it. |
 | **P-decides** | The mechanism is designed; the *choice* between candidates is made by a named Phase P experiment (S-02, S-03, S-05, T-015-P). |
-| **v1 design** | Designed so v0 does not foreclose it; **unfunded**. |
+| **v1 design** | Original design label; substantial durable/concurrent functionality is now implemented, with qualification gaps tracked in the execution plan. |
 | **Option** | Recorded, not adopted. |
 
 ## Documents
@@ -24,9 +25,9 @@ Status vocabulary used throughout:
 | 03 | [Topology storage and the GraphBLAS boundary](03-topology-storage.md) | Rust-owned CSR arrays, read-only GraphBLAS views, publication lifecycle, `TopologyRead`, hyper-hash, transposes, threads. |
 | 04 | [Query surface and operators](04-query-and-operators.md) | Logical IR, set operators, reachability semantics, co-membership guard, gather, `ExpandRows`, golden queries, v1 two-executor plan. |
 | 05 | [Persistence](05-persistence.md) | v0 checkpoint format and save/load; v1 append-only log, recovery, log bound. |
-| 06 | [Concurrency and versioning (v1)](06-concurrency-v1.md) | Snapshots, single-writer/many-reader, `Base + Δ`, fold policy, epoch retirement, `NeedsReopen`. |
+| 06 | [Concurrency and versioning](06-concurrency-v1.md) | Implemented immutable levels, snapshots, single-writer/many-reader, compaction, epoch retirement, and recovery caveats. |
 | 08 | [Phase P: prototype and decision records](08-phase-p.md) | The experiments that decide open architecture points, and the exit criteria that fund v0. |
-| 09 | [v2 query language](09-v2-language.md) | GQL-flavoured surface syntax + the hyperedge pattern extension (D-31) — a design sketch compiling to the already-built `nodus-algo` query builder (D-27/D-28), not implemented, no compatibility claim. |
+| 09 | [GQL-flavoured query language](09-v2-language.md) | Implemented subset and hyperedge extension in `nodus-gql`; no compatibility claim. |
 | — | [Decision log](decision-log.md) | Every D-xx, one line each, with status and the document that explains it. |
 
 ## Reading order
