@@ -1,5 +1,10 @@
 # Phase P — technical execution report (partial)
 
+> **Current refresh:** EP-04 replayed the historical value-split experiment on
+> 2026-11-10 and corrected the WALK comparison. The fresh result and its limits
+> are in [`evidence/EP04-PHASE-P-REFRESH.md`](evidence/EP04-PHASE-P-REFRESH.md).
+> This report remains the historical Phase P record.
+
 **Date:** 2026-09-20, updated same day with a larger-scale follow-up for S-02/S-04-lite,
 then again with the P-004 value-split experiment (exit criterion 4) and the Q-01 licence
 decision.

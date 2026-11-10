@@ -92,6 +92,22 @@ prerequisites.
 
 ### A. Baseline, scope and external evidence
 
+**Execution status at 2026-11-10:**
+
+- EP-01: local baseline package complete at `5f34ed3`; engine gates pass and a
+  clean Python development import has a recorded EP-07 linkage failure. See
+  `docs/evidence/BASELINE-5f34ed3.md`.
+- EP-02: current profiles, exclusions, compatibility, owners, and source
+  precedence are published in `docs/PREVIEW-SCOPE.md` and linked from the entry
+  points.
+- EP-03: protocol, consent levels, script, workload schema, rubric, and empty
+  five-user register are ready in
+  `docs/evidence/EP03-USER-VALIDATION.md`. External recruitment remains zero of
+  five and cannot be simulated.
+- EP-04: the historical synthetic value split was replayed and all five exit
+  criteria were reassessed in `docs/evidence/EP04-PHASE-P-REFRESH.md`. The final
+  weighted workload remains dependent on EP-03.
+
 #### EP-01 — Establish a current, reproducible verification baseline
 
 **P0 · maintainer · M · Depends on: none.** Historical: T-001, T-003, T-093.

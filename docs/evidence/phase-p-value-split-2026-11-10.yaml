@@ -1,0 +1,119 @@
+schema: nodus.phase_p.value_split.v1
+run_date: 2026-11-10
+engine_revision: 5f34ed3dc191485f04bbd88273c3bc0f85be4b77
+prototype_revision: 54fe2c9b48e53c2f25ec45a944625d41f7d873d4
+python: 3.12.13
+python_graphblas: 2025.2.0
+suitesparse_graphblas: 9.4.5.0
+python_hash_seed: 0
+repetitions: 5
+vertices: 20400
+edges: 156616
+source_csv_sha256: >-
+  e19d84acf04bd408ea92d99e1d7f873e5b39cd16eb50f22d11ad10da23c71e8c
+units: milliseconds
+columns:
+  - query
+  - total
+  - mxm
+  - vxm_mxv
+  - other
+rows:
+  - query: expand_knows_1hop
+    total: 0.019966624677181244
+    mxm: 0.0
+    vxm_mxv: 0.007141591049730778
+    other: 0.0
+  - query: expand_worksat_1hop
+    total: 0.0243915943428874
+    mxm: 0.0
+    vxm_mxv: 0.007658544927835464
+    other: 0.0
+  - query: label_scan_then_reverse_expand_worksat
+    total: 1.7234417842701077
+    mxm: 0.0
+    vxm_mxv: 1.709283422678709
+    other: 0.0
+  - query: role_intersection_buyer_and_seller
+    total: 0.05338338669389486
+    mxm: 0.0
+    vxm_mxv: 0.013749836944043636
+    other: 0.007716589607298374
+  - query: role_union_buyer_or_seller
+    total: 0.04699160344898701
+    mxm: 0.0
+    vxm_mxv: 0.013275002129375935
+    other: 0.007641781121492385
+  - query: incident_then_members_roundtrip
+    total: 4.875149996951222
+    mxm: 0.0
+    vxm_mxv: 4.821975436061621
+    other: 0.0
+  - query: hyper_expand_buyer_to_item
+    total: 2.325091394595802
+    mxm: 0.0
+    vxm_mxv: 2.2249666042625904
+    other: 0.0
+  - query: comembership_frontier_buyer_seller
+    total: 1.8176245735958219
+    mxm: 0.0
+    vxm_mxv: 1.7686336068436503
+    other: 0.0
+  - query: comembership_matrix_buyer_seller
+    total: 6.494175037369132
+    mxm: 3.4628165885806084
+    vxm_mxv: 0.0
+    other: 2.9626335948705673
+  - query: guarded_HHt_selfpair_buyer_buyer
+    total: 14.52387475874275
+    mxm: 5.735666397958994
+    vxm_mxv: 0.0
+    other: 8.570675272494555
+  - query: hyperdegree_buyer
+    total: 0.14809959102422
+    mxm: 0.0
+    vxm_mxv: 0.0
+    other: 0.14207458589226007
+  - query: predicate_mask_hyperdegree_ge1
+    total: 100.93731679953635
+    mxm: 0.0
+    vxm_mxv: 0.0
+    other: 0.22545857354998589
+  - query: reach_bounded_1hop_knows
+    total: 0.04859140608459711
+    mxm: 0.0
+    vxm_mxv: 0.007899780757725239
+    other: 0.0
+  - query: reach_bounded_2hop_knows
+    total: 0.0628667650744319
+    mxm: 0.0
+    vxm_mxv: 0.013550021685659885
+    other: 0.0
+  - query: reach_bounded_3hop_knows
+    total: 0.08347500115633011
+    mxm: 0.0
+    vxm_mxv: 0.020224577747285366
+    other: 0.0
+  - query: reach_min_len2_knows
+    total: 0.08412478491663933
+    mxm: 0.0
+    vxm_mxv: 0.012058415450155735
+    other: 0.0
+  - query: reach_bounded_1hop_union_knows_worksat
+    total: 1.363766798749566
+    mxm: 0.0
+    vxm_mxv: 0.4972663940861821
+    other: 0.6752750370651484
+  - query: reach_unbounded_knows_closure
+    total: 8.635799959301949
+    mxm: 0.0
+    vxm_mxv: 7.046333700418472
+    other: 0.0
+aggregate:
+  total: 143.26813186053187
+  mxm: 9.198482986539602
+  vxm_mxv: 18.164016935043037
+  other: 12.591475434601307
+  attributed: 27.36249992158264
+  mxm_fraction_of_attributed: 0.3361711471137965
+  mxm_fraction_of_total: 0.0642046690152567
