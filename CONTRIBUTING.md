@@ -1,8 +1,8 @@
 # Contributing to nodus
 
 nodus has an integrated Rust engine, durable facade, GQL crate, and Python bindings on `main`. The
-current prioritized backlog is `docs/EXECUTION-PLAN.md`; the `PLAN*.md` files remain requirement
-and decision history.
+current prioritized backlog is `docs/EXECUTION-PLAN.md`, while `docs/PREVIEW-SCOPE.md` is the
+current support contract. The `PLAN*.md` files remain requirement and decision history.
 
 ## Contribution terms
 

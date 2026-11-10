@@ -3,9 +3,10 @@
 Originally derived from `docs/PLAN.md` (plan v5, 2026-09-20) and the decisions
 it carries forward from `docs/PLAN.v4.md`. Those plans preserve requirement and
 decision history; they are not a current completion report.
-`docs/EXECUTION-PLAN.md` is the current prioritized backlog. These documents
-describe the design, but sections explicitly marked as historical or superseded
-must not override the current implementation and tests.
+`docs/PREVIEW-SCOPE.md` is the current support contract and source-precedence
+record. `docs/EXECUTION-PLAN.md` is the current prioritized backlog. These
+documents describe the design, but sections explicitly marked as historical or
+superseded must not override the current implementation and tests.
 
 Status vocabulary used throughout:
 
@@ -37,8 +38,11 @@ v1 design: 06 and the v1 sections of 04/05. Deciding whether to fund v0: 08.
 
 ## Sources
 
-- `docs/PLAN.md` — v5, authoritative.
-- `docs/PLAN.v4.md` — full text of decisions D-01…D-31 and the v0 task list that v5 amends.
+- `docs/PREVIEW-SCOPE.md` — current support contract and precedence.
+- Current code, tests, and the named EP-01 baseline — current behavior.
+- `docs/EXECUTION-PLAN.md` — remaining work and dependency order.
+- `docs/PLAN.md` — v5 requirement and architecture history.
+- `docs/PLAN.v4.md` — decisions D-01 through D-31 and the v0 task history.
 - `docs/PLAN.v{1,2,3}.md` — audit trail only.
 - `guidelines.md` — advisory input; not a source of decisions.
-- SuiteSparse:GraphBLAS 10.5.1 User Guide — the facts in `PLAN.md` §0 are quoted from it.
+- SuiteSparse:GraphBLAS 10.5.1 User Guide — source for quoted upstream facts.

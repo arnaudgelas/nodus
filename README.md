@@ -7,7 +7,8 @@ Python first.
 
 > The facade implements durable open/replay, group commit, concurrent checkpoints, and maintenance
 > APIs. These capabilities are implemented but do not yet constitute a supported durable-release
-> claim. See the current backlog in [`docs/EXECUTION-PLAN.md`](docs/EXECUTION-PLAN.md).
+> claim. See the current support contract in [`docs/PREVIEW-SCOPE.md`](docs/PREVIEW-SCOPE.md) and
+> the backlog in [`docs/EXECUTION-PLAN.md`](docs/EXECUTION-PLAN.md).
 
 ## Where things actually are
 
@@ -34,6 +35,8 @@ remaining work.
 
 ## Start here
 
+- [`docs/PREVIEW-SCOPE.md`](docs/PREVIEW-SCOPE.md) — current support profiles,
+  verified matrix, compatibility limits, and source precedence.
 - [`docs/EXECUTION-PLAN.md`](docs/EXECUTION-PLAN.md) — current prioritized
   backlog and
   dependency map, prepared against the revision named in its header.
@@ -60,6 +63,12 @@ python3.12 -m venv .venv && . .venv/bin/activate
 pip install maturin numpy scipy pytest
 cd crates/nodus-py && maturin develop && pytest tests
 ```
+
+At the current baseline, that direct macOS development install needs the
+build-tree GraphBLAS directory on the dynamic-loader path. Without it, import
+fails on `@rpath/libgraphblas.10.dylib`; see the exact EP-01 reproduction in
+[`docs/evidence/BASELINE-5f34ed3.md`](docs/evidence/BASELINE-5f34ed3.md).
+This is an open EP-07 packaging failure, not a supported installation path.
 
 To build a **distributable** wheel use `scripts/build-wheel.sh`, not `maturin build`
 directly: plain `maturin build --release` links the vendored `libgraphblas` by build-tree

@@ -3,6 +3,7 @@
 One line per decision, as of plan v5 (2026-09-20). Primes (`'`, `''`) mark the revision
 in force; the full text of unrevised decisions is in `docs/PLAN.v4.md` §I.1/§II.1, the
 revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](README.md).
+Current support claims and later owner gates are in `docs/PREVIEW-SCOPE.md`.
 
 ## Licensing and build
 
@@ -87,11 +88,11 @@ revised ones in `docs/PLAN.md` §I.1/Part II. Status vocabulary: see [README](RE
 
 | Id | Question | Due / assumed |
 |---|---|---|
-| Q-01 | Licence | **Decided 2026-09-20: Apache-2.0 + CLA (D-02')** |
+| Q-01 | Licence | Apache-2.0; contribution terms pending |
 | Q-02 | Workload (batched vs OLTP) | Answered by P-005 |
 | Q-04 | Membership ordinals/weights | Assumed optional `UINT32` |
 | Q-05 | Declared vs inferred schema | Assumed inferred + widening + optional declaration |
 | Q-06 | v2 language surface | Open |
-| Q-07 | Platforms | Linux x86-64/aarch64, macOS arm64; Windows deferred |
+| Q-07 | Platforms | Intended matrix; verified matrix is in preview scope |
 | Q-08 | Audience | Python first; Node via napi-rs if pull; WASM only as a separate pure-Rust project |
 | Q-09 | Metagraph support (edges referencing edges / nested subgraphs as vertices / type graph as queryable data) | Open — no use case yet, exploratory only (2026-09-20). D-11 deliberately keeps hyperedges as non-surrogate columns, not vertices; D-13'' shows edge-to-edge co-membership already needs a bounded/masked formulation, not a naive join — any core design here should assume the same. Defer; revisit only if a Phase P user needs it |

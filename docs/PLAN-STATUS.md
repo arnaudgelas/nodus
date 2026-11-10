@@ -7,7 +7,9 @@
 > `170700e`, the ordered-predicate Python test and pending-retirement checkpoint
 > leak called out by this audit are fixed; the original observations remain
 > below as dated
-> evidence.
+> evidence. The fresh EP-01 result at `5f34ed3` is in
+> [`evidence/BASELINE-5f34ed3.md`](evidence/BASELINE-5f34ed3.md); it does not
+> alter the historical totals below.
 
 Audited **2026-10-05** against `main` at `2ed76e4` (macOS arm64, system SuiteSparse:GraphBLAS 10.5.1; the GQL
 "patterns" lane and the conformance-matrix refresh landed after this audit and only touch v2-language tasks). Every task in
