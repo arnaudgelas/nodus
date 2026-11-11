@@ -174,6 +174,23 @@ selection.** Historical: P-003, P-004, P-006, S-02/S-03/S-05, T-015-P.
 
 ### B. Platform, packaging and FFI confidence
 
+**Execution status at 2026-11-11:**
+
+- EP-06: local macOS arm64 OpenMP-on and OpenMP-off checks now exercise
+  isolated targets, serial and parallel Rust suites, policy checks, and a
+  controlled negative licence fixture. Workflow pins and architecture checks
+  make the intended runner contract explicit. Remote Linux and runner evidence
+  remain absent, so this is partial only.
+- EP-07: one repaired macOS arm64 OpenMP-off wheel has a recorded hash, bundled
+  GraphBLAS linkage, clean-install test run, and example run. It does not
+  establish Linux, the Python matrix, or PyTorch coexistence.
+- EP-08: one-iteration process-isolated hazard probes pass locally for both
+  OpenMP modes. Miri, sanitizers, leak checks, and remote matrix evidence remain
+  unexecuted.
+- EP-11: process-isolated Python tests now cover spawn reopening, inherited
+  handle/transaction refusal after fork, and pre-open fork behavior locally.
+  Linux/libgomp coverage and an inherited-snapshot contract remain open.
+
 #### EP-06 — Make the existing CI matrix executable and collect runner evidence
 
 **P0 · Python/release · M plus runner access · Depends on: EP-01.** Historical:
