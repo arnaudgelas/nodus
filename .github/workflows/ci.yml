@@ -56,6 +56,10 @@ jobs:
       - name: Check out the vendored GraphBLAS submodule
         run: git submodule update --init --depth 1 vendor/GraphBLAS
 
+      - name: Verify macOS runner architecture
+        if: runner.os == 'macOS'
+        run: test "$(uname -m)" = arm64
+
       - name: Install system packages (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -114,6 +118,7 @@ jobs:
       # advisories, bans, licenses, sources -- the T-002 gate. Platform-independent
       # (deny.toml sets no `targets`), so one runner; not repeated per matrix leg.
       - run: cargo deny check
+      - run: ci/check-deny-negative.sh
 
   # ------------------------------------------------------------------ bindings diff
   bindings:
@@ -133,6 +138,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: false
+      - name: Verify macOS runner architecture
+        if: runner.os == 'macOS'
+        run: test "$(uname -m)" = arm64
       - run: git submodule update --init --depth 1 vendor/GraphBLAS
       - name: Install libclang (Linux)
         if: runner.os == 'Linux'

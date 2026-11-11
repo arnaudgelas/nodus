@@ -21,12 +21,17 @@ OpenMP-on needs `brew install libomp` (macOS) or `libgomp`/`libomp-dev` (Linux).
 | `concurrency.yml` / `sanitizers` (pre-existing) | TSan and ASan, macOS + x86-64 Linux, OpenMP on+off (29.5 gate a) | `ci/sanitizers.sh thread on` etc. |
 | `wheels.yml` / `linux-wheel` | manylinux_2_28 wheel builds, `auditwheel repair`, static self-containment (`scripts/build-wheel.sh`), import + pytest in a clean `python:3.9-slim` and on the runner. OpenMP-off is the default artefact, on is opt-in | needs Docker: `docker run --rm -v "$PWD":/io -w /io quay.io/pypa/manylinux_2_28_x86_64 /io/scripts/manylinux-build.sh off /io/wheelhouse`, then `ci/wheel-smoke.sh wheelhouse/nodus-*.whl`. macOS: `scripts/build-wheel.sh` |
 
+The deny job also runs `ci/check-deny-negative.sh`. Its isolated local fixture
+proves that `GPL-3.0-only` is rejected rather than merely checking the happy
+path.
+
 `ci.yml` / `ubsan` runs `ci/sanitizers.sh undefined on|off` on Linux x86-64,
 Linux aarch64 and macOS arm64. It instruments vendored C only; every unsuppressed
-UBSan report fails. The engine support and Clippy cleanup must be integrated from
-`lane/ubsan-clippy` before these gates can pass. Linux TSan and ASan use Clang and ELF linker flags, sharing rustc's sanitizer
-runtime in the final executable and rebuilding std with nightly. macOS ASan keeps
-the established C-only Apple runtime/preload strategy. No Linux execution has yet verified this.
+UBSan report fails. Strict Clippy passes the current EP-01 local baseline, but
+the UBSan runner matrix remains unobserved. Linux TSan and ASan use Clang and
+ELF linker flags, sharing rustc's sanitizer runtime in the final executable and
+rebuilding std with nightly. macOS ASan keeps the established C-only Apple
+runtime/preload strategy. No Linux execution has yet verified this.
 
 `ci.yml` / `geiger` runs `ci/geiger.sh` against the committed unsafe-expression budget.
 `wheels.yml` / `macos-wheel` and `distinct-names` cover the macOS OFF wheel and filename

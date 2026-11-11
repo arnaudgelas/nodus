@@ -100,6 +100,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: false
+      - name: Verify macOS runner architecture
+        run: test "$(uname -m)" = arm64
       - run: git submodule update --init --depth 1 vendor/GraphBLAS
       # Rust and cmake ship on the macos-14 image; maturin goes in a venv (PEP 668).
       - name: Build and verify (build-wheel.sh macOS branch, otool self-containment)
